@@ -23,8 +23,9 @@
 #       os/arch[/variant] exactly as the index spells it. Attestation entries (unknown/unknown,
 #       or annotated vnd.docker.reference.type=attestation-manifest) and platform-less entries
 #       (no platform, or neither os nor architecture set) are left out. A platform component that
-#       is set (not missing, null or "") must be a non-empty string without whitespace, control
-#       characters or "/"; os and architecture must be set together.
+#       is set (not missing, null or "") must be a non-empty string in containerd's platform
+#       specifier alphabet, [A-Za-z0-9_.-] ([A-Za-z0-9_-] for os), and not "." or ".." (see
+#       component_problem in platforms.jq); os and architecture must be set together.
 #       Status 1 on a non-JSON input, a non-index, an empty index, an index with no runnable
 #       entry ("is not a non-empty image index", "lists no runnable platforms (...)"), or an
 #       entry that is not an object or whose platform is malformed ("has an invalid index entry
@@ -39,9 +40,10 @@
 #       canonical in platforms.jq): arm64 = arm64/v8, arm64/9 = arm64/v9, arm = arm/v7,
 #       amd64 = amd64/v1, aarch64 = arm64, x86_64 = amd64, i386 = 386, armhf = arm/v7,
 #       armel = arm/v6, macos = darwin, case-insensitively; arm/v6 is not arm/v7.
-#       Status 1 on a platform that is not os/arch[/variant] or has whitespace or a control
-#       character in a part; the reason says which side it came from: 'invalid wanted platform
-#       "..."' (a <want>) or 'invalid index platform "..."' (<have>), the platform shown as JSON.
+#       Status 1 on a platform that is not os/arch[/variant] or has a part outside that
+#       alphabet, checked before any normalization; the reason says which side it came from:
+#       'invalid wanted platform "...": ...' (a <want>) or 'invalid index platform "...": ...'
+#       (<have>), the platform shown as JSON with non-ASCII characters as \uXXXX escapes.
 #
 #   canonical_platforms <want>...
 #       Validates wanted platforms without an index: prints each in canonical form, one per line

@@ -52,6 +52,10 @@
 # (u1) to (u3) an image.yaml value '-r', '--arg' or '--' with the parent tag unpublished: jq took
 # '-r' and '--' as options and '--arg' as one missing its operands, so canonical_platforms passed
 # (SKIP, exit 0) or failed as a jq error; they FAILED first and now fail as invalid wanted platforms.
+# (u4) to (u7) an image.yaml value outside containerd's platform specifier alphabet ('$', U+00A0,
+# U+0085, an os with '.') with the parent tag unpublished got the bootstrap SKIP, and (r11) an
+# index entry whose os has a U+00A0 PASSED, until component_problem checked that alphabet; they
+# FAILED first.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -572,6 +576,20 @@ expect "(r10) index arm with variant 6 (a number), want arm/v7: FAIL, blamed on 
   "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[0\]: variant 6 is not a string"
 refute "(r10) index arm with variant 6 (a number): no PASS" '^PASS: '
 
+# containerd's specifier alphabet on the index side too: an entry whose os has a U+00A0 used to
+# be a valid (if unwanted) platform, so the index below covered linux/amd64 and passed.
+make_yaml child linux/amd64
+nbsp_index='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":['
+nbsp_index+="{\"digest\":\"$DG2\",\"size\":1,\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}},"
+nbsp_index+="{\"digest\":\"$DG2\",\"size\":1,\"platform\":{\"os\":\"linux\\u00a0\",\"architecture\":\"arm64\"}}]}"
+stub "$R:1.0" 0 "$nbsp_index"
+stub "$R@$DG" 0 "$nbsp_index"
+run_guard strict
+expect "(r11) index entry with os 'linux<U+00A0>': FAIL, exit 1" 1 "^1 chained base\(s\) FAILED "
+contains "(r11) index entry with os 'linux<U+00A0>': blamed on the index, shown escaped" \
+  "FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests[1]: os \"linux\\u00a0\" contains a character outside [A-Za-z0-9_-]"
+refute "(r11) index entry with os 'linux<U+00A0>': no PASS" '^PASS: '
+
 echo ""
 echo "=== (s) jq on PATH but failing at run time -> FAIL with jq's error, not a data verdict ==="
 reset_case
@@ -619,11 +637,12 @@ echo ""
 echo "=== (u) image.yaml platform values are data, checked as written; parent tag unpublished ==="
 # Each value must reach canonical_platforms as written and fail there, strict or not, before the
 # tag probe whose bootstrap SKIP would otherwise hide it.
-# <label>|<item line as written in image.yaml, after a valid '  - linux/amd64'>|<value as JSON>
+# <label>|<item line in image.yaml, after a valid '  - linux/amd64'; printf %b, so \0302\0240 is
+# U+00A0 in UTF-8>|<the value as the reason shows it: JSON, non-ASCII as \u escapes>
 while IFS='|' read -r label item want; do
   reset_case
   make_cf child "$R:1.0@$PH"
-  printf 'name: test\nplatforms:\n  - linux/amd64\n%s\n' "$item" > "$REPO/images/child/image.yaml"
+  printf 'name: test\nplatforms:\n  - linux/amd64\n%b\n' "$item" > "$REPO/images/child/image.yaml"
   stub "$R:1.0" 1 "" "$ABSENT_TAG"
   for strict in "" strict; do
     run_guard "$strict"
@@ -637,6 +656,10 @@ done <<'TABLE'
 (u1) value '-r' (jq took it as an option)|  - -r|"-r"
 (u2) value '--arg' (jq took it as an option)|  - --arg|"--arg"
 (u3) value '--'|  - --|"--"
+(u4) value 'linux/amd64$' (outside containerd's specifier alphabet)|  - linux/amd64$|"linux/amd64$"
+(u5) value with U+00A0 (no-break space) inside|  - linux/amd\0302\024064|"linux/amd\u00a064"
+(u6) value with U+0085 (NEL) inside|  - linux/arm\0302\020564|"linux/arm\u008564"
+(u7) os 'lin.ux' (containerd's os part has no '.')|  - lin.ux/amd64|"lin.ux/amd64"
 TABLE
 
 # ---------------------------------------------------------------------------

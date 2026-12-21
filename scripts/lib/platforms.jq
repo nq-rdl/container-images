@@ -37,26 +37,58 @@ def canonical:
   | [$os, .[0]] + (if .[1] == "" then [] else [.[1]] end)
   | join("/");
 
-# component_problem: one platform component (os, architecture or variant) -> null when it is a
-# non-empty string without whitespace, control characters or "/", else what is wrong with it.
-# Platforms travel as "os/arch[/variant]" strings, space-separated in a list, so a component with
-# a space or a "/" would read as another platform or another component. Code points, not regex.
-def component_problem:
+# show: any value -> its JSON text with every code point outside printable ASCII written as a
+# \uXXXX escape (a surrogate pair above U+FFFF). tojson leaves non-ASCII as is, so a U+0085 or
+# U+00A0 in a reason would be invisible in a log. No regex builtins: code points and arithmetic.
+def show:
+  def u4($n): "\\u" + ([4096, 256, 16, 1] | map(($n / . | floor) % 16 | "0123456789abcdef"[.:. + 1]) | add);
+  [ tojson | explode[]
+    | if . >= 32 and . < 127 then [.] | implode
+      elif . < 65536 then u4(.)
+      else (. - 65536) as $c | u4(55296 + ($c / 1024 | floor)) + u4(56320 + $c % 1024) end ]
+  | add;
+
+# component_problem($k): platform component $k ("os", "architecture" or "variant") -> null when it
+# is one containerd's platform specifier parser accepts, else what is wrong with it. That is
+# Parse in containerd/platforms platforms.go (v1.0.0-rc.5, and main at 848e010 as of 2026-12-21):
+# every part after the os must match specifierRe ^[A-Za-z0-9_.-]+$ (main also rejects "." and
+# ".."), the os part osRe, whose name has no "." ([A-Za-z0-9_-]+; the "(os.version)" suffix osRe
+# also allows is not taken here). Checked on the code points as given, before canonical
+# normalizes anything, on both sides (image.yaml and the index), so whitespace, controls, "/",
+# "$", U+0085 or U+00A0 can neither pass here while the build's parser rejects them nor make one
+# component read as another platform or part of the "/"-joined, space-separated strings
+# platforms travel as. Code points, not regex.
+def component_problem($k):
+  def allowed:
+    (. >= 65 and . <= 90) or (. >= 97 and . <= 122) or (. >= 48 and . <= 57)
+    or . == 95 or . == 45 or (. == 46 and $k != "os");
   if type != "string" then "is not a string"
   elif . == "" then "is empty"
   elif any(explode[]; . <= 32 or . == 127) then "contains whitespace or a control character"
   elif any(explode[]; . == 47) then "contains \"/\""
+  elif any(explode[]; allowed | not) then
+    "contains a character outside " + (if $k == "os" then "[A-Za-z0-9_-]" else "[A-Za-z0-9_.-]" end)
+  elif . == "." or . == ".." then "must not be \".\" or \"..\""
   else null end;
 
 # canonical_platform($side): "os/arch[/variant]" string -> canonical form. Errors on anything
-# else (a part that is empty or fails component_problem), naming $side ("wanted" for a platform
-# from image.yaml, "index" for one from the registry's index) so the caller's message blames the
-# right source. The platform is shown as JSON, so a tab or newline in it is visible.
+# else (not two or three "/"-separated parts, or a part that fails component_problem), naming
+# $side ("wanted" for a platform from image.yaml, "index" for one from the registry's index) so
+# the caller's message blames the right source. Values are shown with show, so a tab, newline or
+# non-ASCII character in them is visible.
 def canonical_platform($side):
-  split("/") as $p
-  | if ($p | length) < 2 or ($p | length) > 3 or any($p[]; component_problem != null)
-    then error("invalid \($side) platform \(tojson) (want os/arch[/variant] without whitespace)")
-    else {os: $p[0], architecture: $p[1], variant: ($p[2] // "")} | canonical end;
+  . as $s
+  | split("/") as $p
+  | def bad($why): error("invalid \($side) platform \($s | show): \($why)");
+    if ($p | length) < 2 or ($p | length) > 3 then bad("want os/arch[/variant]")
+    else
+      [ range(0; $p | length) as $i
+        | ["os", "architecture", "variant"][$i] as $k
+        | $p[$i]
+        | component_problem($k) as $why
+        | if $why == null then empty else bad("\($k) \(show) \($why)") end ]
+      | {os: $p[0], architecture: $p[1], variant: ($p[2] // "")} | canonical
+    end;
 
 # is_attestation: an index entry that is not a runnable image: buildx provenance/SBOM manifests,
 # listed as unknown/unknown and annotated vnd.docker.reference.type=attestation-manifest.
@@ -71,12 +103,13 @@ def is_attestation:
 # neither os nor architecture set. A component is unset when it is missing, null or "" (Go's
 # encoding/json writes an unset field as ""); an unset variant means no variant.
 # Errors (fail-closed, naming the index side): a platform that is not an object, only one of os and
-# architecture set, or a set component that fails component_problem (e.g. a non-string variant).
+# architecture set, or a set component that fails component_problem (e.g. a non-string variant,
+# a U+00A0 in os).
 def entry_platform($i):
   def unset: . == null or . == "";
   def bad($why): error("has an invalid index platform at manifests[\($i)]: \($why)");
   if . == null then empty
-  elif type != "object" then bad("platform \(tojson) is not an object")
+  elif type != "object" then bad("platform \(show) is not an object")
   elif (.os | unset) and (.architecture | unset) then empty
   else
     . as $pf
@@ -84,10 +117,10 @@ def entry_platform($i):
         | $pf[$k]
         | if unset then
             (if $k == "variant" then empty
-             else bad("\($k) is missing or empty (platform \($pf | tojson))") end)
+             else bad("\($k) is missing or empty (platform \($pf | show))") end)
           else
-            component_problem as $why
-            | if $why == null then . else bad("\($k) \(tojson) \($why)") end
+            component_problem($k) as $why
+            | if $why == null then . else bad("\($k) \(show) \($why)") end
           end ]
     | join("/")
   end;
@@ -102,7 +135,7 @@ def index_platforms:
     [ range(0; .manifests | length) as $i
       | .manifests[$i]
       | if type == "object" then .
-        else error("has an invalid index entry at manifests[\($i)]: \(tojson) is not an object") end
+        else error("has an invalid index entry at manifests[\($i)]: \(show) is not an object") end
       | select(is_attestation | not)
       | .platform
       | entry_platform($i) ]
