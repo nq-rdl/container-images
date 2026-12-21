@@ -488,10 +488,18 @@ done
 # plan is gone, or if any digest it reaches does not resolve; prints each problem.
 # Fail-closed reads: every jq exit status is checked, so a tag map, plan or manifest that jq
 # cannot read fails the verify instead of shortening the walk. A manifest must be one JSON
-# object, and every child or subject it names a sha256 digest (VERIFY_REFS).
+# object; its manifests, if present, a list of descriptors and its subject, if present, a
+# descriptor; and every child or subject digest a sha256 digest (VERIFY_REFS).
 VERIFY_REFS='[inputs] | if length != 1 then error("not one JSON document (\(length))") else .[0] end
   | if type != "object" then error("a JSON \(type), not a manifest") else . end
-  | ((.manifests // [])[]? | .digest? // empty), (.subject.digest? // empty)
+  | (if .manifests == null then empty
+     elif (.manifests | type) != "array" then error("manifests is a JSON \(.manifests | type), not a list")
+     else .manifests[] | if type == "object" then .digest else error("child \(tojson) is not a descriptor") end
+     end),
+    (if .subject == null then empty
+     elif (.subject | type) != "object" then error("subject is a JSON \(.subject | type), not a descriptor")
+     else .subject.digest
+     end)
   | if type == "string" and test("^sha256:[0-9a-f]{64}$") then . else error("reference \(tojson) is not a digest") end'
 verify() {
   local pkg=$1 d="$WORK/$1" dig bad=0 queue=() line

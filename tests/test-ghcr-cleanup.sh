@@ -63,6 +63,11 @@
 # reads, the pre-delete tag comparison (two failed `$(jq ...)` compared equal), the delete list
 # and the jq that adds each registry tag to the map failed open the same way: all 35 new checks
 # failed, and in (j3) 105 (kept only by registry tag 0.9) was deleted with its children.
+# (l8)'s descriptor cases (manifests a string, a child that is a bare string or has no or a null
+# digest, a subject that is a string or has no digest) were added red later: the first strict
+# filter skipped those references, and all 24 of their checks failed (verify ok, 302 and 202
+# deleted). (u4)'s one-off head errors pin "this package and every later one": with STOP made
+# local to the failing package, 5 of their checks fail (202 deleted after the one-off error).
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
 # (u) was added red (review 5002048819): the repo pins were read once, from the checkout, and
@@ -343,6 +348,7 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_HEAD=<sha>            its head; default $STUB_GIT_HEAD, the checkout's HEAD (it has not moved)
 #   GH_HEAD_AFTER_DELETE=1   ...but GH_HEAD only once a version has been deleted ($STUB_GIT_HEAD before)
 #   GH_HEAD_FAIL=1           the head query fails (HTTP 500); GH_HEAD_BAD=1: it answers without a sha
+#   GH_HEAD_FAIL_AT=<n>      only the <n>th head query fails (HTTP 500), once; the others answer
 #   GH_COMPARE_FILES="a o:n" compare $STUB_GIT_HEAD...$GH_HEAD lists these files (o:n = renamed o -> n)
 #   GH_COMPARE_NOISE=<n>     ...after <n> unrelated files (docs/noise-<i>.md)
 #   GH_COMPARE_STATUS=<s>    ...with this status (default ahead)
@@ -434,6 +440,10 @@ case "$method $path" in
     printf '%s %s %s\n' "$pkg" "$id" "$dig" >> "$STATE/deleted.log" ;;
   "GET repos/"*"/commits?per_page=1")
     if [ -n "${GH_HEAD_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    if [ -n "${GH_HEAD_FAIL_AT:-}" ] \
+      && [ "$(grep -cF '/commits?per_page=1' "$STATE/gh.log")" -eq "$GH_HEAD_FAIL_AT" ]; then
+      echo "gh: Server Error (HTTP 500)" >&2; exit 1
+    fi
     if [ -n "${GH_HEAD_BAD:-}" ]; then echo '{"message":"stub: no commit list"}'; exit 0; fi
     h="${GH_HEAD:-${STUB_GIT_HEAD:?}}"
     if [ -n "${GH_HEAD_AFTER_DELETE:-}" ] && ! [ -s "$STATE/deleted.log" ]; then h="$STUB_GIT_HEAD"; fi
@@ -875,6 +885,16 @@ check_grep "(u4) gh's error is reported" "default-branch guard: cannot read the 
 GH_HEAD_BAD=1 u_apply
 check "(u4) a head answer without a commit sha: exit 1, nothing deleted" \
   "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "1 0"
+# A one-off error stops the run there: the packages after it are not applied, although their
+# own head reads would have answered (the stub fails only the <n>th read).
+GH_HEAD_FAIL_AT=1 u_apply
+check "(u4) one failed head read before the first package: exit 1, nothing deleted, the head read once" \
+  "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ') $(heads_read)" "1 0 1"
+u_not_applied "(u4) one failed head read" "cannot read the default branch's head" multi-ubi9 single single-ubi9
+GH_HEAD_FAIL_AT=2 u_apply
+check "(u4) one failed head read after multi-ubi9: exit 1, multi-ubi9 applied, nothing after it" \
+  "$RC $(all_deleted) $(heads_read)" "1 ${MULTI_DEL}|| 2"
+u_not_applied "(u4) one failed head read after multi-ubi9" "cannot read the default branch's head" single single-ubi9
 
 echo ""
 echo "=== (u5) the default branch moved and the compare fails ==="
@@ -1105,7 +1125,8 @@ check_grep "(l7) restore command printed" "gh api -X POST /orgs/test-org/package
 rm -f "$FIX/multi-ubi9/manifests/$(hex "$(D 130)").json" "$FIX/multi-ubi9/manifests/$(hex "$(D 131)").json"
 
 # (l8) Verify reads every manifest it walks strictly. A body that is not JSON, not one JSON
-#      object, or that names a reference which is not a digest fails the verify, like a
+#      object, with a manifests that is not a list of descriptors or a subject that is not a
+#      descriptor, or that names a reference which is not a digest fails the verify, like a
 #      manifest that does not resolve, and the packages after it are not applied. jq's error
 #      used to be swallowed (a process substitution, 2> /dev/null): the walk just stopped
 #      there and the verify passed. (An empty digest even crashed the script mid-verify.)
@@ -1115,8 +1136,23 @@ printf 'null\n' > "$STATE/body.null"
 : > "$STATE/body.empty"
 printf '{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [{"digest": ""}]}\n' \
   > "$STATE/body.badref"
+OCI_INDEX='"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json"'
+OCI_MANIFEST='"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json"'
+printf '{%s, "manifests": "%s"}\n' "$OCI_INDEX" "$(D 104)" > "$STATE/body.mstring"
+printf '{%s, "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json"}]}\n' "$OCI_INDEX" \
+  > "$STATE/body.nodigest"
+printf '{%s, "manifests": [{"digest": null}]}\n' "$OCI_INDEX" > "$STATE/body.nulldigest"
+printf '{%s, "manifests": ["%s"]}\n' "$OCI_INDEX" "$(D 104)" > "$STATE/body.bareref"
+printf '{%s, "subject": "%s"}\n' "$OCI_MANIFEST" "$(D 104)" > "$STATE/body.substring"
+printf '{%s, "subject": {}}\n' "$OCI_MANIFEST" > "$STATE/body.subempty"
 for vc in "103:html:a body that is not JSON" "101:array:a JSON array" "101:null:JSON null" \
-          "102:empty:an empty body" "101:badref:an index whose child digest is empty"; do
+          "102:empty:an empty body" "101:badref:an index whose child digest is empty" \
+          "101:mstring:an index whose manifests is a string" \
+          "101:nodigest:an index whose child has no digest" \
+          "101:nulldigest:an index whose child digest is null" \
+          "101:bareref:an index whose child is a bare string" \
+          "101:substring:a manifest whose subject is a string" \
+          "101:subempty:a manifest whose subject has no digest"; do
   v=${vc%%:*}; body=${vc#*:}; body=${body%%:*}; what=${vc#*:*:}
   echo ""
   echo "=== (l8) post-apply verify: crane manifest $(D "$v") returns ${what} ==="
