@@ -175,11 +175,17 @@ if busy; then busy_exit "Nothing listed or deleted; the next run retries." 0; fi
 # version is always safe).
 PIN_FILES=()
 for f in images/*/Containerfile docker-bake.hcl; do if [ -f "$f" ]; then PIN_FILES+=("$f"); fi; done
+# pins_of <pkg>: JSON array of the pinned digests; 1 if a pin file cannot be read (the reason is
+# in $WORK/grep.err). grep exits 1 for "no match" but 2 for a read error, which must not pass
+# for "no pins": that would make the pinned versions deletable.
 pins_of() {
-  local re="ghcr\\.io/${ORG}/${1//./\\.}(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}"
+  local re="ghcr\\.io/${ORG}/${1//./\\.}(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}" rc=0
+  : > "$WORK/pins.txt"
   if [ "${#PIN_FILES[@]}" -gt 0 ]; then
-    { grep -hoE "$re" "${PIN_FILES[@]}" || true; } | sed 's/.*@//' | sort -u
-  fi | jq -R . | jq -s .
+    grep -hoE "$re" "${PIN_FILES[@]}" > "$WORK/pins.txt" 2> "$WORK/grep.err" || rc=$?
+    [ "$rc" -le 1 ] || return 1
+  fi
+  sed 's/.*@//' "$WORK/pins.txt" | sort -u | jq -R . | jq -s .
 }
 
 # resolve_tags <pkg> <out.json>: {"<tag>": "<digest>"} for every registry tag; 1 on failure
@@ -223,7 +229,9 @@ plan_package() {
   if ! resolve_tags "$pkg" "$d/tags.json"; then
     result "$pkg" abort "cannot resolve registry tags: $(oneline "$WORK/crane.err")"; return
   fi
-  pins_of "$pkg" > "$d/pins.json"
+  if ! pins_of "$pkg" > "$d/pins.json"; then
+    result "$pkg" abort "cannot read the repo pins: $(oneline "$WORK/grep.err")"; return
+  fi
   : > "$d/manifests.ndjson"
   while IFS= read -r dig; do
     if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/m.json" 2> "$d/crane.err" \

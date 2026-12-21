@@ -33,6 +33,8 @@
 # the race / unfetchable / dangling / max-delete aborts, the unparseable-timestamp rule,
 # keep-superseded, the tag re-check, the failed-parent skip, the busy re-check, the post-apply
 # verify, the pin-regex boundary, the 404 skip or the name/directory check fails a case.
+# (p) was added red: when grep could not read a pin file the script planned without pins and
+# deleted pinned 112/113 (exit 0); it now aborts the package.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -565,6 +567,26 @@ check "(m6) exits 2" "$RC" 2
 check "(m6) makes no gh call" "$(wc -l < "$STATE/gh.log" | tr -d ' ')" 0
 check_grep "(m6) names the file and both names" "legacy-dir/image.yaml.*other-ubi9.*legacy-dir"
 rm -rf "$REPO/images/legacy-dir"
+
+# ---------------------------------------------------------------------------
+# (p) A repo-pin read error (grep exit 2) aborts the package instead of planning without pins.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (p) unreadable repo pins fail closed ==="
+GREPFAIL="$SANDBOX/grepfail"; mkdir -p "$GREPFAIL"
+REAL_GREP=$(PATH=/usr/bin:/bin type -P grep)
+cat > "$GREPFAIL/grep" <<STUB
+#!/usr/bin/env bash
+# Stub grep: the pin scan (grep -hoE ...) fails with a read error; anything else is real grep.
+if [ "\${1:-}" = -hoE ]; then echo "grep: images/chain-ubi9/Containerfile: Input/output error" >&2; exit 2; fi
+exec "$REAL_GREP" "\$@"
+STUB
+chmod +x "$GREPFAIL/grep"
+PATH="$GREPFAIL:$PATH" run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(p) exit 1" "$RC" 1
+check "(p) multi-ubi9 aborts" "$(plan_field multi-ubi9 .status)" abort
+check "(p) nothing deleted (pinned 112/113 survive)" "$(wc -l < "$STATE/deleted.log" | tr -d ' ')" 0
+check_grep "(p) reason names the pins and the read error" "multi-ubi9.*pins.*Input/output error"
 
 # ---------------------------------------------------------------------------
 # (n) The real repo's GHCR pins are found: each ghcr.io/nq-rdl/<pkg>:<tag>@sha256 in
