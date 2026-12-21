@@ -66,7 +66,8 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #     a comment);
 #   - a line that is not `[- ...][key: ]value` with a plain key (letters, digits, _ . -; the
 #     colon followed by a space or the end of the line) and a one-line value: a quoted string
-#     must close on its line with at most a ` # comment` after it; no flow collection ([ {),
+#     must close on its line with at most a ` # comment` after it, and a "double-quoted" one may
+#     only hold YAML's escapes (see qend; YAML rejects any other); no flow collection ([ {),
 #     block scalar (| >), anchor, alias or tag (& * !), explicit key (? ) or other indicator; no
 #     ": " inside a plain value. YAML would read the lines after an open quote or bracket into
 #     one value, and quoted, escaped, tagged, anchored, aliased or explicit keys can spell "base"
@@ -99,13 +100,24 @@ read_base() {
       if (inblk) layout(why)
       bad = "has unsupported YAML: line " NR " \"" show(raw) "\" " why; exit
     }
-    # qend(s): the index of the quote that closes the quoted string s starts with, or 0.
-    function qend(s,   q, i, n, ch) {
+    # qend(s): the index of the quote that closes the quoted string s starts with; 0 if it does not
+    # close on the line; -1 if it is double-quoted and has an escape YAML rejects. YAML has only
+    # \0 \a \b \t \n \v \f \r \e \<space> \" \/ \\ \N \_ \L \P (and \<tab>, but no tab gets here),
+    # and \x, \u, \U with 2, 4, 8 hex digits. A code point above 10FFFF is no character (PyYAML
+    # raises), nor is a surrogate (D800-DFFF: conftest rejects it, PyYAML keeps it): both FAIL.
+    function qend(s,   q, i, n, ch, h, x) {
       q = substr(s, 1, 1); n = length(s)
       for (i = 2; i <= n; i++) {
         ch = substr(s, i, 1)
-        if (q == "\"" && ch == "\\") i++                  # an escape: skip the next character
-        else if (ch == q) {
+        if (q == "\"" && ch == "\\") {                    # an escape
+          if (++i > n) return 0                          # "\" ends the line: the string goes on
+          ch = substr(s, i, 1)
+          if (ch ~ /^[0abtnvfre "\/\\NLP_]$/) continue
+          h = (ch == "x") ? 2 : ((ch == "u") ? 4 : ((ch == "U") ? 8 : 0)); x = substr(s, i + 1, h)
+          if (!h || x ~ /[^0-9A-Fa-f]/ || (h == 4 && x ~ /^[dD][89A-Fa-f]/) ||
+              (h == 8 && (x !~ /^00(0[0-9A-Fa-f]|10)/ || x ~ /^0000[dD][89A-Fa-f]/))) return -1
+          i += h                                         # past the line end if x is short: open
+        } else if (ch == q) {
           if (q == "\047" && substr(s, i + 1, 1) == "\047") i++ # \047\047 is a quote inside
           else return i
         }
@@ -148,7 +160,8 @@ read_base() {
       if (!nov) {
         if (f == "\"" || f == "\047") {
           e = qend(v)
-          if (!e) perr = "opens a quoted string that does not close on this line: YAML reads the next lines into it; write it on one line"
+          if (e < 0) perr = "has a double-quoted string with an escape YAML rejects: YAML has only \\0 \\a \\b \\t \\n \\v \\f \\r \\e \\\" \\/ \\\\ \\N \\_ \\L \\P, \\<space>, and \\x, \\u, \\U with 2, 4, 8 hex digits naming a character (up to 10FFFF, not a surrogate)"
+          else if (!e) perr = "opens a quoted string that does not close on this line: YAML reads the next lines into it; write it on one line"
           else if (substr(v, e + 1) !~ /^( *| +#.*)$/) perr = "has text after a quoted string: only a \" # comment\" may follow one (a quoted key is not read)"
           else { v = substr(v, 1, e); vt = "q" }
         } else if (f == "[" || f == "{") perr = "has a flow collection ([...] or {...}): write it as a block sequence or mapping, one entry per line"

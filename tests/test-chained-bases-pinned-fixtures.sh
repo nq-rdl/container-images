@@ -61,6 +61,10 @@
 #   (v10a)-(v10d) a more-indented line after a plain value that a " #" comment ended: YAML ends
 #       a plain value at a comment, so PyYAML and conftest reject the line; the reader kept the
 #       value open and read the line as its continuation.
+#   (p11) a double-quoted string with an escape YAML does not have (\q, \', \E, too few hex
+#       digits, a code point above 10FFFF), before, in or after the base: block: PyYAML raises.
+#       The reader skipped any character after a backslash. (p12) surrogate escapes FAIL too
+#       (fail-closed: conftest rejects them, PyYAML keeps a lone surrogate).
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -99,6 +103,8 @@
 #   (o15) `version:` with its value on the next line -> the multi-line rule, exit 1
 #   (o16) base: as a sequence of one-key mappings                     -> exit 1
 #   (p10) one-line quoted strings with escapes, ': ' and ' #' inside    -> exit 0
+#   (p13) every YAML escape, at the hex rules' boundaries                -> exit 0
+#   (p14) a backslash ending a double-quoted line -> the open-string message, exit 1
 #   (r8) CRLF line ends; (s11) one leading ---; (u6) UTF-8 text; (u7) a byte order mark -> exit 0
 #   (s7), (s8) a later "base": / base : key -> the bare-base: message, exit 1
 #   (s12), (s13) a quoted or tagged version key under base: -> the key-line message, exit 1
@@ -983,6 +989,73 @@ base:
   version: "1.0"
 tags:
   - "1.0" # a comment
+EOF
+# esc_case <label> <escape>...: one image p-esc<i> per escape, pinned to ghcr.io/nq-rdl/p:1.0, with
+# "<escape>" written as a double-quoted value before base: (line 2), inside the block (line 4)
+# or after it (line 8), in turn. Asserts that each FAILs with the escape message on that line.
+esc_case() {
+  local label="$1" i=0 e at
+  local -a want
+  shift; want=()
+  reset_images
+  for e in "$@"; do
+    i=$((i + 1)); at=$((i % 3))
+    make_chained "p-esc$i" "ghcr.io/nq-rdl/p:1.0@${D1}"
+    {
+      printf 'name: p-esc%s\n' "$i"
+      if [ "$at" -eq 0 ]; then printf 'note: "%s"\n' "$e"; fi
+      printf '%s\n' 'base:' '  registry: ghcr.io'
+      if [ "$at" -eq 1 ]; then printf '  note: "%s"\n' "$e"; fi
+      printf '%s\n' '  repository: nq-rdl/p' '  version: "1.0"' 'tags:' '  - "1.0"'
+      if [ "$at" -eq 2 ]; then printf '  - "%s"\n' "$e"; fi
+    } > "$IN"
+    make_yaml "p-esc$i" < "$IN"
+    case $at in
+      0) want+=("images/p-esc$i/image.yaml has unsupported YAML: line 2") ;;
+      1) want+=("images/p-esc$i/image.yaml has an unsupported base layout: line 4") ;;
+      2) want+=("images/p-esc$i/image.yaml has unsupported YAML: line 8") ;;
+    esac
+  done
+  run_check
+  expect "$label" 1 "${want[@]}"
+  if [ "$(grep -c 'has a double-quoted string with an escape YAML rejects' <<<"$OUTPUT")" -ne "$i" ]; then
+    fail_case "$label: not every image FAILs with the escape message"
+  else
+    pass_case "$label: every image FAILs with the escape message"
+  fi
+}
+# A double-quoted string may hold only YAML's escapes; PyYAML raises ScannerError on any other
+# (\q, \', \x4, \x4g, \u12, \U0001F60: unknown escape, or too few hex digits) and ValueError on a
+# code point above 10FFFF. conftest rejects them too (except \', which its parser takes). The
+# reader skipped any character after a backslash, so each passed.
+esc_case "(p11) escapes YAML rejects, before, in and after the base: block" \
+  '\q' "\\'" '\x4' '\x4g' '\u12' '\U0001F60' '\UFFFFFFFF' '\U00110000' 'a\Eb'
+# Fail-closed: a surrogate code point is not a character. PyYAML builds a lone surrogate from
+# it, conftest rejects it; the reader FAILs it rather than pick a side.
+esc_case "(p12) surrogate escapes (fail-closed)" '\uD800' '\udfff' '\U0000DC00'
+# Guard: every YAML escape, with the boundaries of the hex rules, in one string. PyYAML reads it.
+# (\/ is a YAML 1.2 escape that conftest's parser lacks; lint-all's conftest step reports that.)
+yaml_case "(p13) every YAML escape in a double-quoted string" p-escok 1.0 0 \
+  "PASS: images/p-escok/Containerfile" <<'EOF'
+name: p-escok
+note: "\0\a\b\t\n\v\f\r\e\ \"\/\\\N\_\L\P|\x41\xfF|\u00e9\uD7FF\uE000|\U0001F600\U0010FFFF\U0000E000|"
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+EOF
+# A backslash that ends the line escapes the line break: YAML goes on reading the string on the
+# next line, so this is an open string (PyYAML: note == "ab"), not a bad escape.
+yaml_case "(p14) a double-quoted string whose last character is a backslash" p-esceol 1.0 1 \
+  "images/p-esceol/image.yaml has unsupported YAML: line 2" \
+  "opens a quoted string that does not close on this line" <<'EOF'
+name: p-esceol
+note: "a\
+  b"
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
 EOF
 
 # ---------------------------------------------------------------------------
