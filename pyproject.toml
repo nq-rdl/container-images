@@ -53,6 +53,9 @@ policy-check-crane-pin = "bash tests/test-crane-version-sync.sh"
 test-crane-version-sync-fixtures = "bash tests/test-crane-version-sync-fixtures.sh"
 repin-chained-bases = "scripts/repin-chained-base.sh"
 test-repin-chained-base = "bash tests/test-repin-chained-base.sh"
+# Hermetic (stub crane + yq, curated PATH, temp sandbox; no network): runs base-drift.yml's drift
+# step, extracted with PyYAML, for direct FROM pins and the chained ARG BASE_CONTAINER reconcile.
+test-base-drift-step = "bash tests/test-base-drift-step.sh"
 test-proxy-ca-probe-report = "bash tests/test-proxy-ca-probe-report.sh"
 pre-commit-install = "pre-commit install --hook-type pre-commit --hook-type pre-push"
 pre-commit-run = "pre-commit run --all-files"
@@ -69,6 +72,7 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 # Offline aggregate (no network). The network-dependent reachability guard is deliberately
 # excluded; see policy-check-chained-bases-reachable above.
 # test-repin-chained-base is offline/hermetic (stub crane, temp sandbox) and belongs here.
+# test-base-drift-step is hermetic too (stub crane + yq, temp sandbox) and belongs here.
 # test-chained-bases-pinned-fixtures and test-crane-version-sync-fixtures are hermetic too
 # (temp sandbox) and belong here.
 # test-chained-bases-reachable-mocked runs the network guard offline (stub crane) and belongs here.
@@ -87,6 +91,7 @@ depends-on = [
     "policy-check-crane-pin",
     "test-crane-version-sync-fixtures",
     "test-repin-chained-base",
+    "test-base-drift-step",
     "test-proxy-ca-probe-report",
     "test-changie-length",
 ]

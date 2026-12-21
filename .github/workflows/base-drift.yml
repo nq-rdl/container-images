@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  packages: read  # chained ARG BASE_CONTAINER parents are ghcr.io/nq-rdl packages
 
 jobs:
   discover:
@@ -34,8 +35,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned, checksum-verified crane (version == pixi.lock). It does no registry login: the FROM
-      # pins this job resolves (registry.access.redhat.com, Docker Hub) are read anonymously.
+      # pins this job resolves (registry.access.redhat.com, Docker Hub) are read anonymously, and
+      # GHCR is logged in to by the next step.
       - uses: ./.github/actions/setup-crane
+
+      # Authenticate to GHCR for the chained ARG BASE_CONTAINER reconcile below, as
+      # validate-base-pins.yml does: a not-yet-published parent then answers MANIFEST_UNKNOWN,
+      # which scripts/repin-chained-base.sh treats as a bootstrap SKIP. Anonymous GHCR answers
+      # DENIED for a package that does not exist yet, which the script (correctly) fails on.
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
 
       - name: Install yq
         run: |
@@ -105,6 +117,23 @@ jobs:
             echo "drift: ${reftag} ${old} -> ${new}"
             changed=1
           done < <(grep -iE '^[[:space:]]*FROM[[:space:]]' "$cf")
+
+          # Chained images pin an in-repo parent as `ARG BASE_CONTAINER=<ghcr repo>:<tag>@sha256:...`
+          # (the FROM loop above skips `FROM ${BASE_CONTAINER}`). scripts/repin-chained-base.sh
+          # resolves the parent tag and, only when the digest moved and the new one is an index
+          # covering image.yaml's platforms, rewrites the ARG line. An unpublished parent is a
+          # bootstrap SKIP (exit 0, file unchanged); any other failure (registry error, platform
+          # coverage, unreadable image.yaml) exits non-zero and fails this leg. A direct-FROM
+          # platform miss above exits 0 before this block and so also skips the chained reconcile
+          # of an image that has both (none does today).
+          if grep -qE '^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER=' "$cf"; then
+            before=$(cat "$cf")
+            if ! bash scripts/repin-chained-base.sh "images/${IMAGE}"; then
+              echo "::error::chained BASE_CONTAINER reconcile failed for ${IMAGE}; see the ERROR line(s) above"
+              exit 1
+            fi
+            [ "$(cat "$cf")" = "$before" ] || changed=1
+          fi
 
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
 

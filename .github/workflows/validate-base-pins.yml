@@ -71,6 +71,14 @@ jobs:
       - name: Test chained-base reachability guard (offline, hermetic)
         run: bash tests/test-chained-bases-reachable-mocked.sh
 
+      # Runs base-drift.yml's drift step (extracted with PyYAML) against a stub crane and yq: the
+      # direct-FROM bump and the chained ARG BASE_CONTAINER reconcile via the repin script.
+      - name: Install pyyaml (base-drift step test)
+        run: python3 -m pip install --user pyyaml==6.0.3
+
+      - name: Test base-drift drift step (offline, hermetic)
+        run: bash tests/test-base-drift-step.sh
+
       # Pinned, checksum-verified crane (version == pixi.lock); fails the job if crane is missing
       # or the wrong version afterwards. It does no registry login: see the GHCR step below.
       - uses: ./.github/actions/setup-crane
