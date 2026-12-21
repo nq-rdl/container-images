@@ -891,6 +891,39 @@ done
 run_declared $'platforms:\n  - "yes"\n  - \'linux/arm64\'\n'
 ok_is "quoted items are strings, even a YAML bool word" "$(printf 'yes\nlinux/arm64')"
 
+# The values the guard's (u) cases (#122) declare beside a valid item. YAML reads each as a string
+# with a blank, quote or other character the item pattern refuses, or as an empty string or null,
+# so the reader must refuse it with its line, never trim, squeeze, unquote or drop it into a list
+# YAML does not read. TDD (after the #122 merge): two copies of the reader passed every row above,
+# one that squeezed spaces and tabs out of an item (only the mocked guard's (u8) to (u10) caught
+# it) and one that trimmed blanks inside an item's quotes (nothing caught it); both fail here.
+echo ""
+echo "=== declared_platforms: an item with blanks, stray quotes or nothing in it is refused ==="
+while IFS='|' read -r label item; do
+  run_declared "$(printf 'platforms:\n  - linux/amd64\n%b\n' "$item")"
+  err_has "$label -> error, not trimmed, squeezed or dropped" \
+    "has a 'platforms:' item this reader cannot parse (line 3: $(printf '%b' "$item"))"
+done <<'TABLE'
+space inside a double-quoted item|  - "linux/amd 64"
+space inside a single-quoted item|  - 'linux/amd 64'
+space inside a plain item, then a comment|  - linux/amd 64   # c
+tab inside a plain item|  - linux/amd\t64
+space first inside the quotes|  - " linux/arm64"
+space last inside the quotes|  - 'linux/arm64 '
+tab last inside the quotes|  - "linux/arm64\t"
+quotes around a space only|  - " "
+empty double-quoted item|  - ""
+empty single-quoted item|  - ''
+comment-only item|  - # TODO
+item -r (a jq option spelling)|  - -r
+item --arg (a jq option spelling)|  - --arg
+item --|  - --
+U+00A0 inside an item|  - linux/amd\0302\024064
+U+00A0 after an item (not YAML padding)|  - linux/amd64\0302\0240
+unmatched closing quote|  - linux/amd64"
+mismatched quotes|  - "linux/amd64'
+TABLE
+
 # The checks run declared_platforms on every image in the repo: none may trip the stricter reader.
 echo ""
 echo "=== declared_platforms: every images/*/image.yaml in the repo parses ==="
