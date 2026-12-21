@@ -28,7 +28,7 @@
 #   (7) base feature/x -> branch base-drift-test/feature/x/demo-ubi9, PR against feature/x, the
 #       base-drift/demo-ubi9 branch into main untouched
 #   (8) ls-remote fails -> step fails, nothing pushed
-#   (s1)-(s4) static: GITHUB_TOKEN is read-only everywhere; a per-ref concurrency group that does
+#   (s1)-(s4) static: GITHUB_TOKEN never gets a write scope; a per-ref concurrency group that does
 #       not cancel; the App token step is SHA-pinned, gated on changed == '1' and scoped to
 #       contents + pull-requests write; only the PR step uses that token, and no checkout gets it.
 # Not covered: the App authentication itself (origin here is a local repo, so the step's http
@@ -36,8 +36,8 @@
 # TDD: written with the change it tests. Against the previous workflow (GITHUB_TOKEN, an
 # unconditional `git push -f`, PRs always into main, no label) 26 of 48 checks failed: (1)'s
 # label; (2), (3) and (5)'s no-push checks; all of (6), (6b) and (8); (7) bar its exit code; and
-# every static check except "no job widens the token" and "no checkout is given a token". (4) and
-# (5b), which expect a push, passed.
+# every static check except "no job grants the token a write scope" and "no checkout is given a
+# token". (4) and (5b), which expect a push, passed.
 #
 # Needs python3 with PyYAML (pixi's env has it; CI: python3 -m pip install --user pyyaml==6.0.3)
 # and git.
@@ -269,7 +269,7 @@ run_step feature/x
 T=base-drift-test/feature/x/${IMAGE}
 check "step exits 0" [ "$RC" -eq 0 ]
 check "test-prefixed branch created" [ -n "$(remote_sha "$T")" ]
-check "it is one commit on feature/x" [ "$(g --git-dir="$ORIGIN" rev-parse "$T^")" = "$FEATURE_SHA" ]
+check "it is one commit on feature/x" [ "$(g --git-dir="$ORIGIN" rev-parse -q --verify "$T^" || true)" = "$FEATURE_SHA" ]
 check "PR opened against feature/x" gh_create_has "--base feature/x"
 check "base-drift/${IMAGE} untouched" [ "$(remote_sha "$B")" = "$prod" ]
 
@@ -282,11 +282,22 @@ check "error names the failed lookup" grep -q "ls-remote for ${B} failed" <<<"$O
 
 echo "(s) static checks"
 J="$SANDBOX/wf.json"
-jqp() { "$PYTHON" -E -c 'import json,sys; wf=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$J" "$1"; }
+# Evaluates a Python expression over the workflow (as `wf`); a missing key prints an error marker
+# (so the check fails) instead of a traceback.
+jqp() {
+  "$PYTHON" -E -c '
+import json, sys
+wf = json.load(open(sys.argv[1]))
+try:
+    print(eval(sys.argv[2]))
+except Exception as e:
+    print("<error: %s: %s>" % (type(e).__name__, e))' "$J" "$1"
+}
 check "(s1) workflow token is contents: read only" \
   [ "$(jqp 'wf.get("permissions")')" = "{'contents': 'read'}" ]
-check "(s1) no job widens the token" \
-  [ "$(jqp '[j for j in wf["jobs"].values() if "permissions" in j]')" = "[]" ]
+# A job may add read scopes (e.g. packages: read for a GHCR login), never a write.
+check "(s1) no job grants the token a write scope" \
+  [ "$(jqp '[n for n, j in wf["jobs"].items() if "permissions" in j and (j["permissions"] == "write-all" or "write" in dict(j["permissions"] or {}).values())]')" = "[]" ]
 check "(s2) per-ref concurrency group, not cancelling" \
   [ "$(jqp '(wf["concurrency"]["group"], wf["concurrency"]["cancel-in-progress"])')" = "('base-drift-\${{ github.ref }}', False)" ]
 STEPS='wf["jobs"]["drift"]["steps"]'
