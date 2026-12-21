@@ -75,7 +75,9 @@
 # script with the stub gh and a stub sleep: idle -> proceeds, a cleanup active for some polls ->
 # backs off 15s/30s/60s/120s then proceeds (one in_progress probe per look while it waits, the
 # full five-status check before it proceeds), an API error or an answer without total_count ->
-# fails, the timeout -> fails (default 90 min), plus `check` and usage errors. run_lock runs
+# retried up to 3 times with the same backoff, then fails (review 5002048875: (y4)'s retry
+# checks were added red, 12 of them failed when any error failed the wait at once), the
+# timeout -> fails (default 90 min), plus `check` (no retry) and usage errors. run_lock runs
 # the lock under a watchdog (120 s; (y0) tests it): with the stub sleep, a lock whose timeout
 # branch is gone spun forever and hung the suite. Mutation evidence (temp copy): with that
 # branch removed the suite now ends red, (y5) failing 3 checks with RC 124, after the
@@ -313,6 +315,7 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_BUSY_WORKFLOW=<file>  ...but only for runs of that workflow file
 #   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
 #   GH_RUNS_FAIL_AFTER_PLAN=1  ...but only once a package versions listing has been requested
+#   GH_RUNS_FAIL_AT="1 3"    the 1st and 3rd workflow-runs queries (counted over the run) fail (HTTP 502)
 #   GH_RUNS_BAD=1            workflow-runs queries succeed with a body that has no total_count
 #   GH_UNREGISTERED="a.yml"  these workflows are not registered (GitHub registers a schedule/dispatch-only
 #                            workflow only once it is on the default branch): their runs query answers
@@ -369,6 +372,10 @@ case "$method $path" in
          workflows: $all[(($page - 1) * $per):($page * $per)]}' ;;
   "GET repos/"*"/actions/workflows/"*"/runs?"*)
     if [ -n "${GH_RUNS_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    if [ -n "${GH_RUNS_FAIL_AT:-}" ]; then
+      f="$STATE/count.runs"; c=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$c" > "$f"
+      case " ${GH_RUNS_FAIL_AT} " in *" ${c} "*) echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1 ;; esac
+    fi
     wf="${path#*/actions/workflows/}"; wf="${wf%%/*}"
     case " ${GH_UNREGISTERED:-} ${GH_RUNS_404:-} " in *" ${wf} "*) not_found ;; esac
     if [ -n "${GH_RUNS_FAIL_AFTER_PLAN:-}" ] && grep -q '/versions' "$STATE/gh.log"; then
@@ -1459,11 +1466,36 @@ else
     check "(y3) wait, a cleanup run ${st} for one poll: waits once, then exit 0" "$RC $(sleeps)" "0 15"
   done
 
+  # (y4) An Actions API error is never "free": wait retries it up to 3 times with the usual
+  #      backoff, within the timeout; a 4th error in a row fails the job. A look that gets an
+  #      answer resets the count, and only a full five-status check without errors lets the
+  #      push go ahead.
+  PROBES4="ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress"
   GH_RUNS_FAIL=1 run_lock wait ghcr-cleanup.yml
-  check "(y4) wait, the runs query fails: exit 1 at once (an API error is not 'free')" "$RC $(sleeps)" "1 "
-  check_grep "(y4) ::error:: with gh's error" "^::error::.*HTTP 500"
+  check "(y4) wait, the runs query keeps failing: 3 retries after 15s, 30s, 60s, then exit 1" "$RC $(sleeps)" "1 15 30 60"
+  check "(y4) ... four looks, each stopped by its failed in_progress probe" "$(runs_queried)" "$PROBES4"
+  check_grep "(y4) ... each retry is logged with gh's error" "HTTP 500.*[Rr]etry 3 of 3 in 60s"
+  check_grep "(y4) ... then ::error:: with gh's error, naming the retries" "^::error::.*HTTP 500.*after 3 retries"
   GH_RUNS_BAD=1 run_lock wait ghcr-cleanup.yml
-  check "(y4) wait, a runs answer without total_count: exit 1" "$RC $(sleeps)" "1 "
+  check "(y4) wait, a runs answer without total_count: retried 3 times, then exit 1" "$RC $(sleeps)" "1 15 30 60"
+  GH_RUNS_FAIL_AT=1 run_lock wait ghcr-cleanup.yml
+  check "(y4) one API error, then clear: exit 0 after one retry (15s)" "$RC $(sleeps)" "0 15"
+  check "(y4) ... only after a full five-status check without errors" "$(runs_queried)" \
+    "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ${SWEEP}"
+  check_grep "(y4) ... the retry is logged with gh's error" "HTTP 502.*[Rr]etry 1 of 3 in 15s"
+  GH_RUNS_FAIL_AT=2 run_lock wait ghcr-cleanup.yml
+  check "(y4) an error in the full check (the probe found nothing in progress) is retried too: exit 0" \
+    "$RC $(sleeps)" "0 15"
+  check "(y4) ... and the push waits for a full check without errors" "$(runs_queried)" \
+    "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:requested ghcr-cleanup.yml:in_progress ${SWEEP}"
+  GH_RUNS_FAIL_AT=1 GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
+  check "(y4) an error, then a cleanup in progress, then clear: exit 0 after 15s, 30s" "$RC $(sleeps)" "0 15 30"
+  GH_RUNS_FAIL_AT="1 2 3 5 6 7" GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
+  check "(y4) a look that gets an answer resets the count: 3 errors, a cleanup in progress, 3 errors, clear: exit 0" \
+    "$RC $(sleeps)" "0 15 30 60 120 120 120 120"
+  GH_RUNS_FAIL=1 run_lock wait --timeout-minutes 0 ghcr-cleanup.yml
+  check "(y4) retries count toward the timeout: --timeout-minutes 0 and an API error: exit 1 at once" "$RC $(sleeps)" "1 "
+  check_grep "(y4) ... ::error:: with gh's error" "^::error::.*HTTP 500"
   GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 GH_RUNS_FAIL='' run_lock wait ghcr-cleanup.yml
   check "(y4) control: the same wait without the error proceeds" "$RC" 0
 
@@ -1482,6 +1514,10 @@ else
   check "(y6) check, two workflows, the second one busy: exit 3, names it" "$RC|$OUTPUT" "3|release-prepare.yml: 1 run(s) queued"
   GH_RUNS_FAIL=1 run_lock check build.yml
   check "(y6) check, the runs query fails: exit 1" "$RC" 1
+  GH_RUNS_FAIL_AT=1 run_lock check build.yml
+  check "(y6) check does not retry (the cleanup side stops instead): one failed query, exit 1" \
+    "$RC|$(sleeps)|$(sed -nE 's#^api repos/test-org/test-repo/actions/workflows/([^/]+)/runs\?status=([a-z_]+)&per_page=1$#\1:\2#p' "$STATE/gh.log" | paste -sd' ' -)" \
+    "1||build.yml:requested"
   check "(y6) check never sleeps" "$(sleeps)" ""
 
   for args in "" "wait" "check" "bogus build.yml" "wait --timeout-minutes x ghcr-cleanup.yml" \
@@ -1525,8 +1561,9 @@ else
     run_lock wait build.yml ghcr-cleanup.yml
   check "(y8) ... and the registered one still holds it until its run ends" "$RC $(sleeps)" "0 15"
   # Fail closed whenever the 404 is not proven to mean "not registered".
+  # (Each "cannot tell" is an API error to wait: retried 3 times, (y4), then exit 1.)
   GH_RUNS_404=ghcr-cleanup.yml run_lock wait ghcr-cleanup.yml
-  check "(y8) wait, runs query 404 for a REGISTERED workflow: exit 1 at once" "$RC $(sleeps)" "1 "
+  check "(y8) wait, runs query 404 for a REGISTERED workflow: exit 1 after 3 retries" "$RC $(sleeps)" "1 15 30 60"
   check_grep "(y8) ... ::error:: says why" "^::error::.*ghcr-cleanup\.yml.*(HTTP 404|404)"
   GH_RUNS_404=ghcr-cleanup.yml GH_WORKFLOWS_NOISE=150 run_lock wait ghcr-cleanup.yml
   check "(y8) ... also when it is on the workflow list's second page" "$RC" 1
@@ -1534,7 +1571,7 @@ else
   for knob in GH_WORKFLOWS_FAIL GH_WORKFLOWS_BAD GH_WORKFLOWS_SHORT GH_WORKFLOWS_EMPTY; do
     export "${knob}=1"
     GH_UNREGISTERED=ghcr-cleanup.yml run_lock wait ghcr-cleanup.yml
-    check "(y8) wait, not registered but ${knob}: exit 1 (cannot tell)" "$RC $(sleeps)" "1 "
+    check "(y8) wait, not registered but ${knob}: exit 1 after 3 retries (cannot tell)" "$RC $(sleeps)" "1 15 30 60"
     GH_UNREGISTERED=ghcr-cleanup.yml run_lock check ghcr-cleanup.yml
     check "(y8) check, not registered but ${knob}: exit 1" "$RC" 1
     unset "$knob"

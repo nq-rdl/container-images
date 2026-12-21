@@ -7,15 +7,19 @@
 #   scripts/ghcr-publish-lock.sh check WORKFLOW...
 #       One look (the cleanup's busy guard). Exit 0: no run of any WORKFLOW is active. Exit 3:
 #       one is; stdout names it ("<workflow>: <n> run(s) <status>"). Exit 1: the Actions API
-#       could not tell (stderr says why).
+#       could not tell (stderr says why). No retry: the cleanup then deletes nothing, and its
+#       next run looks again.
 #   scripts/ghcr-publish-lock.sh wait [--timeout-minutes N] WORKFLOW...
 #       Before a GHCR push: poll until no run of any WORKFLOW is active (exit 0), backing off
-#       15 s, 30 s, 60 s, then 120 s between looks. Exit 1 on an API error, or once N minutes
-#       (default 90, longer than the cleanup job's 60-minute timeout) were spent waiting: never
-#       publish while a cleanup may be deleting. Each look first asks for in_progress runs only
-#       (one API call per workflow: the state a running cleanup is in, so a matrix of waiting
-#       jobs stays well inside the token's rate limit); only when that finds none does it make
-#       the full check, which alone can let the push go ahead.
+#       15 s, 30 s, 60 s, then 120 s between looks. An Actions API error (or an answer without
+#       a run count) is retried up to 3 times, with the same backoff; a look that gets an
+#       answer resets that count. Exit 1 at a 4th error in a row, or once N minutes (default
+#       90, longer than the cleanup job's 60-minute timeout) were spent waiting, retries
+#       included: never publish while a cleanup may be deleting. Each look first asks for
+#       in_progress runs only (one API call per workflow: the state a running cleanup is in, so
+#       a matrix of waiting jobs stays well inside the token's rate limit); only when that finds
+#       none does it make the full check, which alone, answered without an error, can let the
+#       push go ahead.
 #   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo, or a WORKFLOW is not a file
 #   in this checkout's .github/workflows, so a typo cannot pass for "no runs").
 # WORKFLOW is a workflow file name in .github/workflows (e.g. build.yml). Needs GITHUB_REPOSITORY
@@ -63,6 +67,7 @@
 set -euo pipefail
 
 ACTIVE_STATUSES="requested pending waiting queued in_progress"
+RETRIES=3   # wait: API errors in a row that are retried before the job fails
 
 usage() { sed -n '/^# Usage/,/^#   Exit 2/p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "ERROR: ghcr-publish-lock: $*" >&2; exit 2; }
@@ -203,8 +208,10 @@ if [ "$MODE" = check ]; then
   esac
 fi
 
-# wait
-limit=$((TIMEOUT_MIN * 60)) waited=0 delay=15
+# wait. Only a look that ends in rc 1 (the full check answered: nothing active) publishes. An
+# API error (rc 2) is retried like a busy look, up to RETRIES times in a row; any look that gets
+# an answer (rc 0: a run is active) resets the count.
+limit=$((TIMEOUT_MIN * 60)) waited=0 delay=15 errors=0
 while :; do
   rc=0
   probe "$@" || rc=$?
@@ -214,15 +221,27 @@ while :; do
   fi
   case "$rc" in
     1) echo "GHCR publish lock: no $* run is active; publishing."; exit 0 ;;
-    2) echo "::error::GHCR publish lock: ${ERR}. Not publishing: a GHCR cleanup could be deleting versions this push reuses."
-       exit 1 ;;
+    0) errors=0 ;;
+    *) errors=$((errors + 1))
+       if [ "$errors" -gt "$RETRIES" ]; then
+         echo "::error::GHCR publish lock: ${ERR}, still failing after ${RETRIES} retries. Not publishing: a GHCR cleanup could be deleting versions this push reuses."
+         exit 1
+       fi ;;
   esac
   if [ "$waited" -ge "$limit" ]; then
-    echo "::error::GHCR publish lock: still ${FOUND} after ${TIMEOUT_MIN} min of waiting. Not publishing while a GHCR cleanup may be deleting; re-run this job once it has finished."
+    if [ "$rc" -eq 0 ]; then
+      echo "::error::GHCR publish lock: still ${FOUND} after ${TIMEOUT_MIN} min of waiting. Not publishing while a GHCR cleanup may be deleting; re-run this job once it has finished."
+    else
+      echo "::error::GHCR publish lock: ${ERR}, and the ${TIMEOUT_MIN} min of waiting are spent (no time left to retry). Not publishing: a GHCR cleanup could be deleting versions this push reuses."
+    fi
     exit 1
   fi
   [ "$delay" -le $((limit - waited)) ] || delay=$((limit - waited))
-  echo "GHCR publish lock: ${FOUND}; a push now could reuse a version it is deleting. Next look in ${delay}s (waited ${waited}s of ${limit}s)."
+  if [ "$rc" -eq 0 ]; then
+    echo "GHCR publish lock: ${FOUND}; a push now could reuse a version it is deleting. Next look in ${delay}s (waited ${waited}s of ${limit}s)."
+  else
+    echo "GHCR publish lock: ${ERR}. Retry ${errors} of ${RETRIES} in ${delay}s (waited ${waited}s of ${limit}s)."
+  fi
   sleep "$delay"
   waited=$((waited + delay))
   delay=$((delay * 2))

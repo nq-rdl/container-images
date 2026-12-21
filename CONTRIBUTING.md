@@ -198,7 +198,10 @@ progress.
   after its checkout, before it builds or pushes anything. That step waits
   while any GHCR Cleanup run is active, report-only runs included. If a
   cleanup is still active after 90 minutes, the job fails rather than push.
-  Re-run it once the cleanup has finished.
+  Re-run it once the cleanup has finished. An Actions API error is retried up
+  to 3 times, with the same backoff and within the same 90 minutes; a fourth
+  error in a row fails the job rather than push. Only a complete check that
+  finds no active cleanup lets the job push.
 
 Each run is active before it checks the other side, so a deletion and a push
 cannot overlap. A build that starts after the cleanup's last check waits for the
