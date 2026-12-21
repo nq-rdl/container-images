@@ -192,17 +192,34 @@ progress.
   deletion. If a build has started by then, that package and the ones after it
   are not applied (`not_applied` in the plan), and the next run retries.
 - Every `build.yml` job that pushes to GHCR (`build`, `publish-aliases`, `bake`,
-  `bake-jamovi`) starts with a **Wait for GHCR cleanup runs to finish** step.
-  That step waits while any GHCR Cleanup run is active, report-only runs
-  included. If a cleanup is still active after 90 minutes, the job fails rather
-  than push. Re-run it once the cleanup has finished.
+  `bake-jamovi`) runs a **Wait for GHCR cleanup runs to finish** step right
+  after its checkout, before it builds or pushes anything. That step waits
+  while any GHCR Cleanup run is active, report-only runs included. If a
+  cleanup is still active after 90 minutes, the job fails rather than push.
+  Re-run it once the cleanup has finished.
 
 Each run is active before it checks the other side, so a deletion and a push
 cannot overlap. A build that starts after the cleanup's last check waits for the
-cleanup to end. A build that started earlier stops the deletions. This relies on
-the Actions API reporting a run's status promptly. `build.yml` has no
-`concurrency:` group, because GitHub would cancel older pending builds, and
-`build.yml` builds only the images changed by its push.
+cleanup to end. A build that started earlier stops the deletions. `build.yml`
+has no `concurrency:` group, because GitHub would cancel older pending builds,
+and `build.yml` builds only the images changed by its push.
+
+The lock rests on these assumptions:
+
+- **The Actions API is fresh.** It reports a run as active as soon as the run
+  is active.
+- **Every `build.yml` that can still run has the wait step.** A manual run of
+  **Build Images** from a branch that predates the lock, or a re-run of a build
+  that predates it (GitHub allows re-runs for 30 days), uses that older
+  `build.yml` and pushes without waiting. The cleanup's per-package check still
+  sees such a run, because it is a `build.yml` run. The exposure is a run that
+  becomes active after a package's last check, during the seconds to minutes
+  until that package's last deletion. While deletion is enabled, do not start
+  or re-run such a build.
+
+Pull request builds run the wait step too. They query the Actions API and wait
+while a cleanup run is active, for example during the Sunday 03:17 UTC run.
+Any active `build.yml` run, a pull request's included, also stops a cleanup.
 
 GitHub registers `ghcr-cleanup.yml` only once it is on the default branch,
 because it has only schedule and manual triggers. Until then the API answers

@@ -47,9 +47,19 @@
 # Either the cleanup backs off (a build is visible) or the publisher waits (a cleanup is
 # visible). The cleanup never waits, so there is no deadlock: a cleanup that sees a build stops
 # deleting and ends, and the build then goes ahead.
-# Residual assumption: the Actions API reports a run as active as soon as it is (status
-# freshness). The statuses are queried one by one, in lifecycle order, so a run that advances
-# while they are queried is still seen by a later query.
+# Residual assumptions:
+#   - Status freshness: the Actions API reports a run as active as soon as it is. The statuses
+#     are queried one by one, in lifecycle order, so a run that advances while they are queried
+#     is still seen by a later query.
+#   - Every build.yml definition that can still run has the wait step. A workflow_dispatch from
+#     a branch that predates the lock, or a re-run of a run that predates it (GitHub allows
+#     re-runs for 30 days), runs an older build.yml that publishes without waiting. The
+#     cleanup's per-package check still sees such a run (it is a build.yml run), so the
+#     exposure is a run that becomes active after a package's last check, during the seconds
+#     to minutes until that package's last DELETE.
+# Cost: pull_request builds run the wait step too. They make Actions API calls and wait while a
+# cleanup run is active (e.g. the Sunday 03:17 UTC run), and any active build.yml run, a pull
+# request's included, stops a cleanup.
 set -euo pipefail
 
 ACTIVE_STATUSES="requested pending waiting queued in_progress"
