@@ -65,6 +65,12 @@
 # failed, and in (j3) 105 (kept only by registry tag 0.9) was deleted with its children.
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
+# (u) was added red (review 5002048819): the repo pins were read once, from the checkout, and
+# nothing looked at the default branch again, so a merge that changed a pin file during the run
+# did not stop the deletions: with the head moved and a pin file changed, renamed away or
+# possibly changed (diverged, 300 files), or with the head or compare API failing, the old
+# script deleted all 9 planned versions and exited 0. 34 checks failed, two of them (g2)'s:
+# the default branch's head is now read right before the busy guard's five status queries.
 # (y8) was added red: the lock failed (exit 1) on the HTTP 404 that GitHub answers for the runs
 # of a workflow it has not registered yet, which ghcr-cleanup.yml is until it reaches the default
 # branch, so every build of this branch would have failed its wait step (8 checks failed; (y7)'s
@@ -151,6 +157,10 @@ mkdir -p "$REPO/images" "$FIX" "$STATE" "$BIN"
 
 NOW=$(jq -n '"2026-12-21T00:00:00Z" | fromdateiso8601')
 ORG=test-org
+# The commit the sandbox repo's pins are read from (the stub git's HEAD), and another one the
+# default branch can move to while a run is applying (the stub gh's GH_HEAD).
+PIN_HEAD=$(printf 'a1%.0s' {1..20})
+NEW_HEAD=$(printf 'b2%.0s' {1..20})
 
 D() { printf 'sha256:%064d' "$1"; }
 hex() { printf '%s' "${1#sha256:}"; }
@@ -329,6 +339,14 @@ cat > "$BIN/gh" <<'STUB'
 # Every call is also appended to $STUB_STATE/calls.log ("gh ..."), interleaved with crane's.
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
 #   GH_SNAPSHOT_PLAN=<file>  each DELETE first copies <file> to $STUB_STATE/plan-at-delete.<pkg>.<id>.json
+# The default branch (repos/<repo>/commits?per_page=1: its head first; compare/<base>...<head>):
+#   GH_HEAD=<sha>            its head; default $STUB_GIT_HEAD, the checkout's HEAD (it has not moved)
+#   GH_HEAD_AFTER_DELETE=1   ...but GH_HEAD only once a version has been deleted ($STUB_GIT_HEAD before)
+#   GH_HEAD_FAIL=1           the head query fails (HTTP 500); GH_HEAD_BAD=1: it answers without a sha
+#   GH_COMPARE_FILES="a o:n" compare $STUB_GIT_HEAD...$GH_HEAD lists these files (o:n = renamed o -> n)
+#   GH_COMPARE_NOISE=<n>     ...after <n> unrelated files (docs/noise-<i>.md)
+#   GH_COMPARE_STATUS=<s>    ...with this status (default ahead)
+#   GH_COMPARE_FAIL=1        the compare fails (HTTP 500); any other base...head answers HTTP 404
 #   fixtures/<pkg>/versions.error  the versions listing fails: this file is gh's stderr, exit 1
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
@@ -414,6 +432,23 @@ case "$method $path" in
       cp "$GH_SNAPSHOT_PLAN" "$STATE/plan-at-delete.${pkg}.${id}.json"
     fi
     printf '%s %s %s\n' "$pkg" "$id" "$dig" >> "$STATE/deleted.log" ;;
+  "GET repos/"*"/commits?per_page=1")
+    if [ -n "${GH_HEAD_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    if [ -n "${GH_HEAD_BAD:-}" ]; then echo '{"message":"stub: no commit list"}'; exit 0; fi
+    h="${GH_HEAD:-${STUB_GIT_HEAD:?}}"
+    if [ -n "${GH_HEAD_AFTER_DELETE:-}" ] && ! [ -s "$STATE/deleted.log" ]; then h="$STUB_GIT_HEAD"; fi
+    jq -nc --arg h "$h" '[{sha: $h, commit: {message: "stub"}}]' ;;
+  "GET repos/"*"/compare/"*)
+    if [ -n "${GH_COMPARE_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    bh="${path#*/compare/}"
+    [ "${bh%%...*}" = "${STUB_GIT_HEAD:?}" ] && [ "${bh#*...}" = "${GH_HEAD:-}" ] || not_found
+    jq -nc --arg st "${GH_COMPARE_STATUS:-ahead}" --arg files "${GH_COMPARE_FILES:-}" \
+      --argjson noise "${GH_COMPARE_NOISE:-0}" '
+      ([range(0; $noise) | {filename: "docs/noise-\(.).md", status: "modified"}]
+       + ($files | split(" ") | map(select(. != "") | split(":")
+           | if length == 2 then {filename: .[1], previous_filename: .[0], status: "renamed"}
+             else {filename: .[0], status: "modified"} end))) as $f
+      | {status: $st, ahead_by: 1, behind_by: 0, total_commits: 1, files: $f}' ;;
   *) echo "stub gh: unsupported: $method $path" >&2; exit 2 ;;
 esac
 STUB
@@ -483,7 +518,20 @@ case "$cmd" in
   *) echo "stub crane: unsupported: $*" >&2; exit 2 ;;
 esac
 STUB
-chmod +x "$BIN/gh" "$BIN/crane"
+cat > "$BIN/git" <<'STUB'
+#!/usr/bin/env bash
+# Stub git: `git rev-parse ...` prints $STUB_GIT_HEAD, the commit the sandbox repo's pins are
+# read from; GIT_HEAD_FAIL=1 makes it fail as outside a checkout. Every call goes to calls.log.
+set -euo pipefail
+printf 'git %s\n' "$*" >> "${STUB_STATE:?}/calls.log"
+case "${1:-}" in
+  rev-parse)
+    if [ -n "${GIT_HEAD_FAIL:-}" ]; then echo "fatal: not a git repository (or any of the parent directories): .git" >&2; exit 128; fi
+    echo "${STUB_GIT_HEAD:?}" ;;
+  *) echo "stub git: unsupported: $*" >&2; exit 2 ;;
+esac
+STUB
+chmod +x "$BIN/gh" "$BIN/crane" "$BIN/git"
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -508,7 +556,7 @@ run_purge() {
   : > "$STATE/gh.log"; : > "$STATE/crane.log"; : > "$STATE/calls.log"; : > "$STATE/deleted.log"
   rm -f "$STATE"/count.* "$STATE"/plan-at-delete.* "$PLAN"
   OUTPUT=$(cd "${RUN_REPO:-$REPO}" && \
-    PATH="$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$org" \
+    PATH="$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$org" STUB_GIT_HEAD="$PIN_HEAD" \
     GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW="${GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW-1}" \
     GHCR_ORG="$org" NOW_EPOCH="$NOW" bash "$SCRIPT" "$@" 2>&1) || rc=$?
   RC=$rc
@@ -673,7 +721,8 @@ check_grep "(g) says nothing was deleted because a build started" "[Nn]othing (w
 # (g2) The busy guard's LAST look comes right before each package's first DELETE: the five
 #      status queries (requested, pending, waiting, queued, in_progress: the lifecycle order,
 #      so a run that advances during the look is still seen by a later query) are the last
-#      calls before it, after the tag re-check, and are repeated for every package.
+#      calls before it, after the tag re-check, and are repeated for every package. Right
+#      before them comes the default-branch guard's look at the head ((u) below).
 echo ""
 echo "=== (g2) busy guard queried right before each package's DELETEs ==="
 GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
@@ -683,11 +732,16 @@ check "(g2) both packages applied" "$(sorted "$(deleted_ids multi-ubi9)")|$(dele
 LOOK=$(for st in requested pending waiting queued in_progress; do
          printf 'gh api repos/test-org/test-repo/actions/workflows/build.yml/runs?status=%s&per_page=1\n' "$st"
        done)
+HEAD_LOOK="gh api repos/test-org/test-repo/commits?per_page=1"
+# calls_before <pkg> <n>: the <n> calls (gh, crane, git) right before <pkg>'s first DELETE.
+calls_before() {
+  local n
+  n=$(grep -nE "^gh api --method DELETE /orgs/test-org/packages/container/$1/versions/" "$STATE/calls.log" | head -n 1 | cut -d: -f1)
+  if [ -n "$n" ] && [ "$n" -gt "$2" ]; then sed -n "$((n - $2)),$((n - 1))p" "$STATE/calls.log"; fi
+}
 for p in multi-ubi9 single-ubi9; do
-  n=$(grep -nE "^gh api --method DELETE /orgs/test-org/packages/container/${p}/versions/" "$STATE/calls.log" | head -n 1 | cut -d: -f1)
-  before=""
-  if [ -n "$n" ] && [ "$n" -gt 5 ]; then before=$(sed -n "$((n - 5)),$((n - 1))p" "$STATE/calls.log"); fi
-  check "(g2) ${p}: the five status queries are the last calls before its first DELETE" "$before" "$LOOK"
+  check "(g2) ${p}: the default branch's head, then the five status queries, are the last calls before its first DELETE" \
+    "$(calls_before "$p" 6)" "${HEAD_LOOK}"$'\n'"${LOOK}"
 done
 
 # (g3) A build that starts after a package's DELETEs stops the run before the next package's:
@@ -739,6 +793,120 @@ check_grep "(h2) gh's error is reported" "busy guard \(build\.yml\):.*HTTP 500"
 if grep -qE '^\| multi-ubi9 \| ok \|.*\| 0 \(not applied\) \|' "$STATE/summary.md" 2>/dev/null; then
   pass_case "(h2) summary written, multi-ubi9 row says not applied"
 else fail_case "(h2) summary written, multi-ubi9 row says not applied"; fi
+
+# ---------------------------------------------------------------------------
+# (u) The default-branch guard (review 5002048819). The repo pins are read once, from the
+#     checkout (its HEAD: the stub git's $PIN_HEAD). A merge to the default branch while the
+#     run applies can pin a digest it is about to delete, so right before each package's
+#     DELETEs (just before the busy guard's last look) --apply reads the default branch's
+#     head. If it moved, the compare must show the head strictly ahead and no file the pin
+#     scan reads (images/*/Containerfile, docker-bake.hcl) changed, or that package and the
+#     rest are not applied: exit 0 with a ::notice:: when the pins changed (or may have: the
+#     next run re-plans), exit 1 when the API cannot answer.
+# ---------------------------------------------------------------------------
+# u_apply: --apply as the workflow runs it (busy guard and default-branch guard on).
+u_apply() {
+  GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+    run_purge --apply --package multi-ubi9 --package single --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+}
+heads_read() { grep -cxF "api repos/test-org/test-repo/commits?per_page=1" "$STATE/gh.log" || true; }
+compares() { grep -cxF "api repos/test-org/test-repo/compare/${PIN_HEAD}...${NEW_HEAD}" "$STATE/gh.log" || true; }
+all_deleted() { echo "$(sorted "$(deleted_ids multi-ubi9)")|$(deleted_ids single)|$(deleted_ids single-ubi9)"; }
+ALL_DEL="${MULTI_DEL}|302|202"
+# u_not_applied <label> <ERE> <pkg>...: each <pkg> has no `applied` and a not_applied reason
+# matching <ERE>.
+u_not_applied() {
+  local label=$1 re=$2 p
+  shift 2
+  for p in "$@"; do
+    check "${label}: ${p} not applied, the reason matching /${re}/" \
+      "$(jq -r --arg p "$p" --arg re "$re" '.packages[] | select(.package == $p)
+           | [(.applied == null), (.not_applied // "" | test($re))] | map(tostring) | join(" ")' "$PLAN" 2> /dev/null || true)" \
+      "true true"
+  done
+}
+echo ""
+echo "=== (u1) the default branch has not moved ==="
+u_apply
+check "(u1) exit 0, every package applied" "$RC $(all_deleted)" "0 $ALL_DEL"
+check "(u1) its head read once per package (before its DELETEs), no compare" "$(heads_read) $(compares)" "3 0"
+check "(u1) the checkout's HEAD read once, before anything was listed" \
+  "$(grep -c '^git rev-parse' "$STATE/calls.log") $(grep -n '' "$STATE/calls.log" | grep -m1 -E '^[0-9]+:git ' | cut -d: -f1)" "1 1"
+
+echo ""
+echo "=== (u2) a merge changed a pin file before the first package's DELETEs ==="
+rm -f "$STATE/summary.md"
+GITHUB_STEP_SUMMARY="$STATE/summary.md" GH_HEAD="$NEW_HEAD" \
+  GH_COMPARE_FILES="README.md images/chain-ubi9/Containerfile" u_apply
+check "(u2) exit 0, nothing deleted" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "0 0"
+u_not_applied "(u2)" "${NEW_HEAD}.*images/chain-ubi9/Containerfile" multi-ubi9 single single-ubi9
+check_grep "(u2) a ::notice:: names the new head and the pin file" \
+  "^::notice::GHCR cleanup stopped before deleting from multi-ubi9: .*${NEW_HEAD}.*images/chain-ubi9/Containerfile"
+check "(u2) the guard's head read and compare are the run's last calls: the busy guard's last look never came" \
+  "$(calls_before multi-ubi9 1)|$(grep -c 'runs?status=' "$STATE/gh.log" || true)|$(tail -n 2 "$STATE/calls.log" | paste -sd'|' -)" \
+  "|5|${HEAD_LOOK}|gh api repos/test-org/test-repo/compare/${PIN_HEAD}...${NEW_HEAD}"
+if grep -qE "^\| single-ubi9 \| ok \|.*\| 0 \(not applied\) \| .*${NEW_HEAD}" "$STATE/summary.md" 2>/dev/null; then
+  pass_case "(u2) summary written, single-ubi9 row says not applied and why"
+else fail_case "(u2) summary written, single-ubi9 row says not applied and why"; fi
+
+echo ""
+echo "=== (u2) a merge changes docker-bake.hcl after the first package's DELETEs ==="
+GH_HEAD="$NEW_HEAD" GH_HEAD_AFTER_DELETE=1 GH_COMPARE_FILES="docker-bake.hcl" u_apply
+check "(u2) mid-run: exit 0, multi-ubi9 applied, nothing after it" "$RC $(all_deleted)" "0 ${MULTI_DEL}||"
+u_not_applied "(u2) mid-run" "${NEW_HEAD}.*docker-bake\.hcl" single single-ubi9
+check "(u2) mid-run: multi-ubi9's verify passed" "$(plan_field multi-ubi9 .applied.verify)" ok
+
+echo ""
+echo "=== (u3) the default branch moved, but no pin file changed ==="
+GH_HEAD="$NEW_HEAD" GH_COMPARE_FILES="README.md docs/docker-bake.hcl images/multi-ubi9/image.yaml images/multi-ubi9/Containerfile.bak .github/workflows/build.yml images/chain-ubi9/README.md:images/chain-ubi9/NOTES.md" \
+  u_apply
+check "(u3) exit 0, every package applied" "$RC $(all_deleted)" "0 $ALL_DEL"
+check "(u3) one head read and one compare per package" "$(heads_read) $(compares)" "3 3"
+check "(u3) the head, the compare, then the five status queries are the last calls before the first DELETE" \
+  "$(calls_before multi-ubi9 7)" \
+  "${HEAD_LOOK}"$'\n'"gh api repos/test-org/test-repo/compare/${PIN_HEAD}...${NEW_HEAD}"$'\n'"${LOOK}"
+
+echo ""
+echo "=== (u4) the default branch's head cannot be read ==="
+GH_HEAD_FAIL=1 u_apply
+check "(u4) exit 1, nothing deleted" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "1 0"
+u_not_applied "(u4)" "cannot read the default branch's head" multi-ubi9 single single-ubi9
+check_grep "(u4) gh's error is reported" "default-branch guard: cannot read the default branch's head: .*HTTP 500"
+GH_HEAD_BAD=1 u_apply
+check "(u4) a head answer without a commit sha: exit 1, nothing deleted" \
+  "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "1 0"
+
+echo ""
+echo "=== (u5) the default branch moved and the compare fails ==="
+GH_HEAD="$NEW_HEAD" GH_COMPARE_FAIL=1 u_apply
+check "(u5) exit 1, nothing deleted" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "1 0"
+u_not_applied "(u5)" "${NEW_HEAD}.*comparison cannot be read" multi-ubi9 single single-ubi9
+
+echo ""
+echo "=== (u6) the pins may have changed: rewritten history, a renamed pin file, the 300-file cap ==="
+GH_HEAD="$NEW_HEAD" GH_COMPARE_STATUS=diverged GH_COMPARE_FILES="README.md" u_apply
+check "(u6) not ahead (diverged): exit 0, nothing deleted" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "0 0"
+u_not_applied "(u6) diverged" "${NEW_HEAD}.*diverged" multi-ubi9
+GH_HEAD="$NEW_HEAD" GH_COMPARE_FILES="images/chain-ubi9/Containerfile:attic/chain-ubi9.Containerfile" u_apply
+check "(u6) a pin file renamed away: exit 0, nothing deleted" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "0 0"
+u_not_applied "(u6) renamed" "${NEW_HEAD}.*images/chain-ubi9/Containerfile" multi-ubi9
+GH_HEAD="$NEW_HEAD" GH_COMPARE_NOISE=300 u_apply
+check "(u6) 300 files changed (the API lists no more): exit 0, nothing deleted" \
+  "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "0 0"
+u_not_applied "(u6) 300 files" "${NEW_HEAD}.*300 files" multi-ubi9
+GH_HEAD="$NEW_HEAD" GH_COMPARE_NOISE=299 u_apply
+check "(u6) control: 299 unrelated files: exit 0, every package applied" "$RC $(all_deleted)" "0 $ALL_DEL"
+
+echo ""
+echo "=== (u7) the guard is --apply only; a checkout without HEAD is a setup error ==="
+GIT_HEAD_FAIL=1 u_apply
+check "(u7) --apply, HEAD cannot be read: exit 2 before any gh or crane call" \
+  "$RC $(cat "$STATE/gh.log" "$STATE/crane.log" | wc -l | tr -d ' ')" "2 0"
+check_grep "(u7) ... saying why" "^ERROR: .*HEAD"
+GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+  run_purge --package multi-ubi9 --package single --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(u7) a dry-run with the workflow's variables: exit 0, no git call, no head read" \
+  "$RC $(grep -c '^git ' "$STATE/calls.log" || true) $(heads_read)" "0 0 0"
 
 # ---------------------------------------------------------------------------
 # (i) Circuit breaker.

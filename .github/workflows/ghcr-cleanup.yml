@@ -8,7 +8,11 @@ name: GHCR Cleanup
 #
 # REPORT-ONLY unless both: the repository variable GHCR_CLEANUP_APPLY is 'true', AND the run is
 # the weekly schedule or a manual run with `apply` ticked that was started from the default
-# branch. Whatever ref a manual run starts from, the repo pins are read from the default branch.
+# branch. Whatever ref a manual run starts from, the repo pins are read from the default branch,
+# once, at checkout: right before each package's first DELETE the script reads the default
+# branch's head again, and if a merge since then changed a pin file (images/*/Containerfile,
+# docker-bake.hcl), or the API cannot show that none changed, it deletes nothing more (the next
+# run re-plans; exit 1 only when the API cannot answer).
 # This workflow is the only place that deletes: scripts/ghcr-purge.sh refuses --apply unless
 # GITHUB_WORKFLOW_REF names this file (builds wait only for runs of this workflow).
 # Runbook (dry-run review, enabling, restores): CONTRIBUTING.md, "GHCR retention & cleanup".
@@ -61,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: read    # checkout
+      contents: read    # checkout; the default branch's head and compare (pins guard)
       actions: read     # busy guard: see active build.yml runs (GHCR publish lock)
       packages: write   # list and delete package versions (the only write scope)
     steps:

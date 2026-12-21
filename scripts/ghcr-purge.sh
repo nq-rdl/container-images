@@ -57,6 +57,14 @@
 #     listing, and stops it before each package's first DELETE: that package and the rest are
 #     not applied (`not_applied` in the plan; exit 0 unless something else failed). A dry-run
 #     without the variables skips the guard: it deletes nothing;
+#   - default-branch guard (with --apply and GITHUB_REPOSITORY): the repo pins are read once,
+#     from the checkout (its HEAD is recorded at the start). Right before each package's
+#     DELETEs, just before the busy guard's last look, the default branch's head is read from
+#     the API. If it moved, the compare <HEAD>...<head> must show it strictly ahead with no file
+#     the pin scan reads (PIN_GLOBS: images/*/Containerfile, docker-bake.hcl) changed, renamed
+#     included. If one changed, or may have (history rewritten, or a file list at the API's
+#     300-file cap), that package and the rest are not applied (::notice::, exit 0: the next
+#     run re-plans with the new pins); if the API cannot answer, likewise, with exit 1;
 #   - with --apply, each package's tags are re-resolved right before its DELETEs, and the package
 #     is skipped if any tag was added, removed or moved since planning;
 #   - DELETEs go parents first; a version whose parent's DELETE failed is not deleted;
@@ -70,16 +78,19 @@
 #
 # Environment: GHCR_ORG (default nq-rdl); gh credentials (GH_TOKEN or `gh auth login`) that can
 # list, and with --apply delete, the org's package versions (and, for the busy guard, read
-# Actions runs); crane logged in to ghcr.io for private packages; GHCR_CLEANUP_BUSY_WORKFLOWS
-# and GITHUB_REPOSITORY for the busy guard; GITHUB_WORKFLOW_REF for --apply (see above);
+# Actions runs; for the default-branch guard, read the repository's commits); crane logged in
+# to ghcr.io for private packages; GHCR_CLEANUP_BUSY_WORKFLOWS and GITHUB_REPOSITORY for the
+# busy guard; GITHUB_WORKFLOW_REF for --apply (see above); git and a checkout (its HEAD) for
+# --apply with GITHUB_REPOSITORY;
 # NOW_EPOCH overrides the clock and GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 lifts the
 # workflow-only rule (both for the hermetic tests only); GITHUB_STEP_SUMMARY, when set,
 # receives the per-package table.
 #
 # Exit: 0 every package planned (and applied) cleanly, or a build was running (the run stopped);
 # 1 a package aborted, a DELETE failed, post-apply verify failed (the packages after a failed
-# verify are not applied: `not_applied` in the plan), or the busy guard could not query the
-# Actions API; 2 usage or setup error (including --apply outside the ghcr-cleanup.yml workflow).
+# verify are not applied: `not_applied` in the plan), or the busy guard or the default-branch
+# guard could not query the API; 2 usage or setup error (including --apply outside the
+# ghcr-cleanup.yml workflow, or a checkout whose HEAD cannot be read).
 # Tests: tests/test-ghcr-cleanup.sh (`pixi run test-ghcr-cleanup`).
 set -euo pipefail
 
@@ -151,6 +162,20 @@ fi
 [ -d images ] || die "run from the repo root (no images/ in $(pwd))"
 for t in gh crane jq; do command -v "$t" > /dev/null 2>&1 || die "${t} not found on PATH"; done
 
+# The commit the repo pins are read from: the checkout's HEAD (the workflow checks out the
+# default branch). --apply compares it with the default branch's head before each package's
+# DELETEs (pins_current). Only --apply with GITHUB_REPOSITORY (a workflow run, or the tests'
+# override) reads it; a dry-run or a local plan never runs git.
+PIN_COMMIT=""
+if [ "$APPLY" = 1 ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+  [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+    || die "GITHUB_REPOSITORY is not owner/repo (got '${GITHUB_REPOSITORY}')"
+  command -v git > /dev/null 2>&1 || die "git not found on PATH (--apply compares the checkout's HEAD with the default branch)"
+  PIN_COMMIT=$(git rev-parse --verify HEAD 2> /dev/null) || PIN_COMMIT=""
+  [[ "$PIN_COMMIT" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+    || die "--apply reads the repo pins from a git checkout, but its HEAD cannot be read in $(pwd) (got '${PIN_COMMIT}')"
+fi
+
 # ---------------------------------------------------------------------------------------------
 # Allowlist
 # ---------------------------------------------------------------------------------------------
@@ -217,6 +242,72 @@ busy() {
   return 2
 }
 
+# ---------------------------------------------------------------------------------------------
+# Default-branch guard (--apply with GITHUB_REPOSITORY, i.e. in the workflow). The repo pins are
+# read once, from the checkout (PIN_COMMIT), but a merge to the default branch during the run
+# can pin a digest this run is about to delete; the busy guard sees build runs only. So right
+# before each package's DELETEs it reads the default branch's head (repos/<repo>/commits lists
+# the default branch, newest first). pins_current returns 0 when the head is PIN_COMMIT, or
+# when the compare PIN_COMMIT...head shows the head strictly ahead with no file the pin scan
+# reads changed (pin_source, both the name and the name before a rename); 1 (PINS_WHY says
+# why) when one changed, or may have: not ahead (history was rewritten, and a three-dot
+# compare would not show what the head lacks), or a file list at the API's 300-file cap; 2
+# (PINS_WHY) when the API cannot tell. Without PIN_COMMIT it returns 0: only a dry-run (which
+# deletes nothing) or the tests' override without GITHUB_REPOSITORY gets there.
+# ---------------------------------------------------------------------------------------------
+# pin_source <path>: 0 if a PIN_GLOBS glob matches <path> (in [[ ]] a * also matches /, so it can
+# only err toward a path the pin scan does not read).
+pin_source() {
+  local g
+  for g in "${PIN_GLOBS[@]}"; do
+    # shellcheck disable=SC2053  # unquoted on purpose: the glob is the pattern
+    if [[ "$1" == $g ]]; then return 0; fi
+  done
+  return 1
+}
+PINS_WHY=""
+pins_current() {
+  local out head meta status n names f changed=()
+  [ -n "$PIN_COMMIT" ] || return 0
+  if ! out=$(gh api "repos/${GITHUB_REPOSITORY}/commits?per_page=1" 2> "$WORK/head.err"); then
+    PINS_WHY="cannot read the default branch's head: $(oneline "$WORK/head.err" 200)"
+    return 2
+  fi
+  if ! head=$(printf '%s\n' "$out" \
+         | jq -er '.[0].sha | select(type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$"))' 2> /dev/null); then
+    PINS_WHY="cannot read the default branch's head: unexpected answer: $(printf '%s' "$out" | tr '\n' ' ' | head -c 200)"
+    return 2
+  fi
+  [ "$head" != "$PIN_COMMIT" ] || return 0
+  if ! out=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${PIN_COMMIT}...${head}" 2> "$WORK/head.err"); then
+    PINS_WHY="the default branch moved from ${PIN_COMMIT} (the repo pins' commit) to ${head}, and the comparison cannot be read: $(oneline "$WORK/head.err" 200)"
+    return 2
+  fi
+  if ! meta=$(printf '%s\n' "$out" | jq -er '
+         select((.status | type) == "string" and (.files | type) == "array"
+                and all(.files[]; (.filename | type) == "string"))
+         | "\(.status) \(.files | length)"' 2> /dev/null) \
+     || ! names=$(printf '%s\n' "$out" | jq -r '.files[] | .filename, (.previous_filename | strings)' 2> /dev/null); then
+    PINS_WHY="the default branch moved from ${PIN_COMMIT} (the repo pins' commit) to ${head}, and the comparison cannot be read: unexpected answer: $(printf '%s' "$out" | tr '\n' ' ' | head -c 200)"
+    return 2
+  fi
+  read -r status n <<< "$meta"
+  if [ "$status" != ahead ]; then
+    PINS_WHY="the default branch moved from ${PIN_COMMIT} (the repo pins' commit) to ${head}, which is not ahead of it (${status}: rewritten history), so its repo pins may differ"
+    return 1
+  fi
+  if [ "$n" -ge 300 ]; then
+    PINS_WHY="the default branch moved from ${PIN_COMMIT} (the repo pins' commit) to ${head}, changing ${n} files, as many as the API lists, so a repo pin file may be among them"
+    return 1
+  fi
+  while IFS= read -r f; do
+    if [ -n "$f" ] && pin_source "$f"; then changed+=("$f"); fi
+  done <<< "$names"
+  [ "${#changed[@]}" -gt 0 ] || return 0
+  PINS_WHY="the default branch moved from ${PIN_COMMIT} (the repo pins' commit) to ${head}, changing repo pin file(s) $(printf '%s\n' "${changed[@]}" | sort -u | paste -sd' ' -)"
+  return 1
+}
+
 rc=0
 busy || rc=$?
 case "$rc" in
@@ -231,9 +322,14 @@ esac
 # Plan
 # ---------------------------------------------------------------------------------------------
 # Repo pins: every ghcr.io/<org>/<pkg>[:tag]@sha256:<64hex>, comment lines included (keeping a
-# version is always safe).
+# version is always safe), in the files PIN_GLOBS match. The default-branch guard
+# (pin_source) matches changed paths against the same globs.
+PIN_GLOBS=('images/*/Containerfile' 'docker-bake.hcl')
 PIN_FILES=()
-for f in images/*/Containerfile docker-bake.hcl; do if [ -f "$f" ]; then PIN_FILES+=("$f"); fi; done
+for g in "${PIN_GLOBS[@]}"; do
+  # shellcheck disable=SC2086  # unquoted on purpose: the glob expands to the files
+  for f in $g; do if [ -f "$f" ]; then PIN_FILES+=("$f"); fi; done
+done
 # pins_of <pkg>: JSON array of the pinned digests; 1 if a pin file cannot be read (the reason is
 # in $WORK/grep.err). grep exits 1 for "no match" but 2 for a read error, which must not pass
 # for "no pins": that would make the pinned versions deletable.
@@ -487,8 +583,24 @@ apply_package() {
        > "$d/delete.tsv" 2> "$d/jq.err"; then
     mark_abort "$pkg" "cannot read the plan's deletions: $(oneline "$d/jq.err" 200)"; return
   fi
-  # The busy guard's last look before this package's DELETEs, after everything else: a build
-  # that starts after it sees this run active and waits (publish lock) until the run has ended.
+  # The last looks before this package's DELETEs, after everything else. First the
+  # default-branch guard: a merge that changed a repo pin since this run read them stops it.
+  rc=0
+  pins_current || rc=$?
+  case "$rc" in
+    1) echo "::notice::GHCR cleanup stopped before deleting from ${pkg}: ${PINS_WHY}. The next run re-plans with the current pins."
+       summary "GHCR cleanup stopped before deleting from ${pkg}: ${PINS_WHY}. The next run re-plans with the current pins."
+       STOP=$PINS_WHY
+       not_applied "$pkg" "not applied: ${STOP}; nothing deleted, the next run re-plans"
+       return ;;
+    2) echo "ERROR: default-branch guard: ${PINS_WHY}" >&2
+       STOP="the default-branch guard could not tell whether the repo pins changed (${PINS_WHY})"
+       RC=1
+       not_applied "$pkg" "not applied: ${STOP}; nothing deleted"
+       return ;;
+  esac
+  # Then the busy guard: a build that starts after it sees this run active and waits (publish
+  # lock) until the run has ended.
   rc=0
   busy || rc=$?
   case "$rc" in
@@ -543,8 +655,9 @@ apply_package() {
 
 if [ "$APPLY" = 1 ]; then
   echo ""
-  # STOP, once set (a failed post-delete verify, or the busy guard before a package's DELETEs),
-  # leaves every later package unapplied. Planning aborts (RC=1) still fail the run.
+  # STOP, once set (a failed post-delete verify, or the default-branch or busy guard before a
+  # package's DELETEs), leaves every later package unapplied. Planning aborts (RC=1) still fail
+  # the run.
   STOP=""
   for pkg in "${TARGETS[@]}"; do
     [ "$(jq -r '.status == "ok" and (.delete | length) > 0' "$WORK/$pkg/plan.json")" = true ] || continue
@@ -589,6 +702,6 @@ else
   echo "Report only: nothing was deleted. Re-run with --apply to delete the versions marked DELETE."
 fi
 if [ "$RC" -ne 0 ]; then
-  echo "Exit 1: a package aborted, a DELETE failed or post-apply verify failed (see ABORT / FAILED lines)."
+  echo "Exit 1: a package aborted, a DELETE failed, post-apply verify failed or a guard could not query the API (see ABORT / FAILED / NOT APPLIED lines)."
 fi
 exit "$RC"

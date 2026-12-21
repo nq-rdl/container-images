@@ -203,6 +203,18 @@ progress.
   error in a row fails the job rather than push. Only a complete check that
   finds no active cleanup lets the job push.
 
+The repo pins are read once, from the default branch as the run checked it
+out. A merge to the default branch during the run could pin a version that the
+run is about to delete, and the build check does not see merges. So right
+before each package's first deletion, just before that build check, the run
+also reads the default branch's head through the API. If the head has moved,
+the API's comparison must show that no file the pin scan reads
+(`images/*/Containerfile`, `docker-bake.hcl`) has changed. If one has, or may
+have (rewritten history, or 300 or more changed files, the most the comparison
+lists), that package and the ones after it are not applied, with a notice, and
+the next run re-plans with the new pins. If the API cannot answer, they are not
+applied either, and the run fails.
+
 Each run is active before it checks the other side, so a deletion and a push
 cannot overlap. A build that starts after the cleanup's last check waits for the
 cleanup to end. A build that started earlier stops the deletions. `build.yml`
