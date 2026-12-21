@@ -182,6 +182,9 @@ Tags are digest-pinned in git, so rollback is a git revert:
   tracking issue for its migration. Adding one is a policy change, not a formality.
 - Pin the base image by digest (`registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:…`);
   the `base-drift.yml` workflow opens a PR to bump the digest when the upstream tag moves.
+  These PRs run the normal PR checks and carry `skip-changelog`. The weekly run re-pushes an open
+  `base-drift/<image>` branch only if its bumped `Containerfile` changes (e.g. the digest moved
+  again), so "Update branch" on one is safe.
   Pin runtime versions via `ARG`.
 - Include OCI labels: `org.opencontainers.image.title`, `.description`, `.source`, `.vendor`, `.licenses`
 - Set `org.opencontainers.image.vendor` to `"Research Data Laboratory"` — this value must be consistent across all images

@@ -193,6 +193,8 @@ Required before the flow above works end-to-end:
   label) permissions. The App already drives the sibling repos (`agent-skills`,
   `agent-extensions`) — install it here with the same access and set `vars.RELEASE_APP_ID` +
   `secrets.RELEASE_APP_PRIVATE_KEY`.
+  `base-drift.yml` uses the same App (a token scoped to `contents` + `pull requests` write) to
+  push its `base-drift/<image>` branches and open their PRs, so that CI runs on them.
 - Because the new flow never pushes to `main` (all release content lands via the merged PR), the
   App needs **no** branch-protection bypass. If the old tag-driven flow's direct-push bypass was
   ever added, remove it — it is no longer needed.

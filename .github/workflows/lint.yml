@@ -59,3 +59,16 @@ jobs:
 
       - name: Run changie length linter tests
         run: python3 -m unittest discover -s tests -p test_check_changie_length.py
+
+  # Hermetic (local bare repo, stub gh; no network): base-drift.yml's PR step pushes the bump
+  # branch only when its Containerfile changed, leases the force-push, and opens labelled PRs.
+  base-drift-pr-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pyyaml
+        run: python3 -m pip install --user pyyaml==6.0.3
+
+      - name: Run base-drift PR step tests
+        run: bash tests/test-base-drift-pr.sh
