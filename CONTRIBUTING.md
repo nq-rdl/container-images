@@ -137,6 +137,102 @@ Tags are digest-pinned in git, so rollback is a git revert:
    For an immediate fix, `workflow_dispatch` **Build Images** with the specific
    `image` from the last known-good commit.
 
+## GHCR retention & cleanup
+
+`.github/workflows/ghcr-cleanup.yml` runs `scripts/ghcr-purge.sh` every Sunday
+at 03:17 UTC. It deletes the GHCR versions of this repo's images that nothing can
+pull any more. **It is report-only until a maintainer enables deletion** (see the
+runbook below). Until then each run only plans: its summary table and the
+`ghcr-cleanup-plan-*` artifact show what it would delete.
+
+### What is retained
+
+Only this repo's packages are touched: the `name:` of each `images/*/image.yaml`
+whose directory has a `Containerfile` (the name must equal the directory), plus
+its `{service}` alias. Within each package a version is deleted only if none of
+the following reaches it:
+
+- every tag in the registry (not only the tags in `image.yaml`), and every
+  version the Packages API shows as tagged;
+- every `ghcr.io/nq-rdl/<package>[:tag]@sha256:…` digest pinned in
+  `images/*/Containerfile` or `docker-bake.hcl` (the chained-image pins);
+- every untagged version created or updated in the last 30 days
+  (`min_age_days`);
+- the newest superseded build (an old untagged index or manifest that no other
+  version references) that no other rule keeps.
+
+Reachable means the version itself plus everything it leads to. That includes
+every platform child of a multi-arch index, buildx attestation manifests, and any
+manifest whose `subject` is kept. If anything is uncertain the package is skipped
+and the run fails. That happens when a tag points outside the version listing, a
+manifest cannot be fetched, a kept manifest references a missing digest, or more
+than 100 versions would go. The run is also skipped while a **Build Images**
+(`build.yml`) run is queued or in progress, and this is checked again before
+deleting. Each package's tags are re-checked just before its versions are
+deleted.
+
+A digest pinned **outside this repo** (for example in a production manifest) is
+only guaranteed to survive while a tag points at it, for 30 days after it was
+last created or updated, or while it is the package's newest superseded build.
+After that a cleanup may delete it.
+
+### Enabling deletion
+
+1. Give this repository the **Admin** role on every allowlisted package, both
+   the canonical `-ubi9` and the alias (package page → **Package settings** →
+   **Manage Actions access**). Without that role the workflow's `GITHUB_TOKEN`
+   may be unable to list or delete that package's versions. The run then
+   reports the package as aborted, or its deletions as failed, and exits 1.
+2. **Actions** → **GHCR Cleanup** → **Run workflow** with `apply` unticked.
+   Review the summary table and the plan artifact:
+
+   ```bash
+   jq -r '.packages[] | select(.package == "bun-ubi9")
+          | (.keep[] | "KEEP   \(.id) \(.why) \(.tags | join(","))"),
+            (.delete[] | "DELETE \(.id) \(.digest)")' ghcr-cleanup-plan.json
+   ```
+
+   For a multi-arch package (`bun-ubi9`), each tagged index and both of its
+   `linux/amd64` and `linux/arm64` children must be `KEEP`. For a bake image
+   (`r-base-ubi9`), the index, its platform child and its attestation manifest
+   must be `KEEP`, as must the digest `jamovi-deps-ubi9` pins and its children.
+3. Set the repository variable `GHCR_CLEANUP_APPLY` to `true` (**Settings** →
+   **Secrets and variables** → **Actions** → **Variables**). Then run the
+   workflow with `apply` ticked and `package` set to one package, e.g.
+   `bun-ubi9`.
+4. Check that the run's post-delete verify passed, then pull on both
+   architectures:
+
+   ```bash
+   docker pull --platform linux/amd64 ghcr.io/nq-rdl/bun-ubi9:latest
+   docker pull --platform linux/arm64 ghcr.io/nq-rdl/bun-ubi9:latest
+   ```
+
+5. From then on the weekly schedule deletes. To pause it, set
+   `GHCR_CLEANUP_APPLY` to anything but `true`.
+
+GitHub may refuse to delete a public version with more than 5,000 downloads.
+If it does, the run reports that deletion as failed and keeps that version's
+children.
+
+To plan locally, run `pixi run -- bash scripts/ghcr-purge.sh --package bun-ubi9`.
+This needs `gh` logged in with a token that can read the org's packages, and
+crane logged in to `ghcr.io` for private packages. The script is dry-run unless
+you pass `--apply`. It also takes `--min-age-days`, `--keep-superseded`,
+`--max-delete` and `--plan-out`. Its hermetic tests run with
+`pixi run test-ghcr-cleanup`.
+
+### Restoring a deleted version
+
+GHCR keeps deleted versions restorable for 30 days, and the plan artifact is
+kept for 30 days too. Its `packages[].applied.deleted` lists the version ids each
+run deleted. If the post-delete verify fails, the job log prints the restore
+commands for that package. To restore one version:
+
+```bash
+gh api -X POST /orgs/nq-rdl/packages/container/<package>/versions/<id>/restore
+```
+
 ## Containerfile conventions
 
 - Use `Containerfile`, not `Dockerfile`
