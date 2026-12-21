@@ -32,6 +32,7 @@
 #   (l) index misses a declared platform  (m) single-platform manifest  (n) empty index
 #   (o) crane manifest fails              (p) image.yaml missing        (q) flow-sequence platforms
 #   (q2) quoted/spaced platforms key      (q3) anchored, quoted flow or duplicate platforms key
+#   (q4) an image.yaml layout declared_platforms does not follow (anchor/tag on the key, ...)
 #   (r) no platforms: key -> linux/amd64  (s) manifest fetched as repo@digest, never repo:tag@digest
 #   (t) two platforms, arm64 as arm64/v8  (u) already pinned -> no manifest call
 #   (v) one image refused, another repinned in the same run (exit 1)
@@ -48,6 +49,10 @@
 # of (q2) as "no key", so the linux/amd64 default let an index without the declared linux/arm64
 # through (REPIN, exit 0); it repinned the quoted flow list and the duplicate key of (q3) the same
 # way, and refused the anchored list only with a message that did not name the line.
+# (q4) came with the second review (the verifier's cases: an anchor or tag on the key, a flow
+# mapping on the `---` line, an indented root mapping, an escaped quoted key; plus an LS line break
+# and a multi-line quoted value). Against the reader that only knew more key spellings the suite
+# went 133 passed, 35 failed: it repinned all seven onto an index that lacks a platform yq reads.
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/scripts/repin-chained-base.sh"
@@ -743,6 +748,36 @@ done <<'TABLE'
 anchored list|name: test\nplatforms: &p\n  - linux/amd64\n  - linux/arm64\n|has a 'platforms:' key but none parsed .*: line 2: platforms: &p$
 quoted key, flow sequence|name: test\n"platforms": [linux/amd64, linux/arm64]\n|has a 'platforms:' key but none parsed .*: line 2: "platforms": \[
 key twice|platforms:\n  - linux/amd64\n'platforms':\n  - linux/arm64\n|has more than one top-level 'platforms:' key \(lines 1 and 3\)
+TABLE
+
+echo ""
+echo "=== (q4) an image.yaml layout the reader does not follow -> refused before any manifest call ==="
+# YAML (and yq in build.yml) reads a platforms list from each file below that differs from what a
+# reader skipping the line would take: linux/amd64 + linux/arm64 for the first six, the
+# linux/amd64 default for the multi-line quoted value (the platforms: line is inside it). Against
+# an index that covers only what that reader takes (MANIFEST_MODE), the script must refuse.
+# label | MANIFEST_MODE | image.yaml (printf %b) | ERE the output must match after "image.yaml "
+while IFS='|' read -r label mode body re; do
+  reset_images
+  make_cf "test-img-q4" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+  printf '%b' "$body" > "$SANDBOX/images/test-img-q4/image.yaml"
+  ORIGINAL_CONTENT=$(file_content "test-img-q4")
+  CRANE_MODE=new_digest MANIFEST_MODE=$mode run_script_rc "images/test-img-q4"
+  assert_refused "(q4) $label" "test-img-q4" "$ORIGINAL_CONTENT" \
+    "^ERROR: images/test-img-q4/Containerfile .*image\.yaml uses an unsupported image\.yaml layout \($re"
+  if [ -z "$(manifest_calls)" ]; then
+    pass_case "(q4) $label: no manifest fetched"
+  else
+    fail_case "(q4) $label: manifest fetched anyway: $(manifest_calls)"
+  fi
+done <<'TABLE'
+anchor on the key|amd64|name: test\n&k platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: &k platforms:\)
+tag on the key|amd64|name: test\n!!str platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: !!str platforms:\)
+flow mapping on the --- line|amd64|--- {name: test, platforms: [linux/amd64, linux/arm64]}\n|line 1: --- \{name: test, platforms: \[linux/amd64, linux/arm64\]\}\)
+indented root mapping|amd64|  name: test\n  platforms:\n    - linux/amd64\n    - linux/arm64\n|line 1:   name: test\)
+escaped double-quoted key|amd64|name: test\n"platform\\x73":\n  - linux/amd64\n  - linux/arm64\n|line 2: "platform\\x73":\)
+LS (U+2028) line break inside a line|amd64|name: test\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: name: test
+multi-line quoted value over a platforms: line|arm64|name: test\ndescription: "a\nplatforms:\n  - linux/arm64\nz: q"\n|line 2: description: "a\)
 TABLE
 
 echo ""

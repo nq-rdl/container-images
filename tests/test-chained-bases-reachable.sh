@@ -14,8 +14,9 @@
 # .github/workflows/validate-base-pins.yml, where crane is provided by the local
 # ./.github/actions/setup-crane (pinned to the pixi.lock version) and jq is ensured by an
 # explicit step. Platforms are read from image.yaml by declared_platforms (scripts/lib/platforms.sh,
-# awk, no yq dependency); image.yaml uses a top-level `platforms:` block list, and any form that
-# reader cannot follow (flow sequence, anchor, tag, second key, ...) fails the image.
+# awk, no yq dependency); image.yaml uses a top-level `platforms:` block list in the simple layout
+# that reader takes, and any other layout (flow list, anchor or tag on the key, indented or
+# multi-document file, multi-line quoted value, ...) fails the image.
 #
 # Offline tests: tests/test-chained-bases-reachable-mocked.sh runs this script against a stub
 # crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
@@ -100,9 +101,9 @@ for cf in images/*/Containerfile; do
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
   # Block-sequence `platforms:` items, or linux/amd64 when there is no key (matches the yq step's
-  # `(.platforms // ["linux/amd64"])`). A declaration the reader cannot follow (flow sequence,
-  # anchor, tag, second key, ...) fails loudly instead of silently defaulting to linux/amd64 and
-  # under-checking coverage.
+  # `(.platforms // ["linux/amd64"])`). A file the reader does not read exactly as YAML does
+  # (flow list, anchor or tag on the key, indented or multi-document file, ...) fails loudly
+  # instead of silently defaulting to linux/amd64 and under-checking coverage.
   if ! want=$(declared_platforms "$yaml" 2>&1); then
     fail "$cf: ${yaml} ${want}"; continue
   fi

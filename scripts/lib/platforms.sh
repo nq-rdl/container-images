@@ -36,22 +36,33 @@
 #       from: 'invalid wanted platform "..."' (a <want>) or 'invalid index platform "..."' (<have>).
 #
 #   declared_platforms <image.yaml>
-#       Prints the platforms image.yaml declares, one per line, in file order: the items of the
-#       top-level platforms key's block sequence (`- item` lines at one indentation; quotes and
-#       comments stripped), or linux/amd64 when the file has no top-level platforms key (the
-#       default every base-pin check uses). The key may be spelled `platforms:`,
-#       `"platforms":` or `'platforms':`, with spaces before the colon. Status 1, so that a
-#       declaration this reader cannot follow fails rather than silently checking linux/amd64
-#       only, when the file does not exist ("not found"), or when it has
-#         * a platforms key with a value on its line (a flow sequence, anchor, alias, tag, block
-#           scalar, scalar or null), a key-like line YAML may read differently, or a key with no
-#           items ("has a 'platforms:' key but none parsed ...");
-#         * a second top-level platforms key ("has more than one top-level 'platforms:' key ...");
-#         * an item that is not an os/arch-shaped plain or quoted scalar at the first item's
-#           indentation ("has a 'platforms:' item this reader cannot parse ...");
-#         * no platforms key but a column-0 flow mapping, `? ` explicit key or `<<` merge key that
-#           could hold one ("cannot tell whether it declares platforms ...").
-#       The workflows read image.yaml with yq (`(.platforms // ["linux/amd64"])[]`) instead.
+#       Prints the platforms image.yaml declares, one per line, in file order, or linux/amd64 when
+#       the file has no top-level platforms key: what the workflows read with yq,
+#       `(.platforms // ["linux/amd64"])[]`. It reads only a layout it fully understands, so it
+#       either reads what YAML reads or fails (status 1); a file it cannot follow never falls
+#       back to the default. The layout (CRLF line ends and a UTF-8 BOM are fine):
+#         * a block mapping at column 0, optionally after one `---` line: every non-blank,
+#           non-comment column-0 line is a key followed by optional spaces and a colon, the key a
+#           plain [A-Za-z_][A-Za-z0-9_.-]* name or that name in matching ' or " quotes (no
+#           escapes); a `...` line may end the file;
+#         * the platforms key (`platforms:`, `"platforms":`, `'platforms':`, `platforms :`) has
+#           nothing but a comment after the colon, and is followed by a block sequence of `- item`
+#           lines at one indentation: each item a plain or quoted [A-Za-z][A-Za-z0-9._/-]* scalar
+#           (a plain one not a YAML bool or null word), comments stripped;
+#         * every other value, at any depth, ends on its line or is a block scalar (| or >): a
+#           plain scalar, a quoted scalar or a [ ] list of plain or quoted items closed on the
+#           same line, or an alias, each optionally after an anchor or tag; no { } mapping and no
+#           ? or : entry.
+#       Status 1 when the file does not exist ("not found") or, with the line, for anything else:
+#         * "uses an unsupported image.yaml layout (line N: ...): <why>": an anchor, tag, alias,
+#           flow collection, `?` or `-` entry, directive, escaped key or other non-key at column
+#           0, a `---` that is not the first content line or has content after it, content after
+#           `...`, an indented first line, a value that continues on the next line, or a CR, NEL,
+#           LS or PS inside a line (YAML breaks the line there, awk does not);
+#         * "has a 'platforms:' key but none parsed (only block-sequence supported): ..." (a value
+#           on the key line: flow sequence, anchor, alias, tag, block scalar, scalar, null; or no
+#           items), "has more than one top-level 'platforms:' key ...", "has a 'platforms:' item
+#           this reader cannot parse ...".
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -113,28 +124,76 @@ declared_platforms() {
     printf '%s\n' "not found" >&2; return 1
   fi
   # POSIX awk only (gawk, mawk, busybox and the BSD awk of macOS), in the C locale so it works on
-  # bytes (CR and a UTF-8 BOM are dropped). It prints "ok" and then the platforms, or a single
-  # "error <reason>" line; the header above lists what it accepts. key_like matches every
-  # column-0 line that may be a platforms key, key only the spellings it reads; blank and
-  # comment lines never end the block, and any other line in it must be an item.
+  # bytes. It prints "ok" and then the platforms, or a single "error <reason>" line. A whitelist:
+  # each line must fit the layout in the header above, so a construct YAML reads differently (an
+  # anchor on the key, a key inside a multi-line quoted value, ...) is refused, not skipped.
+  # A column-0 line can only be read wrongly from inside something an earlier line left open (a
+  # quoted scalar or flow collection: block scalars and plain scalars end at column 0), so every
+  # value must end on its line (simple()) and the column-0 lines must be keys.
   out=$(LC_ALL=C awk -v sq="'" '
     function bad(msg) { err = msg; exit }
+    function layout(why,   shown) {
+      shown = line
+      gsub(/\r/, "\\r", shown)
+      bad("uses an unsupported image.yaml layout (line " NR ": " shown "): " why)
+    }
     function item_error() {
       bad("has a " K " item this reader cannot parse (line " NR ": " line "); write the list as " \
           sq "  - os/arch" sq " lines at one indentation")
     }
+    # simple(r): 1 when r, the rest of a line from where a YAML node starts, opens nothing that
+    # continues on the next line; 0 for anything this reader does not follow.
+    function simple(r,   p, re) {
+      while (1) {
+        if (r == "" || r ~ /^#/) return 1
+        if (r ~ /^-([ \t]|$)/) { sub(/^-[ \t]*/, "", r); continue }       # "- " entry
+        if (r ~ /^&[A-Za-z0-9_-]+([ \t]|$)/ || r ~ /^![^ \t]*([ \t]|$)/) {  # anchor, tag
+          sub(/^[&!][^ \t]*[ \t]*/, "", r); continue
+        }
+        if (r ~ /^[*]/) return r ~ /^[*][A-Za-z0-9_-]+[ \t]*(#.*)?$/     # alias
+        if (r ~ /^[|>]/) return r ~ /^[|>][-+0-9]*([ \t]+(#.*)?)?$/      # block scalar header
+        if (substr(r, 1, 1) == "[") return r ~ flow                       # [ ] list, one line
+        if (r ~ /^"/ || substr(r, 1, 1) == sq) {                          # quoted, one line
+          re = (r ~ /^"/) ? dq : sq1
+          if (!match(r, re)) return 0
+          r = substr(r, RLENGTH + 1)
+          if (r ~ /^[ \t]*(#.*)?$/) return 1
+          if (r !~ /^ *:([ \t]|$)/) return 0
+          sub(/^ *:[ \t]*/, "", r); continue                              # it was a key
+        }
+        if (index(indicators, substr(r, 1, 1))) return 0
+        # A plain scalar: up to ": " (then it is a key and its value follows), " #" or the end.
+        if (!match(r, /:([ \t]|$)/)) return 1
+        p = RSTART
+        if (match(r, /[ \t]#/) && RSTART < p) return 1
+        r = substr(r, p + 1); sub(/^[ \t]+/, "", r)
+      }
+    }
     BEGIN {
-      K        = sq "platforms:" sq
-      key_like = "^[\"" sq "]?platforms[\"" sq "]?[ \t]*:"
-      key      = "^(platforms|\"platforms\"|" sq "platforms" sq ")[ \t]*:([ \t]|$)"
-      plain    = "^[A-Za-z0-9][A-Za-z0-9._/-]*$"
-      none     = "has a " K " key but none parsed (only block-sequence supported)"
+      K          = sq "platforms:" sq
+      name_re    = "[A-Za-z_][A-Za-z0-9_.-]*"
+      key        = "^(" name_re "|\"" name_re "\"|" sq name_re sq ") *:([ \t]|$)"
+      item_re    = "^[A-Za-z][A-Za-z0-9._/-]*$"
+      dq         = "^\"([^\"\\\\]|\\\\.)*\""
+      sq1        = "^" sq "([^" sq "]|" sq sq ")*" sq
+      fitem      = "(\"[^\"\\\\]*\"|" sq "[^" sq "]*" sq "|[A-Za-z0-9_./][A-Za-z0-9_./ -]*)"
+      flow       = "^\\[[ \t]*(" fitem "([ \t]*,[ \t]*" fitem ")*[ \t]*,?)?[ \t]*\\][ \t]*(#.*)?$"
+      indicators = "]{},?:%@`&*!|>"
+      breaks     = "\r|\302\205|\342\200\250|\342\200\251"
+      none       = "has a " K " key but none parsed (only block-sequence supported)"
+      top        = "a top-level line must be a plain or simply quoted key and a colon (no anchor, " \
+                   "tag, alias, flow collection, ? or - entry, directive or escape), a first --- " \
+                   "or a final ..."
+      oneline    = "a value must end on its line (plain, or quoted, or a [ ] list of plain or " \
+                   "quoted items) or be a block scalar; { } mappings and ? or : entries are not read"
     }
     {
       line = $0
       sub(/\r$/, "", line)
       if (NR == 1 && index(line, "\357\273\277") == 1) line = substr(line, 4)
+      if (line ~ breaks) layout("YAML reads its CR, NEL, LS or PS character as a line break")
       if (line ~ /^[ \t]*(#.*)?$/) next
+      if (ended) layout("nothing may follow the ... end marker")
       if (inblk) {
         if (line ~ /^-([ \t]|$)/) item_error()
         if (line ~ /^[ \t]/) {
@@ -144,34 +203,52 @@ declared_platforms() {
           else if (RLENGTH != indent) item_error()
           val = substr(line, RLENGTH + 2)
           sub(/^[ \t]+/, "", val); sub(/[ \t]+#.*$/, "", val); sub(/[ \t]+$/, "", val)
-          if (val ~ /^"[^"]*"$/ || val ~ ("^" sq "[^" sq "]*" sq "$"))
-            val = substr(val, 2, length(val) - 2)
-          if (val !~ plain) item_error()
+          quoted = (val ~ /^"[^"]*"$/ || val ~ ("^" sq "[^" sq "]*" sq "$"))
+          if (quoted) val = substr(val, 2, length(val) - 2)
+          if (val !~ item_re) item_error()
+          if (!quoted && tolower(val) ~ /^(y|n|yes|no|on|off|true|false|null)$/) item_error()
           items[++n] = val
           next
         }
         inblk = 0
       }
-      if (line ~ key_like) {
+      if (line ~ /^[ \t]/) {
+        if (!started) layout("the top-level mapping must start at column 0")
+        rest = line
+        sub(/^[ \t]+/, "", rest)
+        if (!simple(rest)) layout(oneline)
+        next
+      }
+      if (line ~ /^---([ \t]|$)/) {
+        if (started || marker) layout("--- may only start the file (one YAML document)")
+        if (line !~ /^---[ \t]*(#.*)?$/) layout("nothing may follow --- on its line")
+        marker = 1
+        next
+      }
+      if (line ~ /^[.][.][.]([ \t]|$)/) {
+        if (line !~ /^[.][.][.][ \t]*(#.*)?$/) layout("nothing may follow ... on its line")
+        ended = 1
+        next
+      }
+      if (line !~ key) layout(top)
+      started = 1
+      name = line
+      sub(/ *:.*$/, "", name)
+      if (name ~ /^"/ || substr(name, 1, 1) == sq) name = substr(name, 2, length(name) - 2)
+      rest = line
+      sub(/^[^:]*:[ \t]*/, "", rest)
+      if (name == "platforms") {
         if (keyline) bad("has more than one top-level " K " key (lines " keyline " and " NR ")")
         keyline = NR
-        rest = line
-        sub(/^[^:]*:/, "", rest); sub(/^[ \t]+/, "", rest)
-        if (line !~ key || (rest != "" && rest !~ /^#/))
-          bad(none ": line " NR ": " line)
+        keytext = line
+        if (rest != "" && rest !~ /^#/) bad(none ": line " NR ": " line)
         inblk = 1
-      } else if (!opaque && (line ~ /^[{]/ || line ~ /^[?]([ \t]|$)/ || line ~ /^<<[ \t]*:/)) {
-        opaque = "line " NR ": " line
-      }
+      } else if (!simple(rest)) layout(oneline)
     }
     END {
       if (err != "") { print "error " err; exit }
-      if (!keyline) {
-        if (opaque) print "error cannot tell whether it declares platforms (" opaque ")"
-        else { print "ok"; print "linux/amd64" }
-        exit
-      }
-      if (n == 0) { print "error " none; exit }
+      if (!keyline) { print "ok"; print "linux/amd64"; exit }
+      if (n == 0) { print "error " none ": line " keyline ": " keytext; exit }
       print "ok"
       for (i = 1; i <= n; i++) print items[i]
     }

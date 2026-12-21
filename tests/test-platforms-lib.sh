@@ -425,6 +425,21 @@ single-quoted items|platforms:\n  - 'linux/amd64'\n  - 'linux/arm64'\n
 deeper indentation, blank line inside the block|platforms:\n\n    - linux/amd64\n\n    - linux/arm64\nname: x\n
 CRLF line endings|name: x\r\nplatforms:\r\n  - linux/amd64\r\n  - linux/arm64\r\n
 UTF-8 byte order mark before the key|\0357\0273\0277platforms:\n  - linux/amd64\n  - linux/arm64\n
+document start marker with a comment (--- # c)|# c\n--- # doc\nname: x\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+document end marker, then comments|platforms:\n  - linux/amd64\n  - linux/arm64\n... # end\n\n# trailing comment\n
+one-line quoted values, [ ] lists, block scalars, anchors and aliases before the key|description: "a \\"quoted\\" value"\nsummary: 'it''s fine'\nabout: Jupyter's "notebook" [stack] {x}\nnotes: \x7c\n  free text, with: colons\n  and #hashes\nanchors: &a\n  k: v\ncopy: *a\nmatrix:\n  - version: "3.11"\n    tags: ["3.11", 'x', plain]\n  - tags: []\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+TABLE
+
+echo ""
+echo "=== declared_platforms: no top-level platforms key -> the linux/amd64 default ==="
+while IFS='|' read -r label text; do
+  run_declared "$(printf '%b' "$text")"
+  ok_is "$label -> linux/amd64" "linux/amd64"
+done <<'TABLE'
+empty file|
+only comments and a document start marker|# c\n---\n# d\n
+platforms only inside a block scalar|name: x\nnotes: \x7c\n  platforms:\n    - linux/arm64\n
+block scalar ended by a top-level key|notes: \x7c\nname: x\n
 TABLE
 
 echo ""
@@ -442,13 +457,59 @@ tagged list (platforms: !!seq)|platforms: !!seq\n  - linux/arm64\n|line 1: platf
 literal block scalar|platforms: \x7c\n  linux/arm64\n|line 1: platforms: \x7c
 plain scalar|platforms: linux/arm64\n|line 1: platforms: linux/arm64
 explicit null|platforms: ~\n|line 1: platforms: ~
-no space after the colon|platforms:[linux/arm64]\n|line 1: platforms:[linux/arm64]
-mismatched key quotes|"platforms':\n  - linux/arm64\n|line 1: "platforms':
 key twice|platforms:\n  - linux/amd64\nname: x\n'platforms':\n  - linux/arm64\n|has more than one top-level 'platforms:' key (lines 1 and 4)
 only commented-out items|platforms:\n  # - linux/arm64\nname: x\n|has a 'platforms:' key but none parsed
-flow-mapping document|{"name": "x", "platforms": ["linux/arm64"]}\n|cannot tell whether it declares platforms (line 1: {"name": "x", "platforms": ["linux/arm64"]})
-merge key|base: &b\n  platforms:\n    - linux/arm64\n<<: *b\n|cannot tell whether it declares platforms (line 4: <<: *b)
-explicit key (? platforms)|? platforms\n: [linux/arm64]\n|cannot tell whether it declares platforms (line 1: ? platforms)
+TABLE
+
+# The reader takes only the layout it fully understands (see declared_platforms in
+# scripts/lib/platforms.sh); everything else is refused with the line, whatever it would declare.
+# TDD (second PR #123 review, of the reader that only knew more key spellings): the verifier's
+# cases (an anchor or tag on the key, a flow mapping on the `---` line, an indented root mapping,
+# an escaped quoted key) and the other column-0, multi-document, multi-line and line-break forms
+# below were written against that reader first. All 27 rows failed: 22 with status 0 -- it read
+# the anchored, tagged, aliased and escaped keys, the `---` flow mapping and the indented root as
+# "no key" (the linux/amd64 default, where PyYAML and yq read linux/amd64 + linux/arm64), read a
+# platforms: line inside a multi-line quoted value as the key (PyYAML and yq: the default), and
+# split no line at a lone CR, NEL, LS or PS -- and 5 (flow-mapping document, merge key, explicit
+# key, no space after the colon, mismatched quotes) refused already, under another message. The 4
+# YAML bool/null/number/date items in the item table below also failed (status 0); the new
+# accepted and default layouts, the escaped quoted items and the quoted "yes" passed before and
+# after. A differential check against PyYAML and yq (6319 files: every images/*/image.yaml,
+# hand-written variants and seeded mutations, under mawk, gawk, BWK awk and busybox awk) found no
+# file that PyYAML or yq reads where this reader prints another list with status 0.
+echo ""
+echo "=== declared_platforms: any other top-level layout is an error, never the default ==="
+while IFS='|' read -r label text want; do
+  run_declared "$(printf '%b' "$text")"
+  err_has "$label -> error, not the default" "uses an unsupported image.yaml layout ($(printf '%b' "$want")"
+done <<'TABLE'
+anchor on the key (&k platforms:)|name: x\n&k platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: &k platforms:)
+tag on the key (!!str platforms:)|name: x\n!!str platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: !!str platforms:)
+alias as the key (*k :)|x: &k platforms\n*k :\n  - linux/amd64\n  - linux/arm64\n|line 2: *k :)
+escaped double-quoted key ("platform\x73":)|"platform\\x73":\n  - linux/amd64\n  - linux/arm64\n|line 1: "platform\\x73":)
+flow mapping on the --- line|--- {name: x, platforms: [linux/amd64, linux/arm64]}\n|line 1: --- {name: x, platforms: [linux/amd64, linux/arm64]})
+flow-mapping document|{"name": "x", "platforms": ["linux/arm64"]}\n|line 1: {"name": "x", "platforms": ["linux/arm64"]})
+indented root mapping|  name: x\n  platforms:\n    - linux/amd64\n    - linux/arm64\n|line 1:   name: x)
+indented root mapping after a comment|# c\n\n  platforms:\n    - linux/arm64\n|line 3:   platforms:)
+indented root mapping after ---|---\n  platforms:\n    - linux/arm64\n|line 2:   platforms:)
+root sequence|- name: x\n  platforms:\n    - linux/arm64\n|line 1: - name: x)
+merge key|base: &b\n  platforms:\n    - linux/arm64\n<<: *b\n|line 4: <<: *b)
+explicit key (? platforms)|? platforms\n: [linux/arm64]\n|line 1: ? platforms)
+no space after the colon|platforms:[linux/arm64]\n|line 1: platforms:[linux/arm64])
+mismatched key quotes|"platforms':\n  - linux/arm64\n|line 1: "platforms':)
+tab before the colon|platforms\t:\n  - linux/arm64\n|line 1: platforms\t:)
+second document (--- after a key)|name: x\n---\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: ---)
+two document start markers|---\n---\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: ---)
+content after the ... end marker|name: x\n...\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 3: platforms:)
+%YAML directive|%YAML 1.1\n---\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: %YAML 1.1)
+multi-line double-quoted value over a top-level line|name: x\ndescription: "a\nplatforms:\n  - linux/arm64\nz: q"\n|line 2: description: "a)
+multi-line single-quoted nested value|build:\n  note: 'a\nplatforms:\n  - linux/arm64\nz: q'\n|line 2:   note: 'a)
+multi-line [ ] list|tags: [a,\nb]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: tags: [a,)
+{ } mapping value|labels: {a: b}\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: labels: {a: b})
+lone CR line ends (YAML line breaks awk does not split on)|name: x\rplatforms:\r  - linux/amd64\r  - linux/arm64\r|line 1: name: x\\rplatforms:\\r  - linux/amd64\\r  - linux/arm64)
+LS (U+2028) inside a line|description: x\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: description: x\0342\0200\0250platforms: [linux/amd64, linux/arm64])
+NEL (U+0085) inside a comment|# c\0302\0205platforms: [linux/amd64, linux/arm64]\nname: x\n|line 1: # c\0302\0205platforms: [linux/amd64, linux/arm64])
+PS (U+2029) line ends|name: x\0342\0200\0251platforms:\0342\0200\0251  - linux/arm64\n|line 1: name: x\0342\0200\0251platforms:
 TABLE
 
 echo ""
@@ -471,7 +532,15 @@ unterminated quote|platforms:\n  - "linux/arm64\n|line 2:   - "linux/arm64
 empty item|platforms:\n  -\n  - linux/arm64\n|line 2:   -
 '#' inside the value (not a comment)|platforms:\n  - linux/arm64#v8\n|line 2:   - linux/arm64#v8
 nested sequence item|platforms:\n  - - linux/arm64\n|line 2:   - - linux/arm64
+escaped double-quoted item|platforms:\n  - "linux\\x2farm64"\n|line 2:   - "linux\\x2farm64"
+single-quoted item with an escaped quote|platforms:\n  - 'linux''/arm64'\n|line 2:   - 'linux''/arm64'
+YAML bool item (yes)|platforms:\n  - linux/amd64\n  - yes\n|line 3:   - yes
+YAML null item|platforms:\n  - Null\n|line 2:   - Null
+YAML number item|platforms:\n  - 1.0\n|line 2:   - 1.0
+YAML date item|platforms:\n  - 2001-12-14\n|line 2:   - 2001-12-14
 TABLE
+run_declared $'platforms:\n  - "yes"\n  - \'linux/arm64\'\n'
+ok_is "quoted items are strings, even a YAML bool word" "$(printf 'yes\nlinux/arm64')"
 
 # The checks run declared_platforms on every image in the repo: none may trip the stricter reader.
 echo ""

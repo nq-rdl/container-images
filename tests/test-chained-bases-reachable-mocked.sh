@@ -42,6 +42,10 @@
 # that knew only a plain `platforms:` key, (t1)-(t3) PASSED an index without the declared
 # linux/arm64 (the key was read as absent, so only the linux/amd64 default was checked) and (t4)
 # failed without naming the line: 79 passed, 10 failed.
+# (t5) image.yaml layouts the reader does not follow (second PR #123 review: an anchor or tag on the
+# key, a flow mapping on the `---` line, an indented root mapping, an escaped quoted key, an LS line
+# break, a multi-line quoted value): against the reader that only knew more key spellings the guard
+# PASSED all seven against an index lacking a platform yq reads: 86 passed, 28 failed.
 #
 # The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
 # temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
@@ -529,6 +533,33 @@ run_guard
 expect "(t4) anchored platforms list: FAIL, exit 1" 1 \
   "^FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' key but none parsed .*: line 2: platforms: &p$"
 no_calls "(t4) anchored platforms list: no registry call"
+
+echo ""
+echo "=== (t5) an image.yaml layout the reader does not follow: FAIL before any registry call ==="
+# YAML (and yq in build.yml) reads linux/amd64 + linux/arm64 from the first six files, and the
+# linux/amd64 default from the last (its platforms: line is inside a multi-line quoted value). The
+# index covers only what a reader skipping the line would take, so reading it that way PASSES.
+# label | parent index platforms | image.yaml (printf %b) | ERE the output must match after it
+while IFS='|' read -r label index body re; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  # shellcheck disable=SC2086  # $index is a space-separated platform list, split on purpose
+  ok_parent "$R:1.0" "$R@$DG" $index
+  run_guard
+  expect "(t5) $label: FAIL, exit 1" 1 \
+    "^FAIL: images/child/Containerfile: images/child/image\.yaml uses an unsupported image\.yaml layout \($re"
+  refute "(t5) $label: no PASS" '^PASS: '
+  no_calls "(t5) $label: no registry call"
+done <<'TABLE'
+anchor on the key|linux/amd64 unknown/unknown|name: test\n&k platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: &k platforms:\)
+tag on the key|linux/amd64 unknown/unknown|name: test\n!!str platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: !!str platforms:\)
+flow mapping on the --- line|linux/amd64 unknown/unknown|--- {name: test, platforms: [linux/amd64, linux/arm64]}\n|line 1: --- \{name: test, platforms: \[linux/amd64, linux/arm64\]\}\)
+indented root mapping|linux/amd64 unknown/unknown|  name: test\n  platforms:\n    - linux/amd64\n    - linux/arm64\n|line 1:   name: test\)
+escaped double-quoted key|linux/amd64 unknown/unknown|name: test\n"platform\\x73":\n  - linux/amd64\n  - linux/arm64\n|line 2: "platform\\x73":\)
+LS (U+2028) line break inside a line|linux/amd64 unknown/unknown|name: test\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: name: test
+multi-line quoted value over a platforms: line|linux/arm64 unknown/unknown|name: test\ndescription: "a\nplatforms:\n  - linux/arm64\nz: q"\n|line 2: description: "a\)
+TABLE
 
 # ---------------------------------------------------------------------------
 echo ""

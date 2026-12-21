@@ -68,8 +68,11 @@ So the default must be:
 - `ghcr.io/nq-rdl/<parent>:<tag>@sha256:<64 hex>`, with registry, repository and tag equal to
   `image.yaml` `base.registry`, `base.repository` and `base.version`;
 - a digest that exists in GHCR and is an image index covering every platform `image.yaml`
-  declares (`platforms:` as a block list of `  - os/arch` items; no key means `linux/amd64`;
-  a flow list, anchor, tag or second `platforms:` key fails the checks rather than defaulting).
+  declares (`platforms:` as a block list of `  - os/arch` items; no key means `linux/amd64`).
+  The checks read `image.yaml` without yq, so it must keep the simple layout they parse: keys at
+  column 0 (plain, or quoted without escapes), values that end on their line, an optional leading
+  `---`. Any other layout (a flow list, an anchor or tag on a key, an indented or multi-document
+  file, a multi-line quoted value, ...) fails the checks rather than defaulting.
 
 An old digest stays a valid build input only while GHCR keeps it. Once the parent's tag moves
 on, the old digest is untagged, and whether it survives a GHCR cleanup depends on the retention
