@@ -35,7 +35,8 @@ build_steps_at contains [i, lower(instr.SubCmd), concat(" ", ["ONBUILD", upper(i
 # values as shell words: quotes come off, the escape character outside single quotes escapes
 # the next character, and $NAME / ${NAME} references take the ARG and ENV values in scope. The
 # dockerfile parser hands rules the text as written. These helpers model that much for the
-# rules that must see through it, and no more: they are not a shell.
+# rules that must see through it, and no more: they are not a shell (docs/is18-controls.md,
+# "Threat model").
 #
 # The escape character is a backslash, or a backtick when the file starts with a
 # "# escape=`" parser directive (USER r`oot is then root, and ADD h`ttps://... a URL). The

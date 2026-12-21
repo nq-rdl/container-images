@@ -15,6 +15,9 @@ import data.helpers
 # every build FROM the image (helpers.build_steps). HEALTHCHECK, CMD and ENTRYPOINT are
 # runtime, not build-time fetches, and are not inspected.
 #
+# Static guardrails against accidental or explicit misconfiguration, not a sandbox against
+# deliberate obfuscation (docs/is18-controls.md, "Threat model", lists the residual limits).
+#
 # Fetch items, one each: every RUN command, every ENV pair as "NAME=value", every ARG as
 # "NAME[=default]", and every ADD source, plain or ONBUILD. A RUN is read in several views, so
 # that a rule sees the words the shell hands the command, not only the text as written:

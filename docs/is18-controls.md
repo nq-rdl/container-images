@@ -48,6 +48,89 @@ Every IS18 / DES / Essential Eight rule message starts with its rule id, for exa
 `[nonroot_user]`. The older `base_image.rego`, `labels.rego` and `image-meta/tags.rego`
 messages have no prefix.
 
+## Threat model
+
+The Containerfile rules are static guardrails. They read each Containerfile's text, one file
+at a time, and catch accidental or explicit misconfiguration: a TLS or signature check turned
+off, a plaintext `http://` fetch, an unpinned remote `ADD`, an image that ends as root, a
+credential in an `ENV` or `ARG`. They read words the way the shell and BuildKit read them, so
+quoting, escapes and the common expansion forms cannot hide a setting by accident. Where a
+rule cannot tell what a value will be, it denies (fail closed).
+
+They are not a sandbox. A `RUN` step runs arbitrary code. A contributor who sets out to hide
+a bypass in shell code (a computed flag, `eval`, a script fetched or `COPY`'d and run, a
+config file written piece by piece) can get past any static reading of the text. The rules
+do not try to stop that: turning them into a shell interpreter would add false positives
+without closing the gap. Other controls cover that threat:
+
+- **Code review.** `main` requires an approving review and conversation resolution
+  ([branch-protection.md](branch-protection.md)). A change to `policy/` or to the waiver
+  register is a policy change and is reviewed as one. A deliberately obscure `RUN` is itself
+  a review finding.
+- **Build and supply-chain controls.** Bases are digest-pinned UBI or `ghcr.io/nq-rdl/`
+  images. Trivy scans every build and rescans published images daily. gitleaks runs on every
+  pull request. Every pushed image has build provenance and SBOM attestations, which tie it
+  to the commit and workflow that built it ([Evidence](#evidence)).
+- **Runtime controls.** The deployment owns `runAsNonRoot`, dropped capabilities and TLS on
+  the service (see the scope note above). With `runAsNonRoot` set, an image that would run as
+  root does not start.
+- **Planned.** The OpenSCAP Essential Eight scan (#118) checks the built image's
+  configuration (`gpgcheck` in repo files, crypto policy, SUID files), whatever the
+  Containerfile text says.
+
+### Residual limits
+
+This list collects what the rules do not see. The [rule reference](#rule-reference) gives
+each limit in context.
+
+- **All Containerfile rules.**
+  - The rules read one file at a time. They do not see a value a base image or parent stage
+    sets with `ENV`, or a `--build-arg` that overrides an `ARG` default.
+  - They read Containerfile text only. They do not inspect heredoc `RUN` bodies (the parser
+    drops them), scripts `COPY`'d into the build or downloaded and run, or files a `RUN`
+    writes.
+  - They read words, not a shell. Variables, brace expansion and command output are not
+    expanded (`curl -${X}k`, `curl -{k,s}`, ``curl `echo -k` ``), except that a reference or
+    command substitution in front of a flag is read as empty.
+  - Aliases, functions, `eval` and indirection (`$CURL -k`) are not seen.
+  - A command line inside a word (`sh -c "..."`, `$(...)`) is read one level deep.
+  - A `$(...)` with more than one level of nested parentheses is not recognised as a command
+    substitution.
+  - A line continuation under a `` # escape=` `` directive (`` USER r` `` with `oot` on the
+    next line) is not joined the way BuildKit joins it.
+- **`no_tls_bypass`, `no_signature_bypass`.**
+  - Abbreviated long options (`curl --insec`) are not seen.
+  - A setting written to a config file in any other way than the forms listed is not seen,
+    for example a `.curlrc` or a repo file `COPY`'d in.
+  - An option-shaped value (`curl -d -k`) counts as the option. This is a false positive,
+    fixed by rewording the command.
+- **`no_plaintext_http`.**
+  - A URL with no scheme (`curl example.com/x`) is not seen, nor one built from variables
+    (`${SCHEME}://host`).
+  - A dotless name is accepted after a loopback host or a hostless scheme followed by a
+    character no host name holds: `localhost'evil`, `http://'intranet/`,
+    `$(echo http://)intranet`. wget and curl would look the name up with the resolver's
+    search domains.
+  - An option that takes `--proxy` or `-x` as its own value still exempts the URL after it
+    (`curl -H --proxy http://...`).
+  - Two cases are denied even though they are allowed proxy settings: the option and config
+    forms behind `sudo`, `env` or another wrapper, and a spaced `proxy = URL` line.
+  - A `sed` rewrite of a URL that has a host (`s|http://mirror...|https://...|`) is denied
+    and needs a waiver.
+- **`no_remote_add`.**
+  - An `ARG` with a local default is read as the source, even if the base image or a parent
+    stage sets the same variable with `ENV`. At build time the inherited `ENV` wins.
+  - The rule checks that the digest has the right form, not that it is correct. BuildKit
+    checks the value when it builds the image.
+  - A remote `ONBUILD ADD` is always denied, because the parser drops its `--checksum`.
+- **`nonroot_user`.**
+  - In a chained image, a bare `USER ${NAME}` for a variable the file does not set is
+    accepted, even if the parent never sets it either. An empty `USER` leaves the image
+    running as root. `runAsNonRoot` in the deployment is the control for that case.
+- **`no_secret_env_arg`.**
+  - The rule checks `ENV` and `ARG` names only. gitleaks and Trivy cover a secret value under
+    an innocuous name and a secret a `RUN` writes to a file.
+
 ## Control mapping
 
 | IS18 Req 3 source | Control | Enforcement | Where | Limits | Waivers |

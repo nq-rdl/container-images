@@ -30,6 +30,10 @@ import data.helpers
 # - Limitation: a --build-arg that overrides a non-root ARG default is not seen.
 # - Waivers: policy_waivers["nonroot_user"] in waivers.rego. A waived image that already
 #   ends on a non-root USER gets a stale-waiver warning.
+#
+# A static guardrail against a misconfigured USER, not a sandbox: the image's runtime user is
+# also the deployment's runAsNonRoot (docs/is18-controls.md, "Threat model" and its residual
+# limits).
 
 _final_users := [[i, instr.Value[0]] |
 	some i, instr in input

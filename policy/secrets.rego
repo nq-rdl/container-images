@@ -5,7 +5,8 @@ import data.helpers
 # [no_secret_env_arg] Credentials must never be baked into an image: ENV values persist in the
 # image config and ARG values in its build history (`docker history`), so anyone who can pull
 # the image can read them. Pass build-time secrets with `RUN --mount=type=secret` instead.
-# Applies to every stage and to ONBUILD ENV and ARG triggers. See docs/is18-controls.md.
+# Applies to every stage and to ONBUILD ENV and ARG triggers. A static guardrail on names, not
+# a sandbox: values are gitleaks' and Trivy's (docs/is18-controls.md, "Threat model").
 #
 # The check is on variable NAMES, as whole underscore-separated tokens, so that public-key
 # material (SPARK_GPG_KEY, ALMA_GPG_KEY) and look-alikes (TOKENIZERS_PARALLELISM,
