@@ -108,19 +108,44 @@ else
   fail_case "static: bash >= 4 or GNU-only constructs (macOS runs bash 3.2 with BSD tools):"
   printf '%s\n' "$hits" | sed 's/^/    | /'
 fi
-# The patterns themselves: probe lines 1-18 must be caught; the portable lines after them (and the
-# comment) must not be.
+# The patterns themselves: each probe line above the comment line exercises one alternative of
+# BASH4_RE or GNU_RE and must be caught; the portable lines after it (and the comment) must not
+# be. TDD (fourth PR #123 review), by mutation (copies of this file, not committed): 42 copies,
+# each with one alternative removed (a word, a flag letter, a character of [,^] or [ULE], the @Q
+# form, the [i] subscript, `[ -v`, `[[ -v` or `test -v`, flag clusters such as `sed -Ei`). The
+# first 18 probes left 23 of them green: readarray, coproc, typeset, the `,` and the `^` of
+# ${v,,} ${v^^} (one probe line held both), the subscript, `[ -v`, `test -v`, wait -n, ;;&,
+# globstar, lastpipe, EPOCHSECONDS, EPOCHREALTIME, BASHPID, sed 0,/re/, \U, \L, \E, strftime,
+# systime, asort and asorti. With the 40 probes below each of the 42 turns this check red.
 probe=$(cat <<'PROBE'
 mapfile -t A <<<"$x"
+readarray -t A <<<"$x"
+coproc cat
 declare -A m
 local -n r=x
-echo "${v,,}" "${v^^}"
+typeset -A m
+echo "${v,,}"
+echo "${v^^}"
 echo "${v@Q}"
+echo "${a[0]^}"
 [[ -v x ]]
+[ -v x ]
+test -v x
+wait -n
 cmd |& tee log
 cmd &>> log
+case x in a) echo a ;;& esac
+shopt -s globstar
+shopt -s lastpipe
+echo "$EPOCHSECONDS"
+echo "$EPOCHREALTIME"
+echo "$BASHPID"
 sed -i "s/a/b/" f
 sed -Ei "s/a/b/" f
+sed '0,/a/s//b/' f
+sed 's/a/\U&/' f
+sed 's/a/\L&/' f
+sed 's/a/\u&\E/' f
 readlink -f x
 grep -oP "x" f
 date -d now
@@ -129,18 +154,27 @@ sort -V f
 find . -printf '%f'
 stat -c %s f
 awk '{ print gensub(/a/, "b", "g") }' f
+awk '{ print strftime() }'
+awk '{ print systime() }'
+awk '{ n = asort(a) }'
+awk '{ n = asorti(a) }'
   # mapfile in a comment
 grep -f pats f; grep -vE '^P' f; grep -qxF -- "$p" f
 mv -f a b; sort -d f; date -u +%s; readlink x
-sed -n 's/a/b/p' f; sed -E 's/a/b/' f; perl -pi -e 's/a/b/' f
+sed -n 's/a/b/p' f; sed -E 's/a/b/' f; perl -pi -e 's/a/b/' f; sed 's/a/&b/' f
 declare -a A=(); local -r x=1; echo "${#A[@]}" "${A[@]}" "${x:-y}" "${x%/z}"
+typeset -r y=1; wait "$pid"; case x in a) echo a ;; esac; shopt -s nullglob
+echo "$SECONDS" "$$" "${v#a}"; awk '{ print toupper($0), substr($0, 2) }' f
 PROBE
 )
+nprobe=$(printf '%s\n' "$probe" | awk '/^  # mapfile in a comment$/ { print NR - 1; exit }')
+want="" i=1
+while [ "$i" -le "$nprobe" ]; do want="$want$i "; i=$((i + 1)); done
 caught=$(portability_hits probe <<<"$probe" | cut -d: -f2 | tr '\n' ' ')
-if [ "$caught" = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 " ]; then
-  pass_case "static: the portability patterns catch each of the 18 probes, and no portable line"
+if [ "$caught" = "$want" ]; then
+  pass_case "static: the portability patterns catch each of the $nprobe probes, and no portable line"
 else
-  fail_case "static: portability probes caught: [$caught], want [1 .. 18]:"
+  fail_case "static: portability probes caught: [$caught], want [1 .. $nprobe]:"
   portability_hits probe <<<"$probe" | sed 's/^/    | /'
 fi
 
