@@ -305,6 +305,16 @@ test_allows_commands_that_remove_a_bypass if {
 		"pixi config unset tls-no-verify",
 		"PIXI_TLS_NO_VERIFY=false pixi install",
 		"pixi config set tls-no-verify false",
+
+		# A redirection or a read is not a value being set.
+		"pip config unset global.trusted-host 2>/dev/null || true",
+		"pip config --user unset global.trusted_host >/dev/null 2>&1",
+		"pip config get global.trusted-host 2>/dev/null || true",
+		"pixi config unset tls-no-verify 2>/dev/null",
+		"grep trusted-host /etc/pip.conf",
+		"grep -q tls-no-verify /root/.pixi/config.toml || true",
+		"sed -i '/trusted-host/d' /etc/pip.conf",
+		"printf 'tls_no_verify = false\\n' > /root/.pixi/config.toml",
 	] {
 		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
 	}
@@ -326,6 +336,17 @@ test_denies_commands_that_enable_a_bypass if {
 		"GIT_SSL_NO_VERIFY= git clone https://x",
 		"PIXI_TLS_NO_VERIFY=true pixi install",
 		"pixi config set tls-no-verify true",
+
+		# The spellings the tools accept: pip maps "_" to "-" in config names and its
+		# configparser takes ":" as well as "="; pixi reads tls_no_verify as tls-no-verify.
+		"pip config set global.trusted_host pypi.org",
+		"pip config set --user global.trusted-host pypi.org 2>/dev/null",
+		"printf '[global]\\ntrusted_host = pypi.org\\n' > /etc/pip.conf",
+		"printf '[global]\\ntrusted-host: pypi.org\\n' > /etc/pip.conf",
+		"echo 'trusted-host: pypi.org' >> /etc/pip.conf",
+		"printf '[global]\\ntrusted-host =\\n    pypi.org\\n' > /etc/pip.conf",
+		"printf 'tls_no_verify = true\\n' > /root/.pixi/config.toml",
+		"pixi config set --global tls-no-verify true",
 	] {
 		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
 	}

@@ -247,27 +247,43 @@ _tls_bypass_patterns := {
 }
 
 # Settings that are only a bypass when they are switched ON. Matching the bare name would also
-# deny the commands that remove one (pip config unset global.trusted-host, unset
-# GIT_SSL_NO_VERIFY), so these patterns match the forms that set a value:
+# deny the commands that remove or read one (pip config unset global.trusted-host 2>/dev/null,
+# unset GIT_SSL_NO_VERIFY, grep trusted-host /etc/pip.conf), so these patterns match the forms
+# that set a value:
 #
-#   - an option or config key followed by a value (--trusted-host <h>, --trusted-host=<h>,
-#     pip config set global.trusted-host <h>, trusted-host = <h> written to pip.conf,
-#     allow-insecure-host = ["<h>"] in uv.toml, pixi config set tls-no-verify true);
+#   - an option with or without a value (--trusted-host <h>, --trusted-host=<h>);
+#   - a config file line, the key then = (or, in pip.conf, which configparser reads, also :)
+#     then a value, maybe on the next line (trusted-host = <h>, trusted-host: <h>,
+#     allow-insecure-host = ["<h>"] in uv.toml, tls-no-verify = true in pixi's config.toml);
+#   - a `set` command, the key then a value after whitespace (pip config [--user] set
+#     global.trusted-host <h>, pixi config set [--global] tls-no-verify true);
 #   - an assignment of a non-empty value to the environment variable (PIP_TRUSTED_HOST=<h>,
 #     export UV_INSECURE_HOST=<h>, ENV PIXI_TLS_NO_VERIFY=true);
 #   - a bare ARG of the variable, which only exists to let a --build-arg switch it on.
 #
-# git skips verification when GIT_SSL_NO_VERIFY is set at all (it tests getenv(), not the
-# value), so any assignment counts, even GIT_SSL_NO_VERIFY=0 or an empty one. pixi reads its
-# setting as a boolean, so an explicit off value (false, 0, no, off) is not a bypass
-# (_off_value). A value is a run of characters up to whitespace, a quote, a shell operator or
-# a backslash; an empty one ("" or nothing) is no host and no bypass. An assignment has no
-# space around its = (PIP_TRUSTED_HOST= pip install sets it empty); a config file line may.
+# Key names take the spellings the tools accept: pip maps "_" to "-" in config names
+# (trusted_host), and pixi reads tls_no_verify as tls-no-verify; uv rejects
+# allow_insecure_host, so that one is kebab-case only. git skips verification when
+# GIT_SSL_NO_VERIFY is set at all (it tests getenv(), not the value), so any assignment counts,
+# even GIT_SSL_NO_VERIFY=0 or an empty one. pixi reads its setting as a boolean, so an explicit
+# off value (false, 0, no, off) is not a bypass (_off_value). A value is a run of characters up
+# to whitespace, a quote, a shell operator or a backslash; an empty one ("" or nothing) is no
+# host and no bypass. An assignment has no space around its = (PIP_TRUSTED_HOST= pip install
+# sets it empty); a config file line may.
 _set_value := `["'\[]*[^\s"'\[\];&|)<>\x60\\=-][^\s"'\[\];&|)<>\x60\\]*`
+
+# Where a config key starts, and what may come between `set` and the key (its options).
+_key_start := `(?:^|[^A-Za-z0-9_-]|\\n)`
+
+_set_verb := `(?:^|[\s;&|(])set\s+(?:-\S+\s+)*`
+
+# After a config file's delimiter: spaces, or a newline written as \n in a printf string.
+_line_gap := `(?:\s|\\n)*`
 
 _trusted_host_pattern := concat("|", [
 	`(?i)--(?:trusted-host|allow-insecure-host)\b`,
-	sprintf(`(?i)(?:^|[^A-Za-z0-9_-]|\\n)(?:[A-Za-z0-9_]+\.)?(?:trusted-host|allow-insecure-host)(?:\s*=\s*|\s+)%s`, [_set_value]),
+	sprintf(`(?i)%s(?:[A-Za-z0-9_]+\.)?(?:trusted[-_]host\s*[=:]|allow-insecure-host\s*=)%s%s`, [_key_start, _line_gap, _set_value]),
+	sprintf(`(?i)%s(?:[A-Za-z0-9_]+\.)?(?:trusted[-_]host|allow-insecure-host)\s+%s`, [_set_verb, _set_value]),
 	sprintf(`(?i)(?:^|[^A-Za-z0-9_])(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)=%s`, [_set_value]),
 	`(?i)^(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)$`,
 ])
@@ -281,12 +297,15 @@ _git_no_verify_pattern := concat("|", [
 _pixi_no_verify_pattern := concat("|", [
 	`(?i)--tls-no-verify\b(?:=[^\s"';&|)<>\x60\\]*)?`,
 	sprintf(`(?i)(?:^|[^A-Za-z0-9_])PIXI_TLS_NO_VERIFY=%s`, [_set_value]),
-	sprintf(`(?i)(?:^|[^A-Za-z0-9_-]|\\n)tls-no-verify(?:\s*=\s*|\s+)%s`, [_set_value]),
+	sprintf(`(?i)%stls[-_]no[-_]verify\s*=%s%s`, [_key_start, _line_gap, _set_value]),
+	sprintf(`(?i)%stls[-_]no[-_]verify\s+%s`, [_set_verb, _set_value]),
 	`(?i)^PIXI_TLS_NO_VERIFY$`,
 ])
 
-# A match that sets the setting to an explicit off value, for the patterns read as booleans.
-_off_value("pixi tls-no-verify", m) if regex.match(`(?i)(?:=|\s)["']*(?:false|0|no|off|n|f)$`, m)
+# A match that sets the setting to an explicit off value, for the patterns read as booleans. (A
+# printf string's \n read as a shell escape, in the view of a word as a command line, leaves
+# an n after the value: tls-no-verify = false\n reads as falsen there.)
+_off_value("pixi tls-no-verify", m) if regex.match(`(?i)(?:=|\s)["']*(?:false|0|no|off|n|f)n?$`, m)
 
 # gpgcheck=0 covers dnf5's name for it, pkg_gpgcheck, in --setopt, dnf.conf, repo files and
 # sed edits alike. The name must stand alone or follow pkg_, so repo_gpgcheck (repository

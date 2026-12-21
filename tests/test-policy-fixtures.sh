@@ -40,8 +40,10 @@
 #   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
 #     transport-add-forms; not expanding its variables (no helpers.expand_word) fails
 #     transport-add-variables-local;
-#   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone fails
-#     transport-hardening-commands;
+#   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone, or taking any
+#     word after the key as a value (2>/dev/null, a grep path), fails
+#     transport-hardening-commands; matching the keys in kebab-case only, or pip.conf with
+#     "=" only, fails transport-enabling-forms;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -526,6 +528,8 @@ FROM ${UBI}
 RUN pip config unset global.trusted-host && unset PIP_TRUSTED_HOST UV_INSECURE_HOST GIT_SSL_NO_VERIFY PIXI_TLS_NO_VERIFY
 RUN env -u GIT_SSL_NO_VERIFY git config --global --unset http.sslVerify || true
 RUN PIXI_TLS_NO_VERIFY=false pixi config set tls-no-verify false
+RUN pip config unset global.trusted-host 2>/dev/null || true
+RUN pixi config unset tls-no-verify 2>/dev/null; grep -q trusted-host /etc/pip.conf || true
 USER 1001
 EOF
 
@@ -541,6 +545,12 @@ RUN GIT_SSL_NO_VERIFY=0 git clone https://example.com/r.git /tmp/r
 RUN printf '[global]\\ntrusted-host = files.example.com\\n' > /etc/pip.conf
 # expect: [no_tls_bypass]
 RUN pixi config set tls-no-verify true
+# expect: [no_tls_bypass]
+RUN pip config set global.trusted_host pypi.org
+# expect: [no_tls_bypass]
+RUN printf '[global]\\ntrusted-host: pypi.org\\n' > /etc/pip.conf
+# expect: [no_tls_bypass]
+RUN printf 'tls_no_verify = true\\n' > /root/.pixi/config.toml
 # expect: [no_tls_bypass]
 ARG GIT_SSL_NO_VERIFY
 USER 1001
