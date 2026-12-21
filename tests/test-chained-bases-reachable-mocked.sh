@@ -31,7 +31,7 @@
 #   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7),
 #                                                              (w1), (w2), (w3)
 #   M5 `if ! bad=$(canonical_platforms ...)` -> `if false` (early image.yaml platform check)
-#                                                           -> (r5), (s1), (t1), (t2), (t3)
+#                                                           -> (r5), (s1), (t1), (t2), (t3), (u7)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
