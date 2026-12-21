@@ -5,9 +5,19 @@ on:
     - cron: '0 7 * * 1'
   workflow_dispatch:
 
+# GITHUB_TOKEN only checks out the repo. The bump branch and its PR are written with the
+# nq-rdl-release-bot App token (minted in the drift job, only for an image that drifted):
+# pushes and PRs made with GITHUB_TOKEN never trigger pull_request workflows, so drift PRs
+# opened with it got no build/hadolint/conftest/validate-base-pins runs until a human pushed.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+# One run per branch at a time: a manual dispatch while the weekly run is in flight queues
+# behind it instead of racing it on the same bump branches and PRs. A merge is not a workflow
+# run and cannot join this group; the PR step re-checks the base branch before pushing instead.
+concurrency:
+  group: base-drift-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   discover:
@@ -87,24 +97,106 @@ jobs:
 
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
 
+      # Least-privilege App token, minted only for an image that drifted. Unlike GITHUB_TOKEN, its
+      # pushes and PRs trigger this repo's pull_request workflows. Only the next step uses it, and
+      # it is never written to .git/config; the action revokes it when the job ends.
+      - name: Generate app token
+        id: app-token
+        if: steps.drift.outputs.changed == '1'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write       # push the bump branch
+          permission-pull-requests: write  # open the PR and label it skip-changelog
+
       - name: Open or update bump PR
         if: steps.drift.outputs.changed == '1'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
           IMAGE: ${{ matrix.image }}
+          BASE: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          branch="base-drift/${IMAGE}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git add "images/${IMAGE}/Containerfile"
-          git commit -m "image(${IMAGE}): bump base image digest"
-          git push -f origin "$branch"
-          if [ -z "$(gh pr list --head "$branch" --state open --json number -q '.[0].number')" ]; then
-            gh pr create --head "$branch" --base main \
-              --title "image(${IMAGE}): bump base image digest" \
-              --body "Automated base-image digest update for \`${IMAGE}\` (validated as a multi-arch index covering its declared platforms). Merging triggers a rebuild+push of the new digest."
+          cf="images/${IMAGE}/Containerfile"
+          # The PR targets the branch this run is on: main for the weekly run. A manual run on any
+          # other branch (e.g. to test this workflow) opens its PRs against that branch, under a
+          # separate prefix, so it never touches the base-drift/<image> PRs into main.
+          if [ "$BASE" = main ]; then
+            branch="base-drift/${IMAGE}"
           else
-            echo "PR already open for ${branch}; force-push updated it."
+            branch="base-drift-test/${BASE}/${IMAGE}"
+          fi
+
+          # Every git call below authenticates as the App. actions/checkout persisted GITHUB_TOKEN
+          # as an http extraheader (in an included config file). Config passed in the environment
+          # is read after all config files, and its empty first value clears that header.
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${basic}"
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" GIT_CONFIG_VALUE_0=""
+          export GIT_CONFIG_KEY_1="http.${GITHUB_SERVER_URL}/.extraheader" GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${basic}"
+
+          # The bump above was computed from the commit this run checked out. If the base branch
+          # has changed this Containerfile since (a bump PR merged while the run was queued or
+          # running), it is stale: pushing it would reopen a bump that already landed. Skip; the
+          # next run starts from the new base.
+          git fetch --quiet --no-tags --depth=1 origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          rc=0; git diff --quiet HEAD "refs/remotes/origin/${BASE}" -- "$cf" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "::notice::${BASE} changed ${cf} after this run checked it out; skipping ${IMAGE}."
+               exit 0 ;;
+            *) echo "::error::comparing ${cf} with origin/${BASE} failed (exit ${rc})"; exit 1 ;;
+          esac
+
+          # Re-push the bump branch only when its Containerfile differs from the one computed
+          # above (the digest moved again, or the base changed this file). An unconditional force
+          # push wipes a reviewer's "Update branch" merge and restarts CI mid-review.
+          # ls-remote --exit-code: 0 = found, 2 = absent, anything else = the lookup failed.
+          lease=""
+          rc=0; git ls-remote --exit-code --heads origin "refs/heads/${branch}" >/dev/null || rc=$?
+          case "$rc" in
+            0) git fetch --quiet --no-tags --depth=1 origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+               lease=$(git rev-parse "refs/remotes/origin/${branch}") ;;
+            2) ;;
+            *) echo "::error::git ls-remote for ${branch} failed (exit ${rc})"; exit 1 ;;
+          esac
+          push=1
+          if [ -n "$lease" ]; then
+            rc=0; git diff --quiet "$lease" -- "$cf" || rc=$?
+            case "$rc" in
+              0) push=0 ;;
+              1) ;;
+              *) echo "::error::comparing ${cf} with ${branch} failed (exit ${rc})"; exit 1 ;;
+            esac
+          fi
+
+          if [ "$push" = 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "$branch"
+            git add "$cf"
+            git commit -m "image(${IMAGE}): bump base image digest"
+            # Forced, because the branch is re-cut from the base, but leased to the commit compared
+            # above (or to "no branch" when there was none): if anyone pushed to it since, the push
+            # is rejected and this leg fails instead of discarding their commit.
+            git push --force-with-lease="refs/heads/${branch}:${lease}" origin "HEAD:refs/heads/${branch}"
+          else
+            echo "${branch} already has this ${cf}; not re-pushing."
+          fi
+
+          pr=$(gh pr list --head "$branch" --base "$BASE" --state open --json number -q '.[0].number')
+          if [ -n "$pr" ]; then
+            echo "PR #${pr} is already open for ${branch}."
+          else
+            # skip-changelog: digest bumps are not recorded in the changelog (like the batched
+            # dependency bumps). gh adds the label just after creating the PR, so a changelog-check
+            # run may fail on "opened" before the label's own run skips the check.
+            gh pr create --head "$branch" --base "$BASE" --label skip-changelog \
+              --title "image(${IMAGE}): bump base image digest" \
+              --body "Automated base-image digest update for \`${IMAGE}\` (validated as a multi-arch index covering its declared platforms). Merging triggers a rebuild+push of the new digest.
+
+          This workflow re-pushes this branch only if the bumped Containerfile changes (e.g. the digest moves again), so updating it from \`${BASE}\` is safe."
           fi
