@@ -64,6 +64,35 @@ test_denies_tls_bypass_in_json_run if {
 	]
 }
 
+_exec(argv) := [_ubi_from, {"Cmd": "run", "JSON": true, "Value": argv}]
+
+# Exec-form arguments keep their boundaries: a -k after a header value that holds a ; is still
+# a curl option, and a -k inside one argument is part of that argument, not an option.
+test_exec_form_run_keeps_argument_boundaries if {
+	every argv in [
+		["curl", "-H", "Accept: a;q=1", "-k", "https://x"],
+		["curl", "-H", "X-A: a|b", "-fsSLk", "https://x"],
+		["/bin/sh", "-c", "curl -k https://x"],
+		["sh", "-c", "echo 'a b' && curl -k https://x"],
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _exec(argv)
+	}
+	every argv in [
+		["curl", "-H", "X-Flag: -k", "https://x"],
+		["curl", "-o", "it's -k", "https://x"],
+		["curl", "-d", "a b", "https://x", "-o", "/tmp/-k"],
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _exec(argv)
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as [
+		_ubi_from,
+		{"Cmd": "onbuild", "SubCmd": "RUN", "JSON": true, "Value": ["curl", "-H", "Accept: a;q=1", "-k", "https://x"]},
+	]
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -H 'Accept: a;q=1' -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _exec(["curl", "-H", "Accept: a;q=1", "-k", "https://x"])
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://x/a; use https:// (DES: encryption in transit)"} with input as _exec(["curl", "-H", "A: b", "http://x/a"])
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _exec(["sh", "-c", "http_proxy=http://p:3128 curl -fsSL https://x"])
+}
+
 test_denies_tls_bypass_in_onbuild_run if {
 	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as [
 		_ubi_from,

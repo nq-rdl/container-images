@@ -26,6 +26,7 @@
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
+#   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -285,6 +286,21 @@ RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/h https://example.com/h
 ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
 FROM ${UBI}
 HEALTHCHECK CMD curl -fsS http://example.com/ || exit 1
+USER 1001
+EOF
+
+# Exec-form (JSON) RUN: the parser marks it "JSON": true and hands the arguments over as an
+# array. Their boundaries decide what is an option: a -k after a header holding a ; is one, a
+# -k inside a header argument is not.
+run_case transport-exec-form policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_tls_bypass]
+RUN ["curl", "-fsSL", "-H", "Accept: a;q=1", "-k", "-o", "/tmp/a", "https://example.com/a"]
+# expect: [no_tls_bypass]
+RUN ["/bin/sh", "-c", "curl -k -o /tmp/b https://example.com/b"]
+RUN ["curl", "-fsSL", "-H", "X-Flag: -k", "-o", "/tmp/c", "https://example.com/c"]
+# expect: [no_tls_bypass]
+ONBUILD RUN ["curl", "-H", "Accept: a;q=1", "-k", "https://example.com/d"]
 USER 1001
 EOF
 

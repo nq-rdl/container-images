@@ -13,16 +13,32 @@ import data.helpers
 # They apply to EVERY stage: a builder stage that fetches over an unverified channel
 # poisons the final image just as surely. ONBUILD triggers count as well, as they run in
 # every build FROM the image (helpers.build_steps). Inspected text, one entry each: every RUN
-# command (JSON-form arguments joined with spaces), every ENV pair as "NAME=value", every ARG
-# as "NAME[=default]", and every ADD source, plain or ONBUILD. HEALTHCHECK, CMD and
+# command, every ENV pair as "NAME=value", every ARG as "NAME[=default]", and every ADD source,
+# plain or ONBUILD. An exec-form (JSON) RUN is rewritten as the shell command line that passes
+# the same arguments, each quoted where it needs to be, so argument boundaries survive: in
+# ["curl", "-H", "X-Flag: -k", "https://x"] the -k belongs to the header. HEALTHCHECK, CMD and
 # ENTRYPOINT are runtime, not build-time fetches, and are not inspected. Limitation: the
 # rules read Containerfile text only. Heredoc RUN bodies (the parser drops them) and scripts
 # COPY'd into the build are not seen.
 
-_fetch_text contains [label, concat(" ", instr.Value)] if {
+_fetch_text contains [label, _run_text(instr)] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "run"
 }
+
+# The parser marks the exec form with "JSON": true and keeps its arguments as an array.
+_is_exec(instr) if instr.JSON == true
+
+_run_text(instr) := concat(" ", [_shell_quote(a) | some a in instr.Value]) if _is_exec(instr)
+
+_run_text(instr) := concat(" ", instr.Value) if not _is_exec(instr)
+
+# A word as a shell would need it written to pass it unchanged: bare if it holds only
+# characters no shell treats specially (Python's shlex.quote set), else single-quoted with
+# each ' written as '\''.
+_shell_quote(w) := w if regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
+
+_shell_quote(w) := concat("", ["'", replace(w, "'", `'\''`), "'"]) if not regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
 
 # ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form).
 _fetch_text contains [label, sprintf("%s=%s", [name, instr.Value[j + 1]])] if {
