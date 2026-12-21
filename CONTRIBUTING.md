@@ -145,7 +145,9 @@ Tags are digest-pinned in git, so rollback is a git revert:
 - Keep `org.opencontainers.image.title` in the final stage equal to the image's directory
   name (`[image_title]`); policy waivers are keyed on it
 - End the final stage on a non-root `USER` (`[nonroot_user]`), e.g. `USER 1001`. Chained
-  images restate it, because the policy cannot see the parent image. An image that cannot
+  images restate it, because the policy cannot see the parent image. A variable `USER`
+  needs a non-root `ARG` default or `ENV` value in the same file, unless the parent image
+  sets it (`USER ${NB_UID}` in the notebook chain). An image that cannot
   run as non-root yet needs a waiver: an entry in `policy_waivers` (`policy/waivers.rego`)
   naming a tracking issue, the snapshot in `policy/waivers_test.rego` updated, and a row in
   the [waiver register](docs/is18-controls.md#waiver-register). As with a base-image

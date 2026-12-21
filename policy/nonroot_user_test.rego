@@ -45,11 +45,87 @@ test_denies_chained_child_without_user if {
 	]
 }
 
-# Variable USER values (${NB_UID}) are accepted unresolved: a documented limitation.
 test_allows_nonroot_final_user if {
-	every u in ["1001", "1001:0", "spark", "rootless", "10", "${NB_UID}", "${SPARK_UID}:${SPARK_GID}"] {
+	every u in ["1001", "1001:0", "spark", "rootless", "10", "\"1001\"", "'spark':'0'"] {
 		count(_nr(deny)) == 0 with input as [_from_ubi, _user("root"), _user(u)]
 	}
+}
+
+# BuildKit expands USER as one shell word before it looks the user up: quotes and backslash
+# escapes come off, so each of these runs as root. An empty user part keeps the default, root.
+test_denies_quoted_and_escaped_root_forms if {
+	every u in ["\"root\"", "'0'", "\"0\":\"0\"", "'root':'root'", "\"root:1001\"", "r\\oot", "\"0\"0", "\"\"", ":0"] {
+		count(_nr(deny)) == 1 with input as [_from_ubi, _user(u)]
+	}
+}
+
+_nr_arg(v) := {"Cmd": "arg", "Value": [v]}
+
+_nr_env(name, value) := {"Cmd": "env", "Value": [name, value, "="]}
+
+_from_chained := {"Cmd": "from", "Value": ["${BASE_CONTAINER}"]}
+
+_base_arg := _nr_arg("BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:abc")
+
+# A variable USER is resolved from the ARG defaults and ENV values its stage can see (global
+# ARG defaults only through an ARG redeclared in the stage), following references between them.
+test_denies_variable_that_resolves_to_root if {
+	every fixture in [
+		[_from_ubi, _nr_arg("U=root"), _user("${U}")],
+		[_from_ubi, _nr_arg("U=0"), _user("$U")],
+		[_from_ubi, _nr_arg("U=\"0\""), _user("${U}:${U}")],
+		[_from_ubi, _nr_env("U", "root"), _user("\"${U}\"")],
+		[_from_ubi, _nr_arg("A=root"), _nr_env("U", "${A}"), _user("${U}")],
+		[_from_ubi, _nr_arg("A=0"), _nr_env("U", "${A}:0"), _user("${U}")],
+		[_nr_arg("U=root"), _from_ubi, _nr_arg("U"), _user("${U}")],
+		[_from_ubi, _user("${U:-0}")],
+		[_from_ubi, _nr_arg("U=1001"), _nr_arg("U=root"), _user("${U}")],
+		[_base_arg, _from_chained, _nr_arg("U=root"), _user("${U}")],
+	] {
+		count(_nr(deny)) == 1 with input as fixture
+	}
+}
+
+# A UBI-based final stage inherits no such variable, so one this file does not set is empty
+# or a --build-arg, either of which can be root: denied (fail-closed).
+test_denies_variable_unset_in_the_stage if {
+	every fixture in [
+		[_from_ubi, _user("${U}")],
+		[_from_ubi, _nr_arg("U"), _user("${U}")],
+		[_nr_arg("U=1001"), _from_ubi, _user("${U}")],
+		[_from_ubi, _user("${U}"), _nr_arg("U=1001")],
+		[{"Cmd": "from", "Value": ["registry.access.redhat.com/ubi9/ubi:9.8@sha256:abc", "AS", "build"]}, _nr_arg("U=1001"), _from_ubi, _user("${U}")],
+		[_from_ubi, _nr_arg("U=1001"), _user("x${U}")],
+		[_from_ubi, _nr_arg("A=${B}"), _nr_arg("B=${A}"), _user("${A}")],
+	] {
+		count(_nr(deny)) == 1 with input as fixture
+	}
+}
+
+test_allows_variable_that_resolves_to_nonroot if {
+	every fixture in [
+		# docker-stacks-foundation-ubi9: ENV NB_UID=${NB_UID} refers back to the ARG.
+		[_from_ubi, _nr_arg("NB_UID=\"1000\""), _nr_env("NB_UID", "${NB_UID}"), _user("${NB_UID}")],
+		[_from_ubi, _nr_arg("SPARK_UID=185"), _nr_arg("SPARK_GID=185"), _user("${SPARK_UID}:${SPARK_GID}")],
+		[_nr_arg("U=1001"), _from_ubi, _nr_arg("U"), _user("${U}")],
+		[_from_ubi, _user("${U:-1001}")],
+		[_from_ubi, _nr_arg("U=1001"), _user("${U}:0")],
+	] {
+		count(_nr(deny)) == 0 with input as fixture
+	}
+}
+
+# A chained image's variables can come from the parent's ENV (NB_UID in the notebook chain),
+# which conftest cannot see: one this file does not set is accepted there.
+test_allows_parent_variable_in_chained_image if {
+	every from in ["${BASE_CONTAINER}", "ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:abc"] {
+		count(_nr(deny)) == 0 with input as [_base_arg, {"Cmd": "from", "Value": [from]}, _user("${NB_UID}")]
+	}
+}
+
+test_variable_user_messages if {
+	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: ${U}, which this file sets to root (E8: restrict administrative privileges)"} with input as [_from_ubi, _nr_arg("U=root"), _user("${U}")]
+	_nr(deny) == {"[nonroot_user] Final stage USER ${U} is not set to a non-root user in this file (a variable it uses has no value here, so the build can make it root); give it a non-root ARG default or ENV value, or use a literal UID (E8: restrict administrative privileges)"} with input as [_from_ubi, _user("${U}")]
 }
 
 test_waiver_suppresses_root_user if {
@@ -87,4 +163,6 @@ test_stale_waiver_warns if {
 test_no_stale_warning_while_waiver_is_needed if {
 	count(_nr(warn)) == 0 with input as [_from_ubi, _title("starrocks-be-ubi9"), _user("root")]
 	count(_nr(warn)) == 0 with input as [_from_ubi, _title("r-base-ubi9")]
+	count(_nr(warn)) == 0 with input as [_from_ubi, _title("starrocks-be-ubi9"), _user("\"0\"")]
+	count(_nr(warn)) == 0 with input as [_from_ubi, _title("starrocks-be-ubi9"), _user("${U}")]
 }

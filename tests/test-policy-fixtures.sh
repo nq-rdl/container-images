@@ -20,6 +20,8 @@
 # Mutation checks (temp copies, not committed), each turns this suite red:
 #   - emptying policy_waivers in policy/waivers.rego fails the waived-* cases;
 #   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
+#   - reading USER without helpers.shell_word fails the nonroot-quoted-root-* cases, and
+#     without helpers.expand_word fails nonroot-variable-root and nonroot-variable-unset;
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
@@ -144,6 +146,46 @@ EOF
 run_case nonroot-variable-user policy-fixture <<'EOF'
 FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
 ARG NB_UID=1000
+USER ${NB_UID}
+EOF
+
+# The parser keeps USER's quotes; BuildKit removes them (USER is one shell word), so each of
+# these runs as root. One case per form: only the final USER counts.
+for form in '"root"' "'0'" '"0":"0"' 'r\oot'; do
+  run_case "nonroot-quoted-root-$(printf '%s' "$form" | tr -c 'a-z0-9' '_')" policy-fixture <<EOF
+FROM ${UBI}
+# expect: [nonroot_user]
+USER ${form}
+EOF
+done
+
+run_case nonroot-variable-root policy-fixture <<EOF
+FROM ${UBI}
+ARG U=root
+# expect: [nonroot_user]
+USER \${U}
+EOF
+
+# docker-stacks-foundation-ubi9's form: ENV NB_UID=${NB_UID} refers back to the quoted ARG.
+run_case nonroot-variable-chain policy-fixture <<EOF
+FROM ${UBI}
+ARG NB_UID="1000"
+ENV NB_UID=\${NB_UID}
+USER \${NB_UID}
+EOF
+
+# A UBI final stage inherits no such variable: unset in the file means empty or a --build-arg.
+run_case nonroot-variable-unset policy-fixture <<EOF
+ARG U=1001
+FROM ${UBI}
+# expect: [nonroot_user]
+USER \${U}
+EOF
+
+# A chained image's variable can come from the parent's ENV, which conftest cannot see.
+run_case nonroot-variable-chained policy-fixture <<'EOF'
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+FROM ${BASE_CONTAINER}
 USER ${NB_UID}
 EOF
 
