@@ -28,12 +28,14 @@
 #   (8) direct FROM and chained ARG both drift -> both rewritten, changed=1
 #   (9) direct FROM new digest misses a platform -> exit 0, no changed output (unchanged behaviour)
 #   (10) no digest-pinned FROM and no chained ARG -> changed=0, no registry call
-#   (s1)-(s3) static: packages: read; a GHCR login between setup-crane and the drift step; the
-#        PR step still runs on changed == '1' and commits only the Containerfile.
+#   (s1)-(s3) static: the drift job's token has contents/pull-requests write and packages: read,
+#        (s1b) the discover job's only contents: read; a GHCR login between setup-crane and the
+#        drift step; the PR step still runs on changed == '1' and commits only the Containerfile.
 # TDD: written before base-drift.yml reconciled chained pins. Against that workflow 16 checks
-# passed and 16 failed: (1), (2), (4), (9), (10) and (s3) passed; (3) and (8) left the ARG alone;
+# passed and 17 failed: (1), (2), (4), (9), (10) and (s3) passed; (3) and (8) left the ARG alone;
 # (5) passed its exit/changed and file checks but failed its bootstrap-SKIP output check (the
-# repin script never ran); (6) and (7) exited 0; (s1) and (s2) failed.
+# repin script never ran); (6) and (7) exited 0; (s1), (s1b) and (s2) failed. (s1b) was added
+# after review, red against this workflow's earlier workflow-level grant of all three scopes.
 #
 # Needs python3 with PyYAML (pixi's env has it; CI: python3 -m pip install --user pyyaml==6.0.3)
 # and jq.
@@ -90,7 +92,14 @@ elif mode == "facts":
     login_step = steps[login] if login >= 0 else {}
     pr = first(lambda s: "gh pr create" in (s.get("run") or ""))
     pr_step = steps[pr] if pr >= 0 else {}
-    print("packages=%s" % (wf.get("permissions") or {}).get("packages", ""))
+    def perms(job):
+        # The job's token scopes: its own permissions: block, else the workflow-level one.
+        p = wf["jobs"][job].get("permissions", wf.get("permissions"))
+        if isinstance(p, dict):
+            return ",".join("%s=%s" % kv for kv in sorted(p.items()))
+        return "unset" if p is None else str(p)
+    print("perms_drift=%s" % perms("drift"))
+    print("perms_discover=%s" % perms("discover"))
     print("setup_crane=%d" % first(lambda s: s.get("uses") == "./.github/actions/setup-crane"))
     print("login=%d" % login)
     print("login_token=%s" % (login_step.get("env") or {}).get("GH_TOKEN", ""))
@@ -368,10 +377,15 @@ echo ""
 echo "=== static: GHCR auth for the chained reconcile; PR step unchanged ==="
 FACTS=$("$PYTHON" -E "$SANDBOX/wf.py" facts "$WORKFLOW")
 fact() { sed -n "s/^$1=//p" <<<"$FACTS"; }
-if [ "$(fact packages)" = read ]; then
-  pass_case "(s1) permissions: packages: read"
+if [ "$(fact perms_drift)" = "contents=write,packages=read,pull-requests=write" ]; then
+  pass_case "(s1) drift job token: contents/pull-requests write (bump PR) + packages: read (GHCR parents)"
 else
-  fail_case "(s1) permissions.packages is [$(fact packages)], want [read] (GHCR reads for chained parents)"
+  fail_case "(s1) drift job token is [$(fact perms_drift)], want [contents=write,packages=read,pull-requests=write]"
+fi
+if [ "$(fact perms_discover)" = "contents=read" ]; then
+  pass_case "(s1b) discover job token: contents: read only"
+else
+  fail_case "(s1b) discover job token is [$(fact perms_discover)], want [contents=read] (it only lists images/)"
 fi
 sc=$(fact setup_crane); li=$(fact login); dr=$(fact drift)
 # shellcheck disable=SC2016  # a literal workflow expression

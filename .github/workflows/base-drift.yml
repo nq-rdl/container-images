@@ -5,10 +5,10 @@ on:
     - cron: '0 7 * * 1'
   workflow_dispatch:
 
+# Least privilege: discover only lists images/; the write and GHCR scopes are granted to the
+# drift job alone.
 permissions:
-  contents: write
-  pull-requests: write
-  packages: read  # chained ARG BASE_CONTAINER parents are ghcr.io/nq-rdl packages
+  contents: read
 
 jobs:
   discover:
@@ -28,6 +28,10 @@ jobs:
     needs: discover
     if: needs.discover.outputs.images != '[]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the base-drift/<image> branch
+      pull-requests: write  # open or update its bump PR
+      packages: read        # chained ARG BASE_CONTAINER parents are ghcr.io/nq-rdl packages
     strategy:
       fail-fast: false
       matrix:
