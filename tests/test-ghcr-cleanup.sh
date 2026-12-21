@@ -405,6 +405,12 @@ check "(a) race-ubi9 deletes nothing" "$(plan_delete race-ubi9)" ""
 check_grep "(a) race-ubi9 abort names the tag whose digest is not listed" "race-ubi9: registry tag.*new=$(D 599)"
 check_grep "(a) broken-ubi9 abort says the manifest could not be fetched" "broken-ubi9.*(fetch|UNAUTHORIZED)"
 check "(a) 404 alias package is skipped" "$(plan_field chain .status)" skip
+check "(a) every 404 skip is a ::warning:: annotation naming the package" \
+  "$(sed -nE 's/^::warning::([^:]+): .*HTTP 404.*/\1/p' <<<"$OUTPUT" | sort | paste -sd' ' -)" \
+  "$(jq -r '[.packages[] | select(.status == "skip") | .package] | sort | join(" ")' "$PLAN" 2>/dev/null)"
+check "(a) the 404 packages are the ones without fixtures" \
+  "$(jq -r '[.packages[] | select(.status == "skip") | .package] | sort | join(" ")' "$PLAN" 2>/dev/null)" \
+  "broken chain chain-ubi9 multi race"
 check "(a) foreign package fhir-jit never requested" "$(grep -c 'fhir-jit' "$STATE/gh.log" "$STATE/crane.log" | awk -F: '{s += $2} END {print s}')" 0
 check "(a) docs-only-ubi9 (no Containerfile) never requested" "$(grep -c 'docs-only' "$STATE/gh.log" || true)" 0
 check_grep "(a) report says DRY-RUN" "DRY-RUN"

@@ -28,7 +28,8 @@
 # Allowlist: `name:` of every images/*/image.yaml whose directory has a Containerfile (it must
 # equal the directory name, which build.yml publishes), plus the {service} alias of each
 # {service}-ubi{N} name. Nothing else is ever listed or deleted. A package the API answers 404
-# for (e.g. an alias never published) is skipped.
+# for is skipped (exit 0) with a ::warning:: annotation: build.yml publishes every allowlisted
+# package, so a 404 means it is not published yet or this token cannot see it.
 #
 # Race safety (build.yml publishes without a concurrency group, so a build can overlap a run):
 #   - min-age >= 1 day: a child pushed just before its index is never a candidate;
@@ -218,7 +219,9 @@ plan_package() {
   mkdir -p "$d"
   if ! gh api --paginate --slurp "/orgs/${ORG}/packages/container/${pkg}/versions?per_page=100" \
          > "$d/pages.json" 2> "$d/gh.err"; then
-    if grep -q 'HTTP 404' "$d/gh.err"; then result "$pkg" skip "package not found (HTTP 404)"
+    if grep -q 'HTTP 404' "$d/gh.err"; then
+      result "$pkg" skip "not found or not visible to this token (HTTP 404)"
+      echo "::warning::${pkg}: not cleaned: the Packages API answers HTTP 404 (not published yet, or not visible to this token). If it is published, give this repository access to it; see CONTRIBUTING.md, GHCR retention & cleanup."
     else result "$pkg" abort "cannot list versions: $(oneline "$d/gh.err")"; fi
     return
   fi
