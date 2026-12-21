@@ -18,6 +18,10 @@ import data.helpers
 # - A variable this file does not set can still have a value from the base image (every UBI
 #   image sets container and PATH), so ${N:+w} reads as "" and as w, and ${N:-w} as w and as N
 #   (helpers.expand_word): USER ${container:+r}oot is root.
+# - A variable this file sets is set even to "", and each form reads it as BuildKit does: after
+#   ARG U= (or ENV U=, U="", a global ARG U= the stage redeclares, or a reference to an empty
+#   value), ${U:+w} and ${U-w} are "" and ${U+w} and ${U:-w} are w, so USER ${U:+1001}0 is
+#   root. One that can be empty or not is read both ways (fail-closed).
 # - A variable this file does not set: in a final stage built FROM a UBI image it is empty or a
 #   --build-arg, either of which can be root, so it is denied (fail-closed). In a chained image
 #   (FROM ${BASE_CONTAINER} or ghcr.io/nq-rdl/...) the parent's ENV, which conftest cannot see,

@@ -671,9 +671,12 @@ deny contains msg if {
 # that part could still begin a remote URL ("" for ${UNSET}, "http" for http${S}://...), may
 # be remote and is denied too (fail-closed). A variable the stage does not set may come from the
 # base image or a parent stage, so ${PATH:+https://...} reads as the URL too, and ${U:-local}
-# as U itself. A local source with a variable later in it (files/app-${VERSION}.tgz) is not
-# affected. A --build-arg override is not seen, nor an ENV inherited from the base image or a
-# parent stage for a variable the stage also declares with ARG (the ENV wins at build time).
+# as U itself. One the stage sets to "" is set and empty, as BuildKit reads it: after ARG S=,
+# ${S:+files/}https://... is the URL and ${S:+https://...}files/a.tgz the local file (one that
+# can be empty or not is read both ways). A local source with a variable later in it
+# (files/app-${VERSION}.tgz) is not affected. A --build-arg override is not seen, nor an ENV
+# inherited from the base image or a parent stage for a variable the stage also declares with
+# ARG (the ENV wins at build time).
 _remote_url := `(?i)^(?:https?://|git://|git@|ssh://)`
 
 _remote_schemes := ["https://", "http://", "git://", "ssh://", "git@"]
@@ -734,7 +737,8 @@ _checksum_flags(instr) := [f | some f in instr.Flags; startswith(f, "--checksum=
 # upper-case digest) or pins nothing: --checksum= with an empty value fetches the file
 # unchecked. BuildKit removes the value's quotes and expands its variables, so it is read as a
 # source is (helpers.shell_words, helpers.expand_word), and every value it can take must be a
-# digest: an ARG with no default, or a variable this stage does not set, can leave it empty.
+# digest: an ARG with no default, or a variable this stage does not set, can leave it empty, and
+# so does ${C:+sha256:<digest>} or ${C-sha256:<digest>} after ARG C=.
 _checksum_digest := `^(?:sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128}|[0-9a-f]{40}|[0-9a-f]{64})$`
 
 _has_checksum(instr, i) if {

@@ -117,9 +117,129 @@ declared_at(n, i) if {
 	_visible(n, j, i)
 }
 
+# BuildKit's ${N:-w} and ${N:+w} test whether N is unset or empty, ${N-w} and ${N+w} only whether
+# it is unset: after ARG U=, USER ${U:+1001}0 and USER ${U-1001}0 build Config.User=0, and
+# ${U+1001}0 and ${U:-1001}0 build 10010 (Docker 29.9, buildx 0.39). A variable with a value in
+# scope is set, even to "" (ARG N=, ENV N=, N="" or N='', a global ARG N= the stage redeclares,
+# or a reference to an empty value). So _ref_choices needs to know whether each value can be
+# empty ("e") or non-empty ("n"), read through its own references, each where it was written.
+#
+# _kinds holds that for every ARG default and ENV value, as [index, value, kind]. A value's
+# references point only at earlier declarations, so each round settles one more link of a
+# chain: it starts from what the text alone shows (a reference can be either) and takes eight
+# rounds, as expand_segments takes eight steps. A longer chain keeps both kinds (fail-closed).
+_kinds := _kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_init))))))))
+
+_kinds_init := {[j, v, k] | some [j, _, _, v, true] in _declarations; some k in _text_kinds(v)}
+
+_kinds_round(prev) := {[j, v, k] | some [j, _, _, v, true] in _declarations; some k in _word_kinds(v, j, prev)}
+
+# A word whose text does not show what is text and what is a reference can be either: one with
+# a "$" that starts no reference _word_tokens reads ($1 and $@ are references BuildKit reads as
+# ""), or a reference inside another (${A:-${B}}, which _word_tokens cuts at the first "}").
+_opaque(s) if "$" in _word_tokens(s)
+
+_opaque(s) if regex.match(`\$\{[^}]*\$\{`, s)
+
+# The kinds of a word from its text alone: "" is empty, text is non-empty, and a word that is
+# all references can be either.
+_text_kinds(s) := {"e", "n"} if _opaque(s)
+
+_text_kinds(s) := {"e"} if s == ""
+
+_text_kinds(s) := {"n"} if {
+	not _opaque(s)
+	some t in _word_tokens(s)
+	not startswith(t, "$")
+}
+
+_text_kinds(s) := {"e", "n"} if {
+	s != ""
+	not _opaque(s)
+	every t in _word_tokens(s) {
+		startswith(t, "$")
+	}
+}
+
+# The kinds of a word written at instruction j, its references read with the kinds in prev: it
+# can be empty if every token can, and non-empty if any can.
+_word_kinds(s, _, _) := {"e", "n"} if _opaque(s)
+
+_word_kinds(s, j, prev) := {k |
+	kinds := [_token_kinds(t, j, prev) | some t in _word_tokens(s)]
+	some k in ["e", "n"]
+	_word_can_be(k, kinds)
+} if not _opaque(s)
+
+_word_can_be("e", kinds) if {
+	every ks in kinds {
+		"e" in ks
+	}
+}
+
+_word_can_be("n", kinds) if {
+	some ks in kinds
+	"n" in ks
+}
+
+_token_kinds(t, _, _) := {"n"} if not startswith(t, "$")
+
+_token_kinds(t, j, prev) := _op_kinds(r[1], _var_states(r[0], j, prev), _text_kinds(r[2])) if {
+	_is_ref_token(t)
+	r := lead_ref(t)
+}
+
+# A reference in a form lead_ref does not read (${N#x}).
+_token_kinds(t, _, _) := {"e", "n"} if {
+	startswith(t, "$")
+	not _is_ref_token(t)
+}
+
+# The states variable n can be in at instruction j: "e" or "n" for each value in scope, or, with
+# none, "u" (unset) as well as both, since the base image or a --build-arg can set it.
+_var_states(n, j, _) := {"u", "e", "n"} if count(_values_at(n, j)) == 0
+
+_var_states(n, j, prev) := {k | some [jj, v] in _values_at(n, j); some k in ["e", "n"]; [jj, v, k] in prev} if {
+	count(_values_at(n, j)) > 0
+}
+
+_unset_or_empty(states) if "u" in states
+
+_unset_or_empty(states) if "e" in states
+
+_is_set(states) if "e" in states
+
+_is_set(states) if "n" in states
+
+# What each form gives for a variable in states, w_kinds being w's (BuildKit's lexer has no = or
+# :=, and fails the build on them; they are read as - and :-).
+_op_kinds(op, states, _) := {"e" | _unset_or_empty(states)} | {"n" | "n" in states} if op in {"", "?", ":?"}
+
+_op_kinds(op, states, w_kinds) := {"n" | "n" in states} | {k | _unset_or_empty(states); some k in w_kinds} if op in {":-", ":="}
+
+_op_kinds(op, states, w_kinds) := {k | some k in states; k != "u"} | {k | "u" in states; some k in w_kinds} if op in {"-", "="}
+
+_op_kinds(":+", states, w_kinds) := {"e" | _unset_or_empty(states)} | {k | "n" in states; some k in w_kinds}
+
+_op_kinds("+", states, w_kinds) := {"e" | "u" in states} | {k | _is_set(states); some k in w_kinds}
+
+# Whether variable n, which has a value at instruction i, can be empty ("e") or non-empty ("n")
+# there.
+_can_be(k, n, i) if k in _var_states(n, i, _kinds)
+
+# Whether the value [j, v] can expand to a non-empty word.
+_value_can_be_nonempty(c) if [c[0], c[1], "n"] in _kinds
+
 # What a reference r (from lead_ref) written at instruction i can expand to, as [index, value]:
 # the index is where the value was written, and its own references are resolved there. ENV
 # NB_UID=${NB_UID} reads the NB_UID declared before it, never itself, so a chain always ends.
+#
+# A variable with a value in scope is set, and each form reads it as BuildKit does (_kinds):
+# ${N:-w} gives N's values that can be non-empty, and w if one can be empty; ${N-w} gives N's
+# values, an empty one included; ${N:+w} gives w if a value can be non-empty, and "" if one can
+# be empty; ${N+w} gives w. A variable that can be empty or not gives both (fail-closed), and
+# under ${N:-w} a value that can come out either way is kept as well as w, so its empty
+# reading shows up too.
 #
 # A variable this file gives no value at i may still have one: the base image's ENV (every UBI
 # image sets container and PATH) or a parent stage's (FROM a stage inherits its ENV). So, for
@@ -129,8 +249,13 @@ declared_at(n, i) if {
 # parent's). A bare $N or ${N} with no value is left as written.
 _ref_choices(r, i) := _values_at(r[0], i) if r[1] in {"", "?", ":?"}
 
-_ref_choices(r, i) := _values_at(r[0], i) | {[i, r[2]]} if {
-	r[1] in {"-", ":-", "=", ":="}
+_ref_choices(r, i) := _values_at(r[0], i) if {
+	r[1] in {"-", "="}
+	count(_values_at(r[0], i)) > 0
+}
+
+_ref_choices(r, i) := {c | some c in _values_at(r[0], i); _value_can_be_nonempty(c)} | {[i, r[2]] | _can_be("e", r[0], i)} if {
+	r[1] in {":-", ":="}
 	count(_values_at(r[0], i)) > 0
 }
 
@@ -139,8 +264,13 @@ _ref_choices(r, i) := {[i, r[2]], [i, sprintf("${%s}", [r[0]])]} if {
 	count(_values_at(r[0], i)) == 0
 }
 
+_ref_choices(r, i) := {[i, r[2]] | _can_be("n", r[0], i)} | {[i, ""] | _can_be("e", r[0], i)} if {
+	r[1] == ":+"
+	count(_values_at(r[0], i)) > 0
+}
+
 _ref_choices(r, i) := {[i, r[2]]} if {
-	r[1] in {"+", ":+"}
+	r[1] == "+"
 	count(_values_at(r[0], i)) > 0
 }
 

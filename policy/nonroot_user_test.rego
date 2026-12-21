@@ -163,6 +163,79 @@ test_unset_variable_expands_both_ways if {
 	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("U=1001"), _user("${U:-1002}")]
 }
 
+# A variable the file sets to the empty string is set and empty, however the empty value is
+# written (U=, U="", U=''), in an ARG or an ENV, a global ARG U= the stage redeclares, or at the
+# end of a chain of references. BuildKit (Docker 29.9, buildx 0.39) then reads ${U:+w} as "" and
+# ${U-w} as "", but ${U+w} and ${U:-w} as w: after ARG U=, USER ${U:+1001}0 and USER ${U-1001}0
+# build Config.User=0, USER ${U+1001}0 and USER ${U:-1001}0 build 10010.
+_empty_u := [
+	[_from_ubi, _nr_arg("U=")],
+	[_from_ubi, _nr_env("U", "")],
+	[_from_ubi, _nr_arg("U=\"\"")],
+	[_from_ubi, _nr_arg("U=''")],
+	[_from_ubi, _nr_env("U", "\"\"")],
+	[_nr_arg("U="), _from_ubi, _nr_arg("U")],
+	[_from_ubi, _nr_arg("E="), _nr_arg("U=${E}")],
+	[_from_ubi, _nr_env("E", "''"), _nr_arg("F=${E}${E}"), _nr_env("U", "$F")],
+	[_base_arg, _from_chained, _nr_arg("U=")],
+]
+
+test_empty_value_denies_colon_plus_and_minus if {
+	every pre in _empty_u {
+		every u in ["${U:+1001}0", "${U-1001}0"] {
+			count(_nr(deny)) == 1 with input as array.concat(pre, [_user(u)])
+		}
+	}
+	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: ${U:+1001}0, which can expand to root (E8: restrict administrative privileges)"} with input as [_from_ubi, _nr_arg("U="), _user("${U:+1001}0")]
+}
+
+test_empty_value_allows_plus_and_colon_minus if {
+	every pre in _empty_u {
+		every u in ["${U+1001}0", "${U:-1001}0"] {
+			count(_nr(deny)) == 0 with input as array.concat(pre, [_user(u)])
+		}
+	}
+}
+
+# A variable that can be empty or not (two values, or a value whose own references can be
+# either) gives both readings (fail-closed); one that cannot be empty gives only its own. A
+# value with a "$" this file does not read, or a reference nested in another, can be either:
+# BuildKit reads ARG U=$1 and ARG U=${A:-${B}} with A and B empty as "" (Config.User=0 for
+# USER ${U:+1001}0).
+test_empty_or_nonempty_value_expands_both_ways if {
+	every pre in [
+		[_from_ubi, _nr_arg("U="), _nr_arg("U=x")],
+		[_from_ubi, _nr_env("U", "x"), _nr_env("U", "")],
+		[_from_ubi, _nr_arg("U=${PATH:+x}")],
+		[_from_ubi, _nr_arg("E"), _nr_arg("U=${E}")],
+		[_from_ubi, _nr_arg("U=$1")],
+		[_from_ubi, _nr_arg("A="), _nr_arg("B="), _nr_arg("U=${A:-${B}}")],
+		[_from_ubi, _nr_arg("A="), _nr_arg("U=x${A:-$1}"), _nr_arg("V=${A:-$1}"), _nr_env("U", "${V}")],
+	] {
+		every u in ["${U:+1001}0", "${U-1001}0"] {
+			count(_nr(deny)) == 1 with input as array.concat(pre, [_user(u)])
+		}
+	}
+}
+
+test_nonempty_value_expands_one_way if {
+	every pre in [
+		[_from_ubi, _nr_arg("U=x")],
+		[_from_ubi, _nr_arg("E=x"), _nr_arg("U=${E}")],
+		[_from_ubi, _nr_arg("E="), _nr_env("U", "${E}x")],
+		[_from_ubi, _nr_arg("E="), _nr_env("U", "${E:-x}")],
+		[_from_ubi, _nr_arg("E=x"), _nr_env("U", "${E:+y}")],
+	] {
+		every u in ["${U:+1001}0", "${U-1001}0", "${U+1001}0"] {
+			count(_nr(deny)) == 0 with input as array.concat(pre, [_user(u)])
+		}
+	}
+
+	# A set variable never reads as ${U-w}'s w, nor an empty one as ${U:+w}'s.
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_env("U", "1001"), _user("${U-0}")]
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("U="), _user("${U:+r}oot")]
+}
+
 # A chained image's variables can come from the parent's ENV (NB_UID in the notebook chain),
 # which conftest cannot see: one this file does not set is accepted there.
 test_allows_parent_variable_in_chained_image if {

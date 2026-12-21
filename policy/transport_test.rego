@@ -1094,6 +1094,73 @@ test_remote_add_unset_variable_expands_both_ways if {
 	}
 }
 
+# A variable the stage sets to the empty string (ARG S=, ENV S=, S="", or a chain to one) is
+# set and empty: BuildKit reads ${S:+w} and ${S-w} as "", and ${S+w} and ${S:-w} as w. Checked on
+# BuildKit (Docker 29.9, buildx 0.39) with a local server: after ARG C=,
+# --checksum=${C:+sha256:<digest>} and --checksum=${C-sha256:<digest>} fetch the file unchecked,
+# ${C+...} and ${C:-...} check it; after ARG S=, ADD ${S:+files/}http://host/a.txt fetches the
+# URL, and ${S:+http://host/}a.txt and ${S-http://host/}a.txt read the local file.
+_add_after(decls, flags, src) := array.concat(array.concat([_ubi_from], decls), [{"Cmd": "add", "Flags": flags, "Value": [src, "/tmp/"]}])
+
+_empty_s := [
+	[_argi("S=")],
+	[{"Cmd": "env", "Value": ["S", "", "="]}],
+	[_argi("S=\"\"")],
+	[_argi("E="), _argi("S=${E}")],
+]
+
+test_remote_add_empty_value_expansions if {
+	every decls in _empty_s {
+		every fixture in [
+			_add_after(decls, [concat("", ["--checksum=${S:+", _digest, "}"])], "https://example.com/a.tgz"),
+			_add_after(decls, [concat("", ["--checksum=${S-", _digest, "}"])], "https://example.com/a.tgz"),
+			_add_after(decls, [], "${S:+files/}https://example.com/a.tgz"),
+			_add_after(decls, [], "${S:-https://example.com/a.tgz}"),
+			_add_after(decls, [], "${S+https://example.com/a.tgz}"),
+		] {
+			count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+		}
+	}
+
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD ${S:+files/}https://example.com/a.tgz (https://example.com/a.tgz) has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as _add_after([_argi("S=")], [], "${S:+files/}https://example.com/a.tgz")
+}
+
+test_remote_add_empty_value_local_or_pinned if {
+	every decls in _empty_s {
+		every fixture in [
+			_add_after(decls, [concat("", ["--checksum=${S:-", _digest, "}"])], "https://example.com/a.tgz"),
+			_add_after(decls, [concat("", ["--checksum=${S+", _digest, "}"])], "https://example.com/a.tgz"),
+			_add_after(decls, [], "${S:+https://example.com/}files/a.tgz"),
+			_add_after(decls, [], "${S-https://example.com/}files/a.tgz"),
+		] {
+			count(_tag(deny, "[no_remote_add]")) == 0 with input as fixture
+		}
+	}
+}
+
+# A variable that can be empty or not gives both readings (fail-closed); one that cannot be
+# empty gives only its own.
+test_remote_add_empty_or_nonempty_value_expansions if {
+	every decls in [[_argi("S="), _argi("S=x")], [_argi("S=${PATH:+x}")]] {
+		every fixture in [
+			_add_after(decls, [concat("", ["--checksum=${S:+", _digest, "}"])], "https://example.com/a.tgz"),
+			_add_after(decls, [concat("", ["--checksum=${S:-", _digest, "}"])], "https://example.com/a.tgz"),
+			_add_after(decls, [], "${S:+https://example.com/}files/a.tgz"),
+			_add_after(decls, [], "${S:+files/}https://example.com/a.tgz"),
+		] {
+			count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+		}
+	}
+
+	every fixture in [
+		_add_after([_argi("S=x")], [concat("", ["--checksum=${S:+", _digest, "}"])], "https://example.com/a.tgz"),
+		_add_after([_argi(concat("=", ["S", _digest]))], [concat("", ["--checksum=${S-", substring(_digest, 0, 10), "}"])], "https://example.com/a.tgz"),
+		_add_after([_argi("E=x"), _argi("S=${E}")], [], "${S:+files/}https://example.com/a.tgz"),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 0 with input as fixture
+	}
+}
+
 test_allows_local_or_pinned_variable_add if {
 	every fixture in [
 		[_ubi_from, _argi("SRC=files/a.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${SRC}", "/tmp/"]}],

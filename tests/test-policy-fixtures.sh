@@ -28,6 +28,17 @@
 #     (helpers._ref_choices), fails the nonroot-unset-expansion-* cases and
 #     transport-add-unset-expansions; leaving ${N:-w} as written, not as a bare ${N}, for its
 #     unresolved value fails nonroot-variable-chained-default;
+#   - reading every value of a variable the file sets as non-empty, so that ${N:+w} is w and
+#     ${N:-w} is N's value even for N= (helpers._can_be and helpers._value_can_be_nonempty not
+#     reading helpers._kinds), fails the ${U:+1001}0 nonroot-empty-value-expansion-* cases and
+#     transport-add-empty-value-expansions, and the ${U:-1001}0 and ${U:+r}oot
+#     nonroot-empty-value-allowed-* cases and transport-add-empty-value-local-or-pinned; adding
+#     w back to ${N-w} for a variable the file sets fails the ENV U=1001|USER ${U-0}
+#     nonroot-empty-value-allowed-* case and transport-add-empty-value-local-or-pinned; taking
+#     helpers._kinds from the text alone (no rounds through references) fails the
+#     ARG E=|ARG U=${E}|USER ${U:-1001}0 nonroot-empty-value-allowed-* case and
+#     transport-add-empty-value-local-or-pinned; reading $1 or a nested ${A:-${B}} as text (no
+#     helpers._opaque) fails the matching nonroot-empty-value-expansion-* cases;
 #   - accepting any unresolved USER in a chained image, not only a bare reference to a variable
 #     the stage does not declare, fails nonroot-chained-USER___NB_UID_0 and
 #     nonroot-chained-ARG_NB_UID_USER___NB_UID_; testing the declaration at the USER, not
@@ -283,6 +294,41 @@ for form in 'USER ${container:+r}oot' 'ENV R=${PATH:+r}|USER ${R}oot' 'USER ${U:
 FROM ${UBI}
 $(printf '%s\n' "$form" | tr '|' '\n')
 # expect: [nonroot_user]
+EOF
+done
+
+# A variable the file sets to the empty string (U=, U="", U='', in an ARG or an ENV, or at the
+# end of a chain) is set and empty: ${U:+w} and ${U-w} are "", ${U+w} and ${U:-w} are w.
+# BuildKit also reads U=$1, and U=${A:-${B}} with A and B empty, as ""; the policy does not read
+# those forms and counts them both ways. BuildKit gives Config.User=0 for each of these, and
+# 10010, oot or 1001 for the allowed forms below. One case per form: only the final USER counts.
+# shellcheck disable=SC2016
+for form in 'ARG U=|USER ${U:+1001}0' 'ENV U=|USER ${U:+1001}0' 'ARG U=""|USER ${U:+1001}0' \
+    "ARG U=''|USER \${U-1001}0" 'ARG E=|ARG U=${E}|USER ${U:+1001}0' \
+    'ENV E=""|ENV U=$E|USER ${U-1001}0' 'ARG U=$1|USER ${U:+1001}0' \
+    'ARG A=|ARG B=|ARG U=${A:-${B}}|USER ${U:+1001}0'; do
+  run_case "nonroot-empty-value-expansion-$(printf '%s' "$form" | tr -c 'A-Za-z0-9' '_')" policy-fixture <<EOF
+FROM ${UBI}
+$(printf '%s\n' "$form" | tr '|' '\n')
+# expect: [nonroot_user]
+EOF
+done
+
+# A global ARG U= that the stage redeclares is empty there too.
+run_case nonroot-empty-value-expansion-global-arg policy-fixture <<EOF
+ARG U=
+FROM ${UBI}
+ARG U
+# expect: [nonroot_user]
+USER \${U:+1001}0
+EOF
+
+# shellcheck disable=SC2016
+for form in 'ARG U=|USER ${U+1001}0' 'ENV U=|USER ${U:-1001}0' 'ARG E=|ARG U=${E}|USER ${U:-1001}0' \
+    'ARG U=""|USER ${U:+r}oot' 'ENV U=1001|USER ${U-0}'; do
+  run_case "nonroot-empty-value-allowed-$(printf '%s' "$form" | tr -c 'A-Za-z0-9' '_')" policy-fixture <<EOF
+FROM ${UBI}
+$(printf '%s\n' "$form" | tr '|' '\n')
 EOF
 done
 
@@ -840,6 +886,46 @@ ADD \${U:-files/c.tgz} /tmp/
 # expect: [no_remote_add]
 ADD \${U:+https://example.com/d.tgz} /tmp/
 FROM ${UBI}
+USER 1001
+EOF
+
+# A variable the stage sets to the empty string is set and empty: ${C:+digest} and ${C-digest}
+# leave --checksum empty (BuildKit fetches the file unchecked), ${S:+files/}https://... is the
+# URL, and ${T:-url} and ${T+url} are the URL.
+run_case transport-add-empty-value-expansions policy-fixture <<EOF
+FROM ${UBI}
+ARG C=
+# expect: [no_remote_add]
+ADD --checksum=\${C:+sha256:${SUM}} https://example.com/a.tgz /tmp/
+# expect: [no_remote_add]
+ADD --checksum=\${C-sha256:${SUM}} https://example.com/b.tgz /tmp/
+ENV S=
+# expect: [no_remote_add]
+ADD \${S:+files/}https://example.com/c.tgz /tmp/
+ARG E=""
+ARG T=\${E}
+# expect: [no_remote_add]
+ADD \${T:-https://example.com/d.tgz} /tmp/
+# expect: [no_remote_add]
+ADD \${T+https://example.com/e.tgz} /tmp/
+# expect: [no_remote_add]
+ADD --checksum=\${T:+sha256:${SUM}} ["https://example.com/f.tgz", "/tmp/"]
+USER 1001
+EOF
+
+# And ${C:-digest} and ${C+digest} are the digest, ${S:+url}files/... and ${T-url}files/...
+# the local file.
+run_case transport-add-empty-value-local-or-pinned policy-fixture <<EOF
+FROM ${UBI}
+ARG C=''
+ADD --checksum=\${C:-sha256:${SUM}} https://example.com/a.tgz /tmp/
+ADD --checksum=\${C+sha256:${SUM}} https://example.com/b.tgz /tmp/
+ENV S=
+ADD \${S:+https://example.com/}files/c.tgz /tmp/
+ARG E=
+ARG T=\${E}
+ADD \${T-https://example.com/}files/d.tgz /tmp/
+ADD ["\${T:+https://example.com/}files/e.tgz", "/tmp/"]
 USER 1001
 EOF
 
