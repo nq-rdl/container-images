@@ -88,8 +88,10 @@ jobs:
               echo "::error::${reftag}@${new} ${have}"
               exit 1
             fi
+            # A malformed platform on either side (the reason says whether it is image.yaml's or
+            # the index's) or a failing jq: fail the job, as before.
             if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
-              echo "::error::${yaml}: ${missing}"
+              echo "::error::cannot check ${reftag}@${new} against ${yaml}: ${missing}"
               exit 1
             fi
             if [ -n "$missing" ]; then

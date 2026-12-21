@@ -30,7 +30,8 @@
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
 #       Platforms compare in canonical form: arm64 = arm64/v8, arm = arm/v7, amd64 = amd64/v1,
 #       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
-#       Status 1 on a platform that is not os/arch[/variant].
+#       Status 1 on a platform that is not os/arch[/variant]; the reason says which side it came
+#       from: 'invalid wanted platform "..."' (a <want>) or 'invalid index platform "..."' (<have>).
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -79,8 +80,8 @@ missing_platforms() {
   _platforms_jq --null-input --arg have "$have" '
     include "platforms";
     try (
-      [$have | split(" ")[] | select(. != "") | canonical_platform] as $h
-      | reduce ($ARGS.positional[] | canonical_platform | select(IN($h[]) | not)) as $m
+      [$have | split(" ")[] | select(. != "") | canonical_platform("index")] as $h
+      | reduce ($ARGS.positional[] | canonical_platform("wanted") | select(IN($h[]) | not)) as $m
           ([]; if any(.[]; . == $m) then . else . + [$m] end)
       | ("ok", .[])
     ) catch ("error " + tostring)' --args "$@"

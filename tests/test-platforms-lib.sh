@@ -264,12 +264,16 @@ ok_is "no wanted platforms: nothing missing" ""
 
 echo ""
 echo "=== missing_platforms: malformed platforms are errors ==="
+# The reason names the side: a wanted platform comes from image.yaml, a <have> entry from the
+# registry's index, and the callers' messages rely on that to blame the right one.
 for bad in linux "" linux/ /amd64 linux//v7 linux/arm/v7/x; do
   run_missing "$golang" linux/amd64 "$bad"
-  err_has "want '$bad' -> error" "invalid platform \"$bad\""
+  err_has "want '$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
 done
 run_missing "linux/amd64 bogus" linux/amd64
-err_has "malformed <have> entry -> error" 'invalid platform "bogus"'
+err_has "malformed <have> entry -> error naming the index side" 'invalid index platform "bogus"'
+run_missing "linux/amd64 linux/arm/v7/x" linux/amd64
+err_has "<have> entry with a '/' in its variant -> error naming the index side" 'invalid index platform "linux/arm/v7/x"'
 
 # ---------------------------------------------------------------------------
 echo ""

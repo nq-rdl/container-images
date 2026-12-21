@@ -150,8 +150,9 @@ for cf in images/*/Containerfile; do
   if ! have=$(index_platforms <<<"$mfst" 2>&1); then
     fail "$cf: ${digest_ref} ${have} (crane output: ${mfst})"; continue
   fi
+  # A malformed platform on either side; the reason says whether it is image.yaml's or the index's.
   if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
-    fail "$cf: ${yaml}: ${missing}"; continue
+    fail "$cf: cannot check ${digest_ref} against ${yaml}: ${missing}"; continue
   fi
   if [ -n "$missing" ]; then
     while IFS= read -r p; do fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; done <<<"$missing"

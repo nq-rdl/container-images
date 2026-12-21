@@ -26,11 +26,13 @@ def canonical:
   | [$os, .[0]] + (if .[1] == "" then [] else [.[1]] end)
   | join("/");
 
-# canonical_platform: "os/arch[/variant]" string -> canonical form. Errors on anything else.
-def canonical_platform:
+# canonical_platform($side): "os/arch[/variant]" string -> canonical form. Errors on anything
+# else, naming $side ("wanted" for a platform from image.yaml, "index" for one from the registry's
+# index) so the caller's message blames the right source.
+def canonical_platform($side):
   split("/") as $p
   | if ($p | length) < 2 or ($p | length) > 3 or any($p[]; . == "")
-    then error("invalid platform \"\(.)\" (want os/arch[/variant])")
+    then error("invalid \($side) platform \"\(.)\" (want os/arch[/variant])")
     else {os: $p[0], architecture: $p[1], variant: ($p[2] // "")} | canonical end;
 
 # is_attestation: an index entry that is not a runnable image: buildx provenance/SBOM manifests,

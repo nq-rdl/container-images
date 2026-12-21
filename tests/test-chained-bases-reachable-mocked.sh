@@ -36,7 +36,8 @@
 # now. (r2) arm64 against arm64/v8 and (r7) arm/v6 against arm/v7 passed before too; they guard
 # against an exact-match regression.
 # (s) a jq that is on PATH but fails at run time is reported as a jq failure; it FAILED while the
-# library turned any jq failure into "is not a non-empty image index".
+# library turned any jq failure into "is not a non-empty image index". (r8) a malformed index entry
+# is blamed on the index; it FAILED while every malformed platform was reported as image.yaml's.
 #
 # The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
 # temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
@@ -465,8 +466,15 @@ expect "(r4) attestation-only index: FAIL, no runnable platforms" 1 "^FAIL: imag
 make_yaml child linux
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
 run_guard
-expect "(r5) image.yaml platform 'linux': FAIL, invalid platform" 1 "^FAIL: images/child/Containerfile: .*invalid platform \"linux\""
+expect "(r5) image.yaml platform 'linux': FAIL, invalid wanted platform" 1 \
+  "^FAIL: images/child/Containerfile: cannot check $R@$DG against images/child/image.yaml: invalid wanted platform \"linux\""
 refute "(r5) image.yaml platform 'linux': no PASS" '^PASS: '
+make_yaml child linux/amd64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7/x
+run_guard
+expect "(r8) index entry with a '/' in its variant: FAIL, blamed on the index" 1 \
+  "^FAIL: images/child/Containerfile: cannot check $R@$DG against images/child/image.yaml: invalid index platform \"linux/arm/v7/x\""
+refute "(r8) index entry with a '/' in its variant: image.yaml not blamed" 'invalid wanted platform'
 make_yaml child linux/arm
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v6
 run_guard

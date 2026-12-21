@@ -118,8 +118,10 @@ jobs:
               if ! have=$(index_platforms <<<"$mf" 2>&1); then
                 echo "FAIL: ${cf}: ${spec} ${have}"; rc=1; continue
               fi
+              # A malformed platform on either side; the reason says whether it is image.yaml's or
+              # the index's.
               if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
-                echo "FAIL: ${yaml}: ${missing}"; rc=1; continue
+                echo "FAIL: ${cf}: cannot check ${spec} against ${yaml}: ${missing}"; rc=1; continue
               fi
               if [ -n "$missing" ]; then
                 while IFS= read -r p; do echo "FAIL: ${cf}: ${spec} missing ${p} (has: ${have})"; done <<<"$missing"
