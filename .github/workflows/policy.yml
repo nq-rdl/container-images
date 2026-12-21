@@ -1,13 +1,15 @@
 name: OPA Policy Check
 
 on:
+  # pyproject.toml defines the local policy tasks and pixi.lock pins their conftest, so a
+  # change to either re-runs these checks.
   pull_request:
-    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml']
+    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml', 'pyproject.toml', 'pixi.lock']
   # Re-check main after merge: a PR can be green against a stale base, so main is
   # only known to pass once the merged result itself has been checked.
   push:
     branches: [main]
-    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml']
+    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml', 'pyproject.toml', 'pixi.lock']
 
 permissions:
   contents: read
