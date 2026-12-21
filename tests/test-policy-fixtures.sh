@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Offline, hermetic integration tests for the Containerfile policies in policy/.
+#
+# The rego unit tests (policy/**/*_test.rego, `pixi run policy-verify`) feed hand-written input
+# documents, so they cannot show that a rule reads what `conftest test --parser dockerfile`
+# really produces: ENV and LABEL [key, value, sep] triples, ADD flags, JSON-form RUN, and the
+# data.conftest.file path document. This suite writes small Containerfiles into a temp dir,
+# runs the real conftest on each, and compares the rule ids it reports with the fixture's own
+# annotations:
+#
+#   # expect: [rule_id] [rule_id]     one id per expected deny message
+#   # expect-warn: [rule_id]          one id per expected warn message
+#
+# Annotations are Containerfile comments, so conftest never sees them. Every reported deny
+# must be predicted: an unannotated one, including the prefix-less labels.rego and
+# base_image.rego messages (counted as "<unprefixed>"), fails the case. A fixture without
+# annotations must therefore pass cleanly. run_case appends the five required OCI labels as
+# the last instruction, so they always sit in the final stage.
+#
+# Mutation check (temp copy, not committed): emptying policy_waivers in policy/waivers.rego
+# fails the waived-* cases; dropping the "0" from the root-user check fails nonroot-root-user.
+#
+# Usage: bash tests/test-policy-fixtures.sh   (needs conftest and jq on PATH; pixi provides both)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+[ -f "$ROOT/policy/helpers.rego" ] || { echo "ERROR: run from the container-images repo (policy/ not found)"; exit 1; }
+for tool in conftest jq; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found on PATH"; exit 1; }
+done
+
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+
+PASS=0
+FAIL=0
+
+UBI='registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44'
+
+# expected_ids <file> <expect|expect-warn> -> "[id]=N [id]=M" (sorted), or "" for none.
+expected_ids() {
+  { grep -E "^#[[:space:]]*$2:" "$1" || true; } \
+    | { grep -oE '\[[a-z_]+\]' || true; } \
+    | sort | uniq -c | awk '{ printf "%s%s=%s", sep, $2, $1; sep = " " }'
+}
+
+# actual_ids <report.json> <failures|warnings> -> same format as expected_ids.
+actual_ids() {
+  jq -r --arg k "$2" \
+    '.[][$k][]?.msg | (capture("^(?<id>\\[[a-z_]+\\])").id // "<unprefixed>")' "$1" \
+    | sort | uniq -c | awk '{ printf "%s%s=%s", sep, $2, $1; sep = " " }'
+}
+
+# run_case <name> <title> [path]
+#   Containerfile body on stdin. <title> becomes org.opencontainers.image.title; "" omits the
+#   title (the other four labels are still added). [path] is relative to the sandbox, which is
+#   conftest's working directory: it defaults to cases/<name>/Containerfile, so the
+#   images/<name>/ title check only applies when a case asks for an images/ path.
+run_case() {
+  local name=$1 title=$2 rel=${3:-cases/$1/Containerfile}
+  local file="$SANDBOX/$rel" report="$SANDBOX/$name.json"
+  mkdir -p "$(dirname "$file")"
+  {
+    cat
+    printf 'LABEL '
+    if [ -n "$title" ]; then
+      printf 'org.opencontainers.image.title="%s" \\\n      ' "$title"
+    fi
+    printf 'org.opencontainers.image.description="policy fixture" \\\n'
+    printf '      org.opencontainers.image.source="https://github.com/nq-rdl/container-images" \\\n'
+    printf '      org.opencontainers.image.vendor="Research Data Laboratory" \\\n'
+    printf '      org.opencontainers.image.licenses="MIT"\n'
+  } > "$file"
+
+  # conftest exits 1 when a rule denies; the JSON report is what is asserted on.
+  (cd "$SANDBOX" && conftest test --no-color --output json \
+      --policy "$ROOT/policy" --parser dockerfile "$rel") > "$report" 2> "$SANDBOX/$name.err" || true
+  if ! jq -e 'type == "array" and length == 1' "$report" > /dev/null 2>&1; then
+    echo "FAIL: $name — conftest produced no report"
+    sed 's/^/  | /' "$SANDBOX/$name.err"
+    FAIL=$((FAIL + 1))
+    return
+  fi
+
+  local exp_deny act_deny exp_warn act_warn
+  exp_deny=$(expected_ids "$file" expect)
+  act_deny=$(actual_ids "$report" failures)
+  exp_warn=$(expected_ids "$file" expect-warn)
+  act_warn=$(actual_ids "$report" warnings)
+  if [ "$exp_deny" = "$act_deny" ] && [ "$exp_warn" = "$act_warn" ]; then
+    echo "PASS: $name"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL: $name"
+    echo "  deny: expected '${exp_deny}', got '${act_deny}'"
+    echo "  warn: expected '${exp_warn}', got '${act_warn}'"
+    jq -r '.[] | (.failures[]?.msg | "  | deny: " + .), (.warnings[]?.msg | "  | warn: " + .)' "$report"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+echo "=== clean ==="
+
+run_case clean policy-fixture-clean <<EOF
+FROM ${UBI} AS build
+USER root
+RUN microdnf install -y tar && microdnf clean all
+FROM ${UBI}
+USER 1001:0
+EOF
+
+echo "=== nonroot_user ==="
+
+run_case nonroot-missing-user policy-fixture <<EOF
+FROM ${UBI}
+# expect: [nonroot_user]
+RUN microdnf install -y tar && microdnf clean all
+EOF
+
+run_case nonroot-root-user policy-fixture <<EOF
+FROM ${UBI}
+USER 1001
+# expect: [nonroot_user]
+USER 0:0
+EOF
+
+run_case nonroot-builder-only-user policy-fixture <<EOF
+FROM ${UBI} AS build
+USER 1001
+FROM ${UBI}
+# expect: [nonroot_user]
+EOF
+
+run_case nonroot-variable-user policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+ARG NB_UID=1000
+USER ${NB_UID}
+EOF
+
+echo "=== waivers ==="
+
+# starrocks-be-ubi9 and r-base-ubi9 are in policy_waivers["nonroot_user"].
+run_case waived-root-user starrocks-be-ubi9 <<EOF
+FROM ${UBI}
+USER root
+EOF
+
+run_case waived-missing-user r-base-ubi9 <<EOF
+FROM ${UBI}
+EOF
+
+run_case waived-stale r-base-ubi9 <<EOF
+FROM ${UBI}
+# expect-warn: [nonroot_user]
+USER 1001
+EOF
+
+# Fail-closed: the waived title is only on the builder stage, the final stage has none.
+run_case waiver-needs-final-title "" <<EOF
+FROM ${UBI} AS build
+LABEL org.opencontainers.image.title="starrocks-be-ubi9"
+FROM ${UBI}
+# expect: [nonroot_user]
+USER root
+EOF
+
+run_case waiver-lookalike-title starrocks-be-ubi9-fork <<EOF
+FROM ${UBI}
+# expect: [nonroot_user]
+USER root
+EOF
+
+echo "=== image_title (data.conftest.file) ==="
+
+run_case title-matches-dir my-new-ubi9 images/my-new-ubi9/Containerfile <<EOF
+FROM ${UBI}
+USER 1001
+EOF
+
+# A copied Containerfile that keeps a waived title: the waiver still matches the title, so
+# the [image_title] check is what stops it from carrying the waiver to a new image.
+run_case title-copied-into-new-dir starrocks-be-ubi9 images/my-new-ubi9/Containerfile <<EOF
+FROM ${UBI}
+# expect: [image_title]
+USER root
+EOF
+
+echo ""
+echo "Results: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]

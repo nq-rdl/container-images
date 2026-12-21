@@ -35,6 +35,11 @@ jobs:
       - name: Run policy unit tests
         run: conftest verify --policy policy/
 
+      # The same rules run by the real dockerfile parser on annotated fixtures (jq is
+      # preinstalled on ubuntu-latest).
+      - name: Run policy fixture tests
+        run: bash tests/test-policy-fixtures.sh
+
       - name: Run Containerfile policy checks
         run: |
           find images -name Containerfile -print0 \

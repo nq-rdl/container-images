@@ -31,6 +31,9 @@ policy-check-containerfiles = "find images -name Containerfile -print0 | xargs -
 policy-check-image-meta = "find images -name image.yaml -print0 | xargs -0 conftest test --policy policy/image-meta/ --namespace image_meta"
 # Rego unit tests (*_test.rego) for every package under policy/, run offline.
 policy-verify = "conftest verify --policy policy/"
+# Hermetic (temp dir, no network): the Containerfile policies run by the real conftest
+# dockerfile parser against annotated fixture Containerfiles.
+test-policy-fixtures = "bash tests/test-policy-fixtures.sh"
 policy-check-workflow-tags = "bash tests/test-build-workflow-tags.sh"
 policy-check-base-pinning = "bash tests/test-base-images-pinned.sh"
 policy-check-chained-bases = "bash tests/test-chained-bases-pinned.sh"
@@ -60,6 +63,7 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 [tool.pixi.tasks.policy-check]
 depends-on = [
     "policy-verify",
+    "test-policy-fixtures",
     "policy-check-containerfiles",
     "policy-check-image-meta",
     "policy-check-workflow-tags",
