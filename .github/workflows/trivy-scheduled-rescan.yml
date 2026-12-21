@@ -16,19 +16,30 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install yq
         run: |
+          set -euo pipefail
           YQ_VERSION=4.44.6
-          curl -fsSL -o /usr/local/bin/yq \
+          # SHA-256 of yq_linux_amd64 from the release's published `checksums` file.
+          YQ_SHA256=0c2b24e645b57d8e7c0566d18643a6d4f5580feeea3878127354a46f2a1e4598
+          curl -fsSL -o "${RUNNER_TEMP}/yq" \
             "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"
-          chmod +x /usr/local/bin/yq
+          echo "${YQ_SHA256}  ${RUNNER_TEMP}/yq" | sha256sum -c -
+          install -m 0755 "${RUNNER_TEMP}/yq" /usr/local/bin/yq
 
       - id: set-matrix
+        env:
+          OWNER: ${{ github.repository_owner }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          MATRIX="[]"
+          OWNER="${OWNER,,}"
+          ACCEPT='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+          ENTRIES="${RUNNER_TEMP}/rescan-entries.ndjson"
+          : > "$ENTRIES"
           while IFS= read -r dir; do
             [ -z "$dir" ] && continue
             name=$(basename "$dir")
@@ -39,16 +50,49 @@ jobs:
             else
               TAGS=$(yq -r '((.tags // []) + ["latest"]) | unique | .[]' "$yaml")
             fi
+            # Registry pull token for this image: the same token flow `docker login` uses.
+            token=$(curl -fsS --retry 3 -u "${GHCR_USER}:${GHCR_TOKEN}" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${OWNER}/${name}:pull" \
+              | jq -r '.token // empty') || token=""
             # Canonical -ubiN tags only; stripped aliases share the same index digest,
             # so scanning them would be redundant (identical content, duplicate SARIF).
             while IFS= read -r tag; do
               [ -z "$tag" ] && continue
-              MATRIX=$(echo "$MATRIX" | jq --arg i "$name" --arg t "$tag" '. + [{"image":$i,"tag":$t}]')
+              digest=""
+              if [ -n "$token" ]; then
+                digest=$(curl -fsSI --retry 3 \
+                  -H "Authorization: Bearer ${token}" -H "Accept: ${ACCEPT}" \
+                  "https://ghcr.io/v2/${OWNER}/${name}/manifests/${tag}" \
+                  | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }') || digest=""
+              fi
+              if [ -z "$digest" ]; then
+                # Keep the tag as its own scan so a missing or unreachable tag still
+                # fails visibly in the rescan job instead of silently dropping out.
+                echo "::warning::Could not resolve ghcr.io/${OWNER}/${name}:${tag} to a digest; scanning it on its own."
+                digest="unresolved:${tag}"
+              fi
+              jq -nc --arg i "$name" --arg t "$tag" --arg d "$digest" \
+                '{image: $i, tag: $t, digest: $d}' >> "$ENTRIES"
             done <<< "$TAGS"
           done < <(find images -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/Containerfile' \; -print)
-          echo "matrix=$(echo "$MATRIX" | jq -c '.')" >> "$GITHUB_OUTPUT"
+
+          # One scan per distinct image digest. Tags that share a digest (e.g. 4.1.1, 4.1
+          # and latest) are the same image, so scanning each repeats identical work. Scan
+          # the most specific tag of each group (most version components, `latest` last):
+          # its SARIF category is the per-tag one it already had. `aliases` lists every
+          # tag the scan covers, for the job name.
+          MATRIX=$(jq -sc '
+            group_by([.image, .digest])
+            | map(
+                sort_by([(.tag != "latest"), (.tag | split(".") | length), (.tag | length), .tag])
+                | reverse
+                | {image: .[0].image, tag: .[0].tag, aliases: (map(.tag) | join(" "))}
+              )' "$ENTRIES")
+          echo "Scanning $(jq length <<< "$MATRIX") distinct images covering $(wc -l < "$ENTRIES") tags."
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   rescan:
+    name: rescan (${{ matrix.image }}, ${{ matrix.aliases }})
     needs: discover
     if: needs.discover.outputs.matrix != '[]'
     runs-on: ubuntu-latest
@@ -57,16 +101,16 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Scan published image
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ matrix.tag }}
           format: sarif
@@ -75,7 +119,7 @@ jobs:
           exit-code: '0'
 
       - if: always()
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-rescan-${{ matrix.image }}-${{ matrix.tag }}.sarif
           category: trivy-rescan-${{ matrix.image }}-${{ matrix.tag }}
@@ -100,13 +144,13 @@ jobs:
             tag: '2025.04.8412'
             slug: writerside-builder
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Public Docker Hub image — no auth needed. If anonymous pull rate limits on
       # shared runners become a problem, add a docker/login-action@v4 step with
       # Docker Hub credentials before this scan.
       - name: Scan third-party image
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ matrix.image }}:${{ matrix.tag }}
           format: sarif
@@ -115,7 +159,7 @@ jobs:
           exit-code: '0'
 
       - if: always()
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-rescan-thirdparty-${{ matrix.slug }}-${{ matrix.tag }}.sarif
           category: trivy-rescan-thirdparty-${{ matrix.slug }}-${{ matrix.tag }}
