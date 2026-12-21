@@ -82,6 +82,15 @@
 # in_progress from the lock's status list, treating an API error as free, dropping the
 # per-package busy check, and dropping the selector's subject rule each fail a check.
 #
+# (v) was added red: --apply run outside the ghcr-cleanup.yml workflow (e.g. a maintainer's
+# local run, without GHCR_CLEANUP_BUSY_WORKFLOWS) never looked for build.yml runs, and builds
+# wait only for ghcr-cleanup.yml runs, so nothing kept its DELETEs apart from a push: 35 checks
+# failed (each refused case deleted 7 versions). --apply now needs the busy-guard variables and
+# a GITHUB_WORKFLOW_REF naming ghcr-cleanup.yml; GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 (set
+# by run_purge) lifts that for these hermetic cases only. Mutation evidence (temp copies):
+# accepting an empty ref after `@`, any repository in the ref, a case-sensitive repository
+# match, any non-empty override, or no GHCR_CLEANUP_BUSY_WORKFLOWS each fail a check of (v).
+#
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
 # concurrency group, SHA-pinned actions, the local crane action, this test as a pre-flight that
@@ -105,7 +114,8 @@ SELECT="$REPO_ROOT/scripts/ghcr-cleanup-select.jq"
 command -v jq >/dev/null 2>&1 || { echo "ERROR: jq is required"; exit 1; }
 
 # The script reads these; a CI job's own values must not leak into the cases.
-unset GITHUB_STEP_SUMMARY GITHUB_REPOSITORY GHCR_CLEANUP_BUSY_WORKFLOWS GHCR_ORG NOW_EPOCH
+unset GITHUB_STEP_SUMMARY GITHUB_REPOSITORY GITHUB_WORKFLOW_REF GHCR_CLEANUP_BUSY_WORKFLOWS GHCR_ORG NOW_EPOCH \
+  GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW
 
 SANDBOX=$(mktemp -d)
 trap 'rm -rf "$SANDBOX"' EXIT
@@ -456,6 +466,9 @@ check_grep_in() { if grep -qE -- "$2" <<<"$3"; then pass_case "$1"; else fail_ca
 
 # run_purge [args...]: run the real script from the sandbox repo. Extra env comes from the
 # caller's prefix assignments. Sets $OUTPUT, $RC; $PLAN is the --plan-out path.
+# --apply runs only inside the ghcr-cleanup.yml workflow; the cases here exercise it outside
+# one, with the script's test-only override GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 (the
+# default here). (v) sets it empty to test the refusal itself.
 PLAN="$STATE/plan.json"
 run_purge() {
   local rc=0 org="${GHCR_ORG:-$ORG}"
@@ -463,6 +476,7 @@ run_purge() {
   rm -f "$STATE"/count.* "$STATE"/plan-at-delete.* "$PLAN"
   OUTPUT=$(cd "${RUN_REPO:-$REPO}" && \
     PATH="$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$org" \
+    GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW="${GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW-1}" \
     GHCR_ORG="$org" NOW_EPOCH="$NOW" bash "$SCRIPT" "$@" 2>&1) || rc=$?
   RC=$rc
 }
@@ -859,6 +873,67 @@ check "(m6) exits 2" "$RC" 2
 check "(m6) makes no gh call" "$(wc -l < "$STATE/gh.log" | tr -d ' ')" 0
 check_grep "(m6) names the file and both names" "legacy-dir/image.yaml.*other-ubi9.*legacy-dir"
 rm -rf "$REPO/images/legacy-dir"
+
+# ---------------------------------------------------------------------------
+# (v) Deleting only from .github/workflows/ghcr-cleanup.yml. Builds wait only for runs of that
+#     workflow (the GHCR publish lock), so a delete from anywhere else, e.g. a laptop, is
+#     invisible to them, and without GHCR_CLEANUP_BUSY_WORKFLOWS it would not look for builds
+#     either. --apply needs GHCR_CLEANUP_BUSY_WORKFLOWS, GITHUB_REPOSITORY and a
+#     GITHUB_WORKFLOW_REF naming that repository's .github/workflows/ghcr-cleanup.yml (GitHub
+#     sets it to <owner>/<repo>/.github/workflows/<file>@<ref>). Without them it is a usage
+#     error (exit 2) before any gh or crane call. The override is unset here; a dry-run is
+#     allowed anywhere.
+# ---------------------------------------------------------------------------
+V_BUSY=build.yml V_REPO=test-org/test-repo
+V_REF="test-org/test-repo/.github/workflows/ghcr-cleanup.yml@refs/heads/main"
+# v_apply <busy workflows> <repository> <workflow ref> [<override>]: --apply on multi-ubi9.
+v_apply() {
+  GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW="${4:-}" GHCR_CLEANUP_BUSY_WORKFLOWS="$1" \
+    GITHUB_REPOSITORY="$2" GITHUB_WORKFLOW_REF="$3" \
+    run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+}
+# v_refused <label>: the last v_apply was refused as a usage error, before any API call.
+v_refused() {
+  check "(v) $1: exit 2" "$RC" 2
+  check "(v) $1: no gh or crane call, nothing deleted" \
+    "$(cat "$STATE/gh.log" "$STATE/crane.log" | wc -l | tr -d ' ') $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "0 0"
+  check_grep "(v) $1: the error says --apply deletes only in a ghcr-cleanup.yml run" \
+    "^ERROR: --apply deletes only in a run of \.github/workflows/ghcr-cleanup\.yml"
+}
+echo ""
+echo "=== (v) --apply outside the ghcr-cleanup.yml workflow is refused ==="
+v_apply "" "" "";                  v_refused "none of the three set (a local run)"
+v_apply "" "$V_REPO" "$V_REF";     v_refused "no GHCR_CLEANUP_BUSY_WORKFLOWS"
+v_apply "$V_BUSY" "" "$V_REF";     v_refused "no GITHUB_REPOSITORY"
+v_apply "$V_BUSY" "$V_REPO" "";    v_refused "no GITHUB_WORKFLOW_REF"
+for ref in "test-org/test-repo/.github/workflows/build.yml@refs/heads/main" \
+           "test-org/test-repo/.github/workflows/old-ghcr-cleanup.yml@refs/heads/main" \
+           "test-org/test-repo/.github/workflows/ghcr-cleanup.yaml@refs/heads/main" \
+           "other-org/test-repo/.github/workflows/ghcr-cleanup.yml@refs/heads/main" \
+           "x/test-org/test-repo/.github/workflows/ghcr-cleanup.yml@refs/heads/main" \
+           "test-org/test-repo/.github/workflows/ghcr-cleanup.yml" \
+           "test-org/test-repo/.github/workflows/ghcr-cleanup.yml@"; do
+  v_apply "$V_BUSY" "$V_REPO" "$ref"; v_refused "GITHUB_WORKFLOW_REF=${ref}"
+done
+v_apply "" "" "" true;             v_refused "the override set to 'true' (only 1 counts)"
+
+v_apply "$V_BUSY" "$V_REPO" "$V_REF"
+check "(v) in a ghcr-cleanup.yml run (all three set): exit 0" "$RC" 0
+check "(v) ... deletes the plan" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(v) ... after both busy-guard looks (before listing, before the DELETEs)" \
+  "$(grep -c '^api repos/test-org/test-repo/actions/workflows/build.yml/runs?status=' "$STATE/gh.log" || true)" 10
+v_apply "$V_BUSY" "Test-Org/Test-Repo" "$V_REF"
+check "(v) the repository in GITHUB_WORKFLOW_REF is matched case-insensitively, as GitHub names it" \
+  "$RC $(sorted "$(deleted_ids multi-ubi9)")" "0 $MULTI_DEL"
+v_apply "" "" "" 1
+check "(v) the test-only override GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 lets --apply run" \
+  "$RC $(sorted "$(deleted_ids multi-ubi9)")" "0 $MULTI_DEL"
+check_grep "(v) ... and says so" "GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1.*test"
+GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW="" run_purge --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(v) a dry-run outside the workflow still plans (exit 0, nothing deleted)" \
+  "$RC $(sorted "$(plan_delete multi-ubi9)") $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "0 $MULTI_DEL 0"
+check "(v) no workflow, action or other file under .github sets the test-only override" \
+  "$(grep -rl 'GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW' "$REPO_ROOT/.github" || true)" ""
 
 # ---------------------------------------------------------------------------
 # (p) A repo-pin read error (grep exit 2) aborts the package instead of planning without pins.

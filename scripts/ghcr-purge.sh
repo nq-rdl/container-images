@@ -20,7 +20,9 @@
 # Usage (from the repo root):
 #   scripts/ghcr-purge.sh [--apply] [--package NAME]... [--min-age-days N] [--keep-superseded N]
 #                         [--max-delete N] [--plan-out FILE]
-#     --apply             delete the selected versions (default: report only)
+#     --apply             delete the selected versions (default: report only). Only in a run
+#                         of .github/workflows/ghcr-cleanup.yml; anywhere else it is refused
+#                         (exit 2). Without it the script plans, which works anywhere.
 #     --package NAME      limit to this package (repeatable); it must be allowlisted
 #     --min-age-days N    keep untagged versions active within N days (default 30, minimum 1)
 #     --keep-superseded N keep the newest N superseded builds (default 1)
@@ -33,6 +35,19 @@
 # for is skipped (exit 0) with a ::warning:: annotation: build.yml publishes every allowlisted
 # package, so a 404 means it is not published yet or this token cannot see it.
 #
+# Deleting only from the workflow: --apply runs only inside .github/workflows/ghcr-cleanup.yml.
+# Builds wait only for runs of that workflow (the GHCR publish lock), so a delete from anywhere
+# else, e.g. a maintainer's laptop, is invisible to them and could overlap a push. --apply
+# therefore needs, or exits 2 before listing anything:
+#   - GHCR_CLEANUP_BUSY_WORKFLOWS (the busy guard below; the workflow sets build.yml);
+#   - GITHUB_REPOSITORY=owner/repo;
+#   - GITHUB_WORKFLOW_REF=<owner>/<repo>/.github/workflows/ghcr-cleanup.yml@<ref>, which GitHub
+#     sets for every step of a run of that workflow (the repository as in GITHUB_REPOSITORY,
+#     compared case-insensitively).
+# GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 lifts this for the hermetic tests ONLY (stub gh and
+# crane). Never set it anywhere else: with it, a run without the busy-guard variables deletes
+# without looking for builds.
+#
 # Race safety (a build can start while a cleanup runs):
 #   - min-age >= 1 day: a child pushed just before its index is never a candidate;
 #   - busy guard (the cleanup side of the GHCR publish lock, scripts/ghcr-publish-lock.sh; every
@@ -40,7 +55,8 @@
 #     (comma/space list) and GITHUB_REPOSITORY=owner/repo, an active (requested, pending,
 #     waiting, queued or in-progress) run of those workflows ends the run (exit 0) before
 #     listing, and stops it before each package's first DELETE: that package and the rest are
-#     not applied (`not_applied` in the plan; exit 0 unless something else failed);
+#     not applied (`not_applied` in the plan; exit 0 unless something else failed). A dry-run
+#     without the variables skips the guard: it deletes nothing;
 #   - with --apply, each package's tags are re-resolved right before its DELETEs, and the package
 #     is skipped if any tag was added, removed or moved since planning;
 #   - DELETEs go parents first; a version whose parent's DELETE failed is not deleted;
@@ -54,13 +70,15 @@
 # Environment: GHCR_ORG (default nq-rdl); gh credentials (GH_TOKEN or `gh auth login`) that can
 # list, and with --apply delete, the org's package versions (and, for the busy guard, read
 # Actions runs); crane logged in to ghcr.io for private packages; GHCR_CLEANUP_BUSY_WORKFLOWS
-# and GITHUB_REPOSITORY for the busy guard; NOW_EPOCH overrides the clock (tests);
-# GITHUB_STEP_SUMMARY, when set, receives the per-package table.
+# and GITHUB_REPOSITORY for the busy guard; GITHUB_WORKFLOW_REF for --apply (see above);
+# NOW_EPOCH overrides the clock and GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 lifts the
+# workflow-only rule (both for the hermetic tests only); GITHUB_STEP_SUMMARY, when set,
+# receives the per-package table.
 #
 # Exit: 0 every package planned (and applied) cleanly, or a build was running (the run stopped);
 # 1 a package aborted, a DELETE failed, post-apply verify failed (the packages after a failed
 # verify are not applied: `not_applied` in the plan), or the busy guard could not query the
-# Actions API; 2 usage or setup error.
+# Actions API; 2 usage or setup error (including --apply outside the ghcr-cleanup.yml workflow).
 # Tests: tests/test-ghcr-cleanup.sh (`pixi run test-ghcr-cleanup`).
 set -euo pipefail
 
@@ -106,6 +124,24 @@ done
 [[ "$ORG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid GHCR_ORG '${ORG}'"
 NOW="${NOW_EPOCH:-$(date -u +%s)}"
 [[ "$NOW" =~ ^[0-9]+$ ]] || die "NOW_EPOCH must be epoch seconds (got '${NOW}')"
+
+# Deleting only from the workflow (see the header): refuse --apply anywhere but a run of
+# .github/workflows/ghcr-cleanup.yml, before anything is listed.
+if [ "$APPLY" = 1 ]; then
+  if [ "${GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW:-}" = 1 ]; then
+    echo "WARN: GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1 is for the hermetic tests only: --apply outside the ghcr-cleanup.yml workflow"
+  else
+    repo="${GITHUB_REPOSITORY:-}" wref="${GITHUB_WORKFLOW_REF:-}" why=""
+    if [ -z "${GHCR_CLEANUP_BUSY_WORKFLOWS:-}" ]; then
+      why="GHCR_CLEANUP_BUSY_WORKFLOWS is not set"
+    elif ! [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+      why="GITHUB_REPOSITORY is not owner/repo (got '${repo}')"
+    elif ! [[ "${wref,,}" == "${repo,,}/.github/workflows/ghcr-cleanup.yml@"?* ]]; then
+      why="GITHUB_WORKFLOW_REF is not ${repo}/.github/workflows/ghcr-cleanup.yml@<ref> (got '${wref}')"
+    fi
+    [ -z "$why" ] || die "--apply deletes only in a run of .github/workflows/ghcr-cleanup.yml: ${why}. Builds wait only for that workflow's runs, so a delete from anywhere else could overlap a push. Run without --apply to plan; delete through the workflow (CONTRIBUTING.md, GHCR retention & cleanup)."
+  fi
+fi
 
 [ -d images ] || die "run from the repo root (no images/ in $(pwd))"
 for t in gh crane jq; do command -v "$t" > /dev/null 2>&1 || die "${t} not found on PATH"; done
@@ -157,7 +193,8 @@ oneline() { tr '\n' ' ' < "$1" | head -c "${2:-300}"; }
 # it from the other side). busy returns 0 (and sets BUSY) while a GHCR_CLEANUP_BUSY_WORKFLOWS
 # workflow has an active run, 1 when none has, and 2 when the Actions API cannot tell (the
 # reason is on stderr): the callers then fail closed, as nothing else proves that no build is
-# publishing.
+# publishing. Without GHCR_CLEANUP_BUSY_WORKFLOWS it returns 1: only a dry-run (or the tests'
+# override) gets this far without it, as --apply requires it.
 # ---------------------------------------------------------------------------------------------
 BUSY=""
 busy() {

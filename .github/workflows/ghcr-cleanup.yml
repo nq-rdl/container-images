@@ -9,6 +9,8 @@ name: GHCR Cleanup
 # REPORT-ONLY unless both: the repository variable GHCR_CLEANUP_APPLY is 'true', AND the run is
 # the weekly schedule or a manual run with `apply` ticked that was started from the default
 # branch. Whatever ref a manual run starts from, the repo pins are read from the default branch.
+# This workflow is the only place that deletes: scripts/ghcr-purge.sh refuses --apply unless
+# GITHUB_WORKFLOW_REF names this file (builds wait only for runs of this workflow).
 # Runbook (dry-run review, enabling, restores): CONTRIBUTING.md, "GHCR retention & cleanup".
 # Every run uploads its plan, with the version ids a restore needs.
 

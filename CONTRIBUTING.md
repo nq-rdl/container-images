@@ -215,6 +215,9 @@ A job that pushes to GHCR needs the same wait step, and its token needs
 workflow to `GHCR_CLEANUP_BUSY_WORKFLOWS` in `ghcr-cleanup.yml`.
 `tests/test-ghcr-cleanup.sh` fails until all of these are in place. A push from
 outside GitHub Actions, for example from a laptop, is not covered by the lock.
+Neither would a deletion from outside the GHCR Cleanup workflow be, because
+builds wait only for that workflow's runs. So `scripts/ghcr-purge.sh --apply`
+refuses to run (exit 2) anywhere but in a `ghcr-cleanup.yml` run.
 
 A digest pinned **outside this repo** (for example in a production manifest) is
 only guaranteed to survive while a tag points at it, for 30 days after it was
@@ -260,7 +263,8 @@ After that a cleanup may delete it.
    **Secrets and variables** → **Actions** → **Variables**). Then run the
    workflow from the default branch (`main`) with `apply` ticked and
    `package` set to one package, e.g. `bun-ubi9`. A manual run started from
-   any other branch or tag only reports, even with `apply` ticked.
+   any other branch or tag only reports, even with `apply` ticked. The
+   workflow is the only way to delete: a local run of the script only plans.
 4. Check that the run's post-delete verify passed, then pull on both
    architectures:
 
@@ -279,10 +283,15 @@ children.
 
 To plan locally, run `pixi run -- bash scripts/ghcr-purge.sh --package bun-ubi9`.
 This needs `gh` logged in with a token that can read the org's packages, and
-crane logged in to `ghcr.io` for private packages. The script is dry-run unless
-you pass `--apply`. It also takes `--min-age-days`, `--keep-superseded`,
-`--max-delete` and `--plan-out`. Its hermetic tests run with
-`pixi run test-ghcr-cleanup`.
+crane logged in to `ghcr.io` for private packages. It also takes
+`--min-age-days`, `--keep-superseded`, `--max-delete` and `--plan-out`. A local
+run only plans. Deleting is supported only from the GHCR Cleanup workflow: the
+script refuses `--apply` (exit 2) unless it runs in a `ghcr-cleanup.yml` run
+(`GHCR_CLEANUP_BUSY_WORKFLOWS`, `GITHUB_REPOSITORY`, and a
+`GITHUB_WORKFLOW_REF` that names `.github/workflows/ghcr-cleanup.yml`).
+`GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1` lifts that rule for the hermetic
+tests only, which use a stub `gh` and `crane`; never set it anywhere else. The
+tests run with `pixi run test-ghcr-cleanup`.
 
 ### Restoring a deleted version
 
@@ -296,7 +305,8 @@ where ids that were never deleted just fail to restore. If the post-delete
 verify fails, the job log prints the restore commands for that package, and
 the run deletes nothing more: every package after it is recorded with
 `not_applied` (nothing of it was deleted) and the run fails. To restore one
-version:
+version (a restore deletes nothing, so it can run from anywhere; deleting
+again goes through the workflow):
 
 ```bash
 gh api -X POST /orgs/nq-rdl/packages/container/<package>/versions/<id>/restore
