@@ -165,11 +165,11 @@ Reachable means the version itself plus everything it leads to. That includes
 every platform child of a multi-arch index, buildx attestation manifests, and any
 manifest whose `subject` is kept. If anything is uncertain the package is skipped
 and the run fails. That happens when a tag points outside the version listing, a
-manifest cannot be fetched, a kept manifest references a missing digest, or more
-than 100 versions would go. The run is also skipped while a **Build Images**
-(`build.yml`) run is queued or in progress, and this is checked again before
-deleting. Each package's tags are re-checked just before its versions are
-deleted.
+manifest cannot be fetched, a kept manifest references a missing digest, the repo
+pins cannot be read, or more than 100 versions would go. The run is also skipped
+while a **Build Images** (`build.yml`) run is queued or in progress, and this is
+checked again before deleting. Each package's tags are re-checked just before its
+versions are deleted.
 
 A digest pinned **outside this repo** (for example in a production manifest) is
 only guaranteed to survive while a tag points at it, for 30 days after it was
@@ -181,21 +181,36 @@ After that a cleanup may delete it.
 1. Give this repository the **Admin** role on every allowlisted package, both
    the canonical `-ubi9` and the alias (package page → **Package settings** →
    **Manage Actions access**). Without that role the workflow's `GITHUB_TOKEN`
-   may be unable to list or delete that package's versions. The run then
-   reports the package as aborted, or its deletions as failed, and exits 1.
+   may be unable to list or delete that package's versions. What the run does
+   then depends on GitHub's answer:
+   - **HTTP 404** (the package is invisible to the token): the package is
+     `SKIP`ped with a warning annotation, and the run still exits 0;
+   - any other listing error: the package is aborted and the run exits 1;
+   - a refused delete: that deletion is reported as failed and the run exits 1.
+
+   `build.yml` publishes every allowlisted package, aliases included, so a
+   `SKIP` row means the token cannot see that package, unless it is a new image
+   that has not been published yet.
 2. **Actions** → **GHCR Cleanup** → **Run workflow** with `apply` unticked.
    Review the summary table and the plan artifact:
 
    ```bash
+   jq -r '.packages[] | select(.status == "skip") | "SKIP   \(.package) \(.reason)"' \
+     ghcr-cleanup-plan.json
    jq -r '.packages[] | select(.package == "bun-ubi9")
-          | (.keep[] | "KEEP   \(.id) \(.why) \(.tags | join(","))"),
-            (.delete[] | "DELETE \(.id) \(.digest)")' ghcr-cleanup-plan.json
+          | (.keep[] | "KEEP   \(.digest) \(.id) \(.why) \(.tags | join(","))"),
+            (.delete[] | "DELETE \(.digest) \(.id)")' ghcr-cleanup-plan.json
+   # The digests to compare: each tag's index and its platform children.
+   crane digest ghcr.io/nq-rdl/bun-ubi9:latest
+   crane manifest ghcr.io/nq-rdl/bun-ubi9:latest | jq '.manifests[] | {digest, platform}'
    ```
 
-   For a multi-arch package (`bun-ubi9`), each tagged index and both of its
-   `linux/amd64` and `linux/arm64` children must be `KEEP`. For a bake image
-   (`r-base-ubi9`), the index, its platform child and its attestation manifest
-   must be `KEEP`, as must the digest `jamovi-deps-ubi9` pins and its children.
+   Any `SKIP` row needs step 1 (or is a new image that has not been
+   published yet). For a multi-arch package (`bun-ubi9`), each tagged index and
+   both of its `linux/amd64` and `linux/arm64` children must be `KEEP`. For a
+   bake image (`r-base-ubi9`), the index, its platform child and its
+   attestation manifest must be `KEEP`, as must the digest `jamovi-deps-ubi9`
+   pins and its children.
 3. Set the repository variable `GHCR_CLEANUP_APPLY` to `true` (**Settings** →
    **Secrets and variables** → **Actions** → **Variables**). Then run the
    workflow with `apply` ticked and `package` set to one package, e.g.
@@ -208,8 +223,9 @@ After that a cleanup may delete it.
    docker pull --platform linux/arm64 ghcr.io/nq-rdl/bun-ubi9:latest
    ```
 
-5. From then on the weekly schedule deletes. To pause it, set
-   `GHCR_CLEANUP_APPLY` to anything but `true`.
+5. From then on the weekly schedule deletes. To pause it, delete the
+   `GHCR_CLEANUP_APPLY` variable or set it to `false`. (Any capitalisation of
+   `true` counts as `true`, because GitHub compares strings case-insensitively.)
 
 GitHub may refuse to delete a public version with more than 5,000 downloads.
 If it does, the run reports that deletion as failed and keeps that version's
@@ -226,8 +242,12 @@ you pass `--apply`. It also takes `--min-age-days`, `--keep-superseded`,
 
 GHCR keeps deleted versions restorable for 30 days, and the plan artifact is
 kept for 30 days too. Its `packages[].applied.deleted` lists the version ids each
-run deleted. If the post-delete verify fails, the job log prints the restore
-commands for that package. To restore one version:
+run deleted. The plan is rewritten after each package, so the artifact of a run
+that was cancelled or timed out still has them for every package it finished.
+A package cut off part-way has no `applied`: restore from its `delete` list,
+where ids that were never deleted just fail to restore. If the post-delete
+verify fails, the job log prints the restore commands for that package. To
+restore one version:
 
 ```bash
 gh api -X POST /orgs/nq-rdl/packages/container/<package>/versions/<id>/restore
