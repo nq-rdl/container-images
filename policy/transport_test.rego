@@ -1,0 +1,243 @@
+package main
+
+# Tests for policy/transport.rego. Each test keeps only the messages carrying the rule id
+# under test ("[no_tls_bypass]", ...), so other rules in package main cannot leak in.
+
+_tag(msgs, t) := {m | some m in msgs; startswith(m, t)}
+
+_ubi_from := {"Cmd": "from", "Value": ["registry.access.redhat.com/ubi9/ubi:9.8@sha256:abc"]}
+
+_run(cmd) := [_ubi_from, {"Cmd": "run", "Value": [cmd]}]
+
+_env(name, value) := [_ubi_from, {"Cmd": "env", "Value": [name, value, "="]}]
+
+_arg(v) := [_ubi_from, {"Cmd": "arg", "Value": [v]}]
+
+# --- no_tls_bypass ---------------------------------------------------------------------
+
+test_denies_tls_bypass_in_run if {
+	every c in [
+		"curl -k https://x -o /tmp/a",
+		"curl -fsSLk https://x -o /tmp/a",
+		"curl -fsSL -o /tmp/a -k https://x",
+		"curl --insecure https://x",
+		"curl --proxy-insecure -x https://proxy:3128 https://x",
+		"crane digest --insecure registry.local/x:1",
+		"wget --no-check-certificate https://x",
+		"wget -e check_certificate=off https://x",
+		"pip install --trusted-host pypi.org foo",
+		"pip config set global.trusted-host pypi.org",
+		"PIP_TRUSTED_HOST=pypi.org pip install foo",
+		"uv pip install --allow-insecure-host pypi.org foo",
+		"dnf install -y --setopt=sslverify=0 foo",
+		"microdnf install -y --setopt=ubi-9-baseos.sslverify=False foo",
+		"printf '[r]\\nsslverify=0\\n' > /etc/yum.repos.d/r.repo",
+		"git -c http.sslVerify=false clone https://x",
+		"git config --global http.sslVerify false",
+		"GIT_SSL_NO_VERIFY=1 git clone https://x",
+		"export NODE_TLS_REJECT_UNAUTHORIZED=0 && npm ci",
+		"npm config set strict-ssl false",
+		"yarn config set enableStrictSsl false",
+		"PYTHONHTTPSVERIFY=0 python3 fetch.py",
+		"conda config --set ssl_verify false",
+		"pixi install --tls-no-verify",
+		"aws s3 cp --no-verify-ssl s3://b/k /tmp/k",
+		"kubectl --insecure-skip-tls-verify apply -f x.yaml",
+		"skopeo copy --src-tls-verify=false docker://x oci:y",
+		"ssh -o StrictHostKeyChecking=no git@example.com",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+}
+
+# JSON-form RUN arrives as an argument array.
+test_denies_tls_bypass_in_json_run if {
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as [
+		_ubi_from,
+		{"Cmd": "run", "JSON": true, "Value": ["curl", "-k", "https://x"]},
+	]
+}
+
+test_denies_tls_bypass_in_onbuild_run if {
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as [
+		_ubi_from,
+		{"Cmd": "onbuild", "SubCmd": "RUN", "Value": ["curl -k https://x"]},
+	]
+}
+
+test_denies_tls_bypass_in_env_and_arg if {
+	every pair in [
+		["GIT_SSL_NO_VERIFY", "1"],
+		["NODE_TLS_REJECT_UNAUTHORIZED", "0"],
+		["PYTHONHTTPSVERIFY", "0"],
+		["PIP_TRUSTED_HOST", "pypi.org"],
+		["NPM_CONFIG_STRICT_SSL", "false"],
+		["CONDA_SSL_VERIFY", "false"],
+		["PIXI_TLS_NO_VERIFY", "true"],
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env(pair[0], pair[1])
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg("PIP_TRUSTED_HOST=pypi.org")
+}
+
+# Legacy `ENV NAME value` form: the separator slot is "".
+test_denies_tls_bypass_in_legacy_env if {
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as [
+		_ubi_from,
+		{"Cmd": "env", "Value": ["NODE_TLS_REJECT_UNAUTHORIZED", "0", ""]},
+	]
+}
+
+test_allows_tls_near_misses if {
+	every c in [
+		"curl -fsSL --retry 3 --retry-all-errors -o /tmp/kubectl https://x",
+		"curl -fsSLokubectl https://x",
+		"curl -fsSL -o /tmp/k.tgz https://x && tar -xzkf /tmp/k.tgz",
+		"curl -fsSL https://x | tar -xzkf -",
+		"curl -K /etc/curlrc https://x",
+		"wget -k https://x",
+		"echo sslverify=1 >> /etc/dnf/dnf.conf",
+		"git config --global http.sslVerify true",
+		"export NODE_TLS_REJECT_UNAUTHORIZED=1",
+		"PYTHONHTTPSVERIFY=1 python3 fetch.py",
+		"kubectl --insecure-skip-tls-verify=false apply -f x.yaml",
+		"skopeo copy --src-tls-verify=true docker://x oci:y",
+		"ssh -o StrictHostKeyChecking=yes git@example.com",
+		"podman --insecure-registry=x info",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 0 with input as [
+		_ubi_from,
+		{"Cmd": "run", "JSON": true, "Value": ["curl", "-fsSL", "-o", "/tmp/k", "https://x"]},
+	]
+}
+
+test_tls_bypass_message if {
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -fsSLk` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl -fsSLk https://x -o /tmp/a")
+}
+
+# --- no_signature_bypass ---------------------------------------------------------------
+
+test_denies_signature_bypass if {
+	every c in [
+		"dnf install -y --nogpgcheck foo",
+		"microdnf --nogpgcheck install -y foo",
+		"dnf5 install -y --no-gpgchecks foo",
+		"printf '[r]\\ngpgcheck=0\\n' > /etc/yum.repos.d/r.repo",
+		"dnf --setopt=gpgcheck=False install -y foo",
+		"rpm -i --nosignature x.rpm",
+		"rpm -i --nodigest x.rpm",
+		"apt-get install -y --allow-unauthenticated foo",
+		"echo 'deb [trusted=yes] https://x stable main' > /etc/apt/sources.list.d/x.list",
+		"apk add --allow-untrusted x.apk",
+	] {
+		count(_tag(deny, "[no_signature_bypass]")) == 1 with input as _run(c)
+	}
+}
+
+test_allows_signature_near_misses if {
+	every c in [
+		"printf '%s\\n' '[alma]' 'gpgcheck=1' 'gpgkey=file:///k' > /etc/yum.repos.d/alma.repo",
+		"printf '[r]\\nrepo_gpgcheck=0\\nlocalpkg_gpgcheck=0\\n' > /etc/yum.repos.d/r.repo",
+		"rpm --import https://x/RPM-GPG-KEY",
+	] {
+		count(_tag(deny, "[no_signature_bypass]")) == 0 with input as _run(c)
+	}
+}
+
+test_signature_bypass_message if {
+	_tag(deny, "[no_signature_bypass]") == {"[no_signature_bypass] RUN `--nogpgcheck` skips package signature or digest checks (dnf/yum --nogpgcheck); import the signing key instead (supply-chain integrity)"} with input as _run("dnf install -y --nogpgcheck foo")
+}
+
+# --- no_plaintext_http -----------------------------------------------------------------
+
+test_denies_plaintext_http if {
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run("curl -fsSL http://example.com/a -o /tmp/a")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run("pip install --index-url HTTP://pypi.internal/simple foo")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run("curl -fsSL http://localhost.example.com/a")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _env("MIRROR_URL", "http://mirror.example.com/x")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _arg("MIRROR_URL=http://mirror.example.com/x")
+	count(_tag(deny, "[no_plaintext_http]")) == 2 with input as _run("curl http://a.example.com/x && curl http://b.example.com/y")
+}
+
+# ADD sources are fetches too; --checksum proves integrity, not confidentiality.
+test_denies_plaintext_http_add if {
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as [
+		_ubi_from,
+		{"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["http://example.com/a.tgz", "/tmp/"]},
+	]
+}
+
+test_allows_plaintext_http_exemptions if {
+	every c in [
+		"curl -fsS http://localhost:8080/health",
+		"curl -fsS http://127.0.0.1:9000/",
+		"curl -fsS http://[::1]/",
+		"curl -fsSL https://example.com/a",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+
+	# An HTTP proxy URL is http:// by design; the tunnelled traffic is still TLS.
+	every pair in [["https_proxy", "http://proxy.corp:3128"], ["HTTP_PROXY", "http://proxy.corp:3128"]] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _env(pair[0], pair[1])
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _arg("http_proxy=http://proxy.corp:3128")
+
+	# Runtime probes are not build-time fetches and are not inspected.
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as [
+		_ubi_from,
+		{"Cmd": "healthcheck", "Value": ["CMD", "curl -fsS http://example.com/ || exit 1"]},
+	]
+}
+
+test_plaintext_http_message if {
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl -fsSL http://example.com/a -o /tmp/a")
+}
+
+# --- no_remote_add ---------------------------------------------------------------------
+
+test_denies_remote_add_without_checksum if {
+	every src in ["https://example.com/a.tgz", "git@github.com:x/y.git", "git://example.com/y.git", "HTTPS://example.com/a.tgz"] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as [
+			_ubi_from,
+			{"Cmd": "add", "Flags": ["--chown=1001:0"], "Value": [src, "/tmp/"]},
+		]
+	}
+}
+
+test_allows_add_with_checksum_or_local_source if {
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as [
+		_ubi_from,
+		{"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["https://example.com/a.tgz", "/tmp/"]},
+	]
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as [
+		_ubi_from,
+		{"Cmd": "add", "Flags": [], "Value": ["files/a.tgz", "/tmp/"]},
+	]
+}
+
+test_remote_add_message if {
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD https://example.com/a.tgz has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as [
+		_ubi_from,
+		{"Cmd": "add", "Flags": [], "Value": ["https://example.com/a.tgz", "/tmp/"]},
+	]
+}
+
+# --- waivers ---------------------------------------------------------------------------
+
+# Every transport rule honours policy_waivers (none are registered today).
+test_transport_rules_are_waivable if {
+	fixture := [
+		_ubi_from,
+		{"Cmd": "label", "Value": ["org.opencontainers.image.title", "\"x-ubi9\"", "="]},
+		{"Cmd": "run", "Value": ["dnf install -y --nogpgcheck foo && curl -k http://example.com/a"]},
+		{"Cmd": "add", "Flags": [], "Value": ["https://example.com/a.tgz", "/tmp/"]},
+	]
+	every rule in ["no_tls_bypass", "no_signature_bypass", "no_plaintext_http", "no_remote_add"] {
+		count(_tag(deny, sprintf("[%s]", [rule]))) == 1 with input as fixture
+		count(_tag(deny, sprintf("[%s]", [rule]))) == 0 with input as fixture
+			with policy_waivers as {rule: {"x-ubi9": "#1"}}
+	}
+}

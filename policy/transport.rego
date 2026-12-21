@@ -1,0 +1,136 @@
+package main
+
+# Transport and integrity rules (docs/is18-controls.md):
+#
+#   [no_tls_bypass]        DES "Encryption in transit" (ISM-0469, ISM-1552): no build step
+#                          may turn off TLS certificate or host verification.
+#   [no_signature_bypass]  package signature and digest checks stay on.
+#   [no_plaintext_http]    fetches use https://, not http://.
+#   [no_remote_add]        a remote ADD carries --checksum.
+#
+# They apply to EVERY stage: a builder stage that fetches over an unverified channel
+# poisons the final image just as surely. Inspected text, one entry each: every RUN and
+# ONBUILD RUN command (JSON-form arguments joined with spaces), every ENV pair as
+# "NAME=value", every ARG as "NAME[=default]", and every ADD source. HEALTHCHECK, CMD and
+# ENTRYPOINT are runtime, not build-time fetches, and are not inspected. Limitation: the
+# rules read Containerfile text only. Heredoc RUN bodies (the parser drops them) and scripts
+# COPY'd into the build are not seen.
+
+_fetch_text contains ["RUN", concat(" ", instr.Value)] if {
+	some instr in input
+	instr.Cmd == "run"
+}
+
+_fetch_text contains ["ONBUILD RUN", concat(" ", instr.Value)] if {
+	some instr in input
+	instr.Cmd == "onbuild"
+	upper(instr.SubCmd) == "RUN"
+}
+
+# ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form).
+_fetch_text contains ["ENV", sprintf("%s=%s", [name, instr.Value[j + 1]])] if {
+	some instr in input
+	instr.Cmd == "env"
+	some j, name in instr.Value
+	j % 3 == 0
+}
+
+_fetch_text contains ["ARG", v] if {
+	some instr in input
+	instr.Cmd == "arg"
+	some v in instr.Value
+}
+
+_fetch_text contains ["ADD", src] if {
+	some src in _add_sources[_]
+}
+
+# ADD sources: every argument but the last (the destination), per ADD instruction index.
+_add_sources[i] := array.slice(instr.Value, 0, count(instr.Value) - 1) if {
+	some i, instr in input
+	instr.Cmd == "add"
+}
+
+# The part of the text that matched, for the message, without the leading separator the
+# pattern anchors on (whitespace, ; & | ( . or a literal \n inside a printf string).
+_matched(pattern, text) := trim_space(regex.replace(regex.find_n(pattern, text, 1)[0], `^(?:[\s;&|(.]|\\n)+`, ""))
+
+# Short curl options that take no argument. In a cluster such as -fsSLk, a "k" is the
+# insecure flag only if every letter before it is one of these; after an argument-taking
+# option (-o, -H, ...) the rest of the cluster is that option's value (-okubectl).
+_curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
+
+_tls_bypass_patterns := {
+	"curl -k": sprintf(`(?:^|[\s;&|(])curl\s(?:[^;&|\n]*\s)?-[%s]*k`, [_curl_noarg_short]),
+	"--insecure": `(?:^|\s)--(?:proxy-|doh-)?insecure(?:=(?:true|1)\b|\s|$)`,
+	"wget certificate check off": `--no-check-certificate|(?i)check_certificate\s*=\s*off\b`,
+	"pip/uv trusted or insecure host": `(?i)trusted[-_]host|UV_INSECURE_HOST|allow[-_]insecure[-_]host`,
+	"sslverify off": `(?i)(?:^|[^A-Za-z0-9_]|\\n)sslverify\s*=\s*["']?(?:0|false|no|off)\b`,
+	"git TLS verification off": `(?i)GIT_SSL_NO_VERIFY|http\.(?:[^\s=]+\.)?sslverify\s+["']?(?:0|false|no|off)\b`,
+	"NODE_TLS_REJECT_UNAUTHORIZED=0": `NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0\b`,
+	"npm/yarn strict-ssl off": `(?i)strict[-_]?ssl(?:\s*=\s*|\s+)["']?(?:false|0)\b|--no-strict-ssl\b`,
+	"PYTHONHTTPSVERIFY=0": `PYTHONHTTPSVERIFY\s*=\s*["']?0\b`,
+	"conda ssl_verify off": `(?i)ssl_verify(?:\s*[=:]\s*|\s+)["']?(?:false|0|no)\b`,
+	"pixi tls-no-verify": `(?i)tls[-_]no[-_]verify`,
+	"aws --no-verify-ssl": `--no-verify-ssl\b`,
+	"kubectl/helm --insecure-skip-tls-verify": `--insecure-skip-tls-verify(?:=(?:true|1))?(?:\s|$)`,
+	"podman/skopeo/buildah tls-verify off": `--(?:src-|dest-)?tls-verify(?:=|\s+)(?:false|0)\b`,
+	"ssh StrictHostKeyChecking=no": `(?i)StrictHostKeyChecking(?:\s*=\s*|\s+)["']?no\b`,
+}
+
+_sig_bypass_patterns := {
+	"dnf/yum --nogpgcheck": `--no-?gpgchecks?\b`,
+	"gpgcheck=0": `(?i)(?:^|[^A-Za-z0-9_]|\\n)gpgcheck\s*=\s*["']?(?:0|false|no|off)\b`,
+	"rpm --nosignature/--nodigest": `--no(?:signature|digest)\b`,
+	"apt unauthenticated": `--allow-unauthenticated|--allow-insecure-repositories|\[trusted=yes\]`,
+	"apk --allow-untrusted": `--allow-untrusted\b`,
+}
+
+deny contains msg if {
+	some [cmd, text] in _fetch_text
+	some name, pattern in _tls_bypass_patterns
+	regex.match(pattern, text)
+	not waived("no_tls_bypass")
+	msg := sprintf("[no_tls_bypass] %s `%s` turns off TLS or host verification (%s); trust the CA instead (DES: encryption in transit)", [cmd, _matched(pattern, text), name])
+}
+
+deny contains msg if {
+	some [cmd, text] in _fetch_text
+	some name, pattern in _sig_bypass_patterns
+	regex.match(pattern, text)
+	not waived("no_signature_bypass")
+	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, _matched(pattern, text), name])
+}
+
+# Plaintext http:// URLs. Exempt: loopback hosts, and the values of *_proxy variables (an
+# HTTP proxy URL is http:// by design; the traffic tunnelled through it is still TLS).
+_loopback := `(?i)^http://(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?:[:/]|$)`
+
+_plain_http_urls contains [cmd, url] if {
+	some [cmd, text] in _fetch_text
+	not regex.match(`(?i)^[A-Za-z0-9_]*_proxy=`, text)
+	some url in regex.find_n("(?i)http://[^\\s\"'`\\\\|;&()<>]+", text, -1)
+	not regex.match(_loopback, url)
+}
+
+deny contains msg if {
+	some [cmd, url] in _plain_http_urls
+	not waived("no_plaintext_http")
+	msg := sprintf("[no_plaintext_http] %s uses plaintext %s; use https:// (DES: encryption in transit)", [cmd, url])
+}
+
+# A remote ADD bypasses the repo's download idiom (curl + sha256sum -c) unless it pins the
+# content with --checksum.
+deny contains msg if {
+	some i, sources in _add_sources
+	some src in sources
+	regex.match(`(?i)^(?:https?://|git://|git@|ssh://)`, src)
+	not _has_checksum(input[i])
+	not waived("no_remote_add")
+	msg := sprintf("[no_remote_add] ADD %s has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)", [src])
+}
+
+_has_checksum(instr) if {
+	some f in instr.Flags
+	startswith(f, "--checksum=")
+}

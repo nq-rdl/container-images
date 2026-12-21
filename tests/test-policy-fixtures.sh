@@ -17,8 +17,11 @@
 # annotations must therefore pass cleanly. run_case appends the five required OCI labels as
 # the last instruction, so they always sit in the final stage.
 #
-# Mutation check (temp copy, not committed): emptying policy_waivers in policy/waivers.rego
-# fails the waived-* cases; dropping the "0" from the root-user check fails nonroot-root-user.
+# Mutation checks (temp copies, not committed), each turns this suite red:
+#   - emptying policy_waivers in policy/waivers.rego fails the waived-* cases;
+#   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
+#   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
+#   - removing the *_proxy exemption in transport.rego fails transport-near-misses.
 #
 # Usage: bash tests/test-policy-fixtures.sh   (needs conftest and jq on PATH; pixi provides both)
 set -euo pipefail
@@ -183,6 +186,51 @@ run_case title-copied-into-new-dir starrocks-be-ubi9 images/my-new-ubi9/Containe
 FROM ${UBI}
 # expect: [image_title]
 USER root
+EOF
+
+echo "=== transport (no_tls_bypass, no_signature_bypass, no_plaintext_http, no_remote_add) ==="
+
+SUM=$(printf '%064d' 0)
+
+# Builder-stage findings count too: a poisoned build stage poisons the image.
+run_case transport-violations policy-fixture <<EOF
+FROM ${UBI} AS build
+# expect: [no_remote_add]
+ADD https://example.com/x.tgz /tmp/
+ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
+# expect: [no_plaintext_http] [no_remote_add]
+ADD http://example.com/y.tgz /tmp/
+# expect: [no_tls_bypass]
+RUN curl -fsSLk https://example.com/a -o /tmp/a
+# expect: [no_tls_bypass]
+RUN ["curl", "--insecure", "-o", "/tmp/b", "https://example.com/b"]
+# expect: [no_tls_bypass]
+RUN dnf install -y --setopt=sslverify=0 tar && dnf clean all
+# expect: [no_signature_bypass]
+RUN printf '[r]\ngpgcheck=0\n' > /etc/yum.repos.d/r.repo
+# expect: [no_plaintext_http]
+RUN curl -fsSL http://example.com/plain -o /tmp/p
+# expect: [no_tls_bypass] [no_tls_bypass]
+ENV GIT_SSL_NO_VERIFY=1 NODE_TLS_REJECT_UNAUTHORIZED=0
+# expect: [no_tls_bypass]
+ENV PYTHONHTTPSVERIFY 0
+# expect: [no_plaintext_http]
+ARG MIRROR=http://mirror.example.com/pub
+FROM ${UBI}
+USER 1001
+EOF
+
+run_case transport-near-misses policy-fixture <<EOF
+FROM ${UBI} AS build
+ENV https_proxy=http://proxy.example.com:3128 no_proxy=localhost,127.0.0.1
+ARG HTTP_PROXY=http://proxy.example.com:3128
+RUN curl -fsSL --retry 3 --retry-all-errors -o /tmp/k.tgz https://example.com/k.tgz && tar -xzkf /tmp/k.tgz -C /tmp
+RUN printf '%s\n' '[alma]' 'gpgcheck=1' 'repo_gpgcheck=0' > /etc/yum.repos.d/alma.repo
+RUN curl -fsS http://localhost:8080/health || true
+ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
+FROM ${UBI}
+HEALTHCHECK CMD curl -fsS http://example.com/ || exit 1
+USER 1001
 EOF
 
 echo ""
