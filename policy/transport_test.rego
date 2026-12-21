@@ -503,7 +503,7 @@ test_loopback_exemption_needs_a_loopback_host if {
 		"curl http://localhost.evil.example.com/",
 		"curl http://0.0.0.0.evil.example.com/",
 		"curl http://localhost:80\\@evil.example.com/",
-		"curl http://localhost:8o/",
+		"curl http://localhost:8o@evil.example.com/",
 	] {
 		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
 	}
@@ -517,10 +517,88 @@ test_loopback_exemption_needs_a_loopback_host if {
 		"curl http://user:pw@127.0.0.1:9000/x",
 		"curl http://[::1]:8080/",
 		"curl http://LOCALHOST:8080/",
+
+		# After the port's ":" the host is settled: a bad port is the tool's error, not another host.
+		"curl http://localhost:8o/",
 	] {
 		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
 	}
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost:80@example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl http://localhost:80@example.com/a")
+}
+
+# Whitespace inside one argument does not end the authority: GNU Wget reads
+# "http://localhost @evil.example.com/a" as userinfo "localhost%20" and connects to the host
+# after the @ (Python's urlsplit agrees). The authority runs to / ? # or the end of the word.
+test_loopback_authority_runs_across_whitespace if {
+	every c in [
+		"wget -O /tmp/a \"http://localhost @evil.example.com/a\"",
+		"wget -O /tmp/a \"http://localhost\\ @evil.example.com/a\"",
+		"wget -O /tmp/a $'http://localhost\\t@evil.example.com/a'",
+		"wget -O /tmp/a \"http://localhost:80 @evil.example.com/a\"",
+		"wget -O /tmp/a 'http://localhost;@evil.example.com/a'",
+		"wget -O /tmp/a \"http://localhost $AT/a\"",
+		"sh -c \"wget -O /tmp/a 'http://localhost @evil.example.com/a'\"",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _exec(["wget", "-O", "/tmp/a", "http://localhost @evil.example.com/a"])
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _env("MIRROR", "\"http://localhost @evil.example.com/simple\"")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _arg("MIRROR=\"http://localhost @evil.example.com/simple\"")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost @evil.example.com/a; use https:// (DES: encryption in transit)"} with input as _run("wget -O /tmp/a \"http://localhost @evil.example.com/a\"")
+
+	# A command line inside one word still reads as its own words.
+	every c in [
+		"sh -c \"curl -fsS http://localhost:8080 || true\"",
+		"bash -c 'until curl -fsS http://127.0.0.1:9000; do sleep 1; done'",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _exec(["sh", "-c", "until curl -fsS http://127.0.0.1:9000; do sleep 1; done"])
+}
+
+# Config text written by printf or echo puts a quote, a printf-style \n, a < or a } right after a
+# loopback URL with no path. That ends the host: what follows the port, or a character no host
+# name holds, cannot reach another host unless it is or can make an @ (an @, a $ expansion, a %
+# format, a backslash escape other than \n \t \r, a backtick). With no port, no "." may follow
+# either: wget resolves localhost'.evil.example.com as it stands.
+test_loopback_allows_config_text_after_the_host if {
+	every c in [
+		"printf 'url=http://127.0.0.1:8080\\n' > /etc/x.conf",
+		"printf '[main]\\nproxy=http://127.0.0.1:3128\\n' >> /etc/dnf/dnf.conf",
+		"echo -e \"proxy=http://localhost:3128\\n\"",
+		"printf 'server = \"http://127.0.0.1:8080\"\\n' > /etc/x.toml",
+		"echo '{\"registry\":\"http://localhost:5000\"}' > /etc/x.json",
+		"curl -d '{\"url\":\"http://localhost:8080\"}' https://example.com/a",
+		"echo '<url>http://localhost:8080</url>' > /etc/x.xml",
+		"printf 'url=http://localhost\\n' > /etc/x.conf",
+		"echo '{\"url\":\"http://localhost\"}' > /etc/x.json",
+		"printf 'url=http://127.0.0.1:8080/\\n' > /etc/x.conf",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _env("CFG", "'{\"url\":\"http://localhost:8080\"}'")
+
+	every c in [
+		"printf 'url=http://localhost\\x40evil.example.com/\\n' > /etc/x.conf",
+		"printf 'url=http://localhost\\100evil\\056example\\056com/' > /etc/x.conf",
+		"printf 'url=http://localhost%sevil.example.com/' @ > /etc/x.conf",
+		"echo 'url=http://localhost\".evil.example.com/' > /etc/x.conf",
+		"echo \"url=http://localhost'.evil.example.com/\" > /etc/x.conf",
+		"echo '{\"url\":\"http://localhost:8080@evil.example.com\"}' > /etc/x.json",
+		"echo 'url=http://localhost:`cat /tmp/p`/' > /etc/x.conf",
+		"echo 'url=http://localhost\u3002evil.example.com/' > /etc/x.conf",
+		"echo 'url=http://localhost-evil.example.com/' > /etc/x.conf",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+}
+
+# The URL in a message is shown without the config text after it.
+test_plaintext_http_message_trims_trailing_text if {
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com:8080; use https:// (DES: encryption in transit)"} with input as _run("printf 'url=http://example.com:8080\\n' > /etc/x.conf")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ENV uses plaintext http://example.com:8080; use https:// (DES: encryption in transit)"} with input as _env("CFG", "'{\"url\":\"http://example.com:8080\"}'")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com/a; use https:// (DES: encryption in transit)"} with input as _run("echo '<url>http://example.com/a</url>' > /etc/x.xml")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost:${PORT}; use https:// (DES: encryption in transit)"} with input as _run("curl http://localhost:${PORT}")
 }
 
 # The URL is read from the words a tool receives: quotes and escapes removed (in a RUN, an ENV

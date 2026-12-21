@@ -103,11 +103,17 @@ _run_url_groups(instr) := _url_groups(instr.Value) if _is_exec(instr)
 
 _run_url_groups(instr) := _url_groups([_run_word(t) | some t in _shell_tokens(concat(" ", instr.Value)); not _is_operator(t)]) if not _is_exec(instr)
 
-# Each word as the command receives it, or, for a word that holds a command line of its own
-# (sh -c "...", "$(...)"), the words of that line, dequoted the same way, one level deep. A
-# deeper line stays one word: a quote or backslash left in it stays in the URL, which then
-# fails the loopback test below (fail-closed).
-_url_groups(words) := [[_word_leaves(w)] | some w in words]
+# Each word as the command receives it. A word with whitespace or a shell operator in it is
+# either one argument (wget "http://localhost @evil.example.com/a", whose authority runs on past
+# the space) or a command line of its own (sh -c "...", "$(...)"); the policy cannot tell which,
+# so it reads it both ways: the words of that line, dequoted the same way, one level deep, then
+# the word whole. A deeper line stays one word: a quote or backslash left in it stays in the
+# URL, which the loopback test below then reads as part of the host (fail-closed).
+_url_groups(words) := [_url_readings(w) | some w in words]
+
+_url_readings(w) := [_word_leaves(w), [w]] if regex.match(`[\s;&|\x60]`, w)
+
+_url_readings(w) := [[w]] if not regex.match(`[\s;&|\x60]`, w)
 
 _word_leaves(w) := [_run_word(t) | some t in _shell_tokens(w); not _is_operator(t)] if regex.match(`[\s;&|\x60]`, w)
 
@@ -370,22 +376,83 @@ deny contains msg if {
 	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, excerpt, name])
 }
 
-# Plaintext http:// URLs, read from the dequoted words above up to whitespace. Exempt: loopback
-# hosts (localhost, 127.x.x.x, 0.0.0.0, [::1]), and the values of *_proxy variables (an HTTP
-# proxy URL is http:// by design; the traffic tunnelled through it is still TLS). Only the proxy
-# value is exempt: each NAME_proxy=value assignment (an ENV or ARG pair, or a word in a RUN,
-# bare or after `export` or `env`) is cut out before the URLs are read, so
+# Plaintext http:// URLs, read from the dequoted words above. Exempt: loopback hosts
+# (localhost, 127.x.x.x, 0.0.0.0, [::1]), and the values of *_proxy variables (an HTTP proxy URL
+# is http:// by design; the traffic tunnelled through it is still TLS). Only the proxy value is
+# exempt: each NAME_proxy=value assignment (an ENV or ARG pair, or a word in a RUN, bare or
+# after `export` or `env`) is cut out before the URLs are read, so
 # `http_proxy=http://p:3128 curl http://x` still reports http://x.
-# The exemption is by host: optional userinfo up to an @ (http://user@localhost/ connects to
-# localhost), the loopback host, an optional :port of digits, then a real end of the authority:
-# / ? # or the end of the word. A quote, backslash or "$" left after the name is part of what
-# the tool gets (curl "http://localhost\@example.com/" connects to example.com) or an expansion,
-# so it is not exempt. http://localhost:80@example.com/ connects to example.com, and
-# 127.0.0.1.evil.example.com and localhost.evil.example.com are ordinary hosts: none of them is
-# exempt.
-_loopback := `(?i)^http://(?:[A-Za-z0-9._~%!*+,;=:-]*@)?(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?::[0-9]*)?(?:[/?#]|$)`
+#
+# The exemption is by host. A URL's authority runs from http:// to the first / ? # or the end of
+# the word, whitespace included (wget reads "http://localhost @evil.example.com/" as userinfo
+# "localhost%20" and connects to evil.example.com). In it come optional userinfo up to an @
+# (http://user@localhost/ connects to localhost), the loopback host, then one of:
+#
+#   - nothing: / ? # or the end of the word follows;
+#   - a ":" and a port: once the ":" is there the host is settled, so what follows may be any
+#     text (a bad port is the tool's error) that is not, and cannot make, an @: no @, no "$"
+#     expansion, no % (a printf format), no backslash escape but \n \t \r (printf's \x40 and
+#     \100 are @), no backtick, nothing outside ASCII;
+#   - with no port, a character no host name holds (whitespace, " ' < > { } ( ) , ; | &, or a
+#     printf \n \t \r), then text as above with no "." either: wget resolves
+#     localhost'.evil.example.com as it stands, and a wildcard DNS record would answer it.
+#
+# So printf 'url=http://127.0.0.1:8080\n', '{"url":"http://localhost:8080"}' and
+# <url>http://localhost:8080</url> are exempt, while curl "http://localhost\@example.com/" (the
+# backslash reaches curl, which connects to example.com), http://localhost:80@example.com/,
+# http://localhost${AT}..., 127.0.0.1.evil.example.com and localhost.evil.example.com are not.
+# Left over: a dotless name after the host and a character no host name holds
+# (localhost'evil) is not denied, though wget would look it up with the resolver's search
+# domains.
+# Case is folded for the scheme and host names only: under (?i), RE2 also folds the non-ASCII
+# ranges below, which would then exclude "s" (long s) and "k" (Kelvin sign).
+_loopback_host := `(?i:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])`
 
-_http_url := `(?i)http://\S+`
+_after_port := `(?:[^/?#@$%\\\x60\x{80}-\x{10FFFF}]|\\[ntr])*`
+
+_after_host := `(?:[\s"'<>{}(),;|&]|\\[ntr])(?:[^/?#@$%\\\x60.\x{80}-\x{10FFFF}]|\\[ntr])*`
+
+_loopback := sprintf(`^(?i:http)://(?:[A-Za-z0-9._~%%!*+,;=:-]*@)?%s(?::[0-9]*%s|(?:%s)?)(?:[/?#]|$)`, [_loopback_host, _after_port, _after_host])
+
+# Each http:// in a text, with the text after it up to the next http:// or the end of the text
+# (which holds the whole authority: an authority that ran into the next http:// ends at its
+# first "/").
+_url_candidates(t) := [concat("", [schemes[k], pieces[k + 1]]) | some k, _ in schemes] if {
+	schemes := regex.find_n(`(?i)http://`, t, -1)
+	pieces := regex.split(`(?i)http://`, t)
+}
+
+# A URL as a message shows it: its authority up to whitespace (or, when only the text past
+# whitespace makes it plaintext, the whole authority), then its path up to a character no URL
+# holds (whitespace < > " { } | \ ^ backtick), without trailing config text (quotes, brackets,
+# a printf \n): printf 'url=http://example.com:8080\n' shows http://example.com:8080.
+_url_shown(c) := _trim_url(concat("", [auth, _shown_path(substring(c, count(auth), -1))])) if {
+	auth := _shown_authority(c)
+}
+
+_shown_authority(c) := a if {
+	a := regex.find_n(`^(?i:http)://[^/?#\s]*`, c, 1)[0]
+	not regex.match(_loopback, a)
+}
+
+_shown_authority(c) := regex.find_n(`^(?i:http)://[^/?#]*`, c, 1)[0] if {
+	regex.match(_loopback, regex.find_n(`^(?i:http)://[^/?#\s]*`, c, 1)[0])
+}
+
+_shown_path(rest) := regex.find_n(`^[/?#][^\s<>"{}|\\^\x60]*`, rest, 1)[0] if regex.match(`^[/?#]`, rest)
+
+_shown_path(rest) := "" if not regex.match(`^[/?#]`, rest)
+
+_trim_url(u) := t if {
+	t := regex.replace(u, `(?:[\s"'<>{}(),;|&\x60]|\\[ntr])+$`, "")
+	not regex.match(`\$\{[^}]*$`, t)
+}
+
+# A trimmed "}" that closed a ${...} reference goes back: http://localhost:${PORT}.
+_trim_url(u) := concat("", [t, "}"]) if {
+	t := regex.replace(u, `(?:[\s"'<>{}(),;|&\x60]|\\[ntr])+$`, "")
+	regex.match(`\$\{[^}]*$`, t)
+}
 
 # A proxy value ends at whitespace (or its closing quote, in a line one level deeper).
 _proxy_assignment := `(?i)\b[A-Za-z0-9_]*_proxy=(?:"[^"]*"|'[^']*'|\S+)`
@@ -402,10 +469,10 @@ _first_reading_urls(group) := found[0] if {
 	count(found) > 0
 }
 
-_reading_urls(reading) := {url |
+_reading_urls(reading) := {_url_shown(c) |
 	some w in reading
-	some url in regex.find_n(_http_url, regex.replace(w, _proxy_assignment, ""), -1)
-	not regex.match(_loopback, url)
+	some c in _url_candidates(regex.replace(w, _proxy_assignment, ""))
+	not regex.match(_loopback, c)
 }
 
 deny contains msg if {
