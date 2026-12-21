@@ -76,7 +76,12 @@ jobs:
           # Platforms this image must support (default linux/amd64). No silent fallback:
           # a missing yq or empty platform list is a hard error, not amd64-only.
           [ -f "$yaml" ] || { echo "::error::${yaml} not found; cannot determine platforms"; exit 1; }
-          mapfile -t WANT < <(yq -r '(.platforms // ["linux/amd64"])[]' "$yaml")
+          # A read loop, not mapfile: tests/test-base-drift-step.sh runs this step under the
+          # system bash, which is 3.2 (no mapfile) on macOS.
+          WANT=()
+          while IFS= read -r p || [ -n "$p" ]; do
+            WANT+=("$p")
+          done < <(yq -r '(.platforms // ["linux/amd64"])[]' "$yaml")
           [ "${#WANT[@]}" -gt 0 ] || { echo "::error::${yaml} declares no platforms"; exit 1; }
 
           while IFS= read -r line; do

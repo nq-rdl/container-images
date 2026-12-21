@@ -65,6 +65,85 @@ else
   printf '%s\n' "$hits" | sed 's/^/    | /'
 fi
 
+echo ""
+echo "=== static: base-pin shell code runs under macOS bash 3.2 and BSD tools ==="
+# macOS ships bash 3.2 as /bin/bash, with BSD sed, grep and awk, and osx-arm64 is a declared pixi
+# platform. The repin script, the guard, base-drift.yml's drift step and the hermetic suites that
+# run them there with that bash must not use a bash >= 4 builtin or expansion or a GNU-only tool
+# option: under bash 3.2 `mapfile` is "command not found" and the script aborts.
+# Comment lines are not checked, nor is this file (it spells the patterns out). Some bash 3.2
+# failures are invisible to grep (e.g. "${a[@]}" of an empty array under set -u): the suites are
+# also run under bash 3.2 by hand. TDD (PR #123 review): red at first on the mapfile calls in the
+# repin script, the guard and the drift step, and on two GNU `sed -i` edits in the repin suite.
+W='(^|[^A-Za-z0-9_-])'
+F='[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*-[a-zA-Z]*'   # a command's flags, up to the one that matters
+BASH4_RE="${W}(mapfile|readarray|coproc)([^A-Za-z0-9_-]|\$)"
+BASH4_RE+="|${W}(declare|local|typeset)${F}[An]"                     # associative arrays, namerefs
+BASH4_RE+='|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?([,^]|@[A-Za-z]\})' # ${v,,} ${v^^} ${v@Q}
+BASH4_RE+='|(\[\[?|test)[[:space:]]+-v[[:space:]]|wait[[:space:]]+-n|\|&|&>>|;;&'
+BASH4_RE+='|globstar|lastpipe|EPOCHSECONDS|EPOCHREALTIME|BASHPID'
+GNU_RE="${W}sed${F}i|${W}sed[[:space:]].*(0,/|\\\\[ULE])"            # sed -i: use perl -pi -e
+GNU_RE+="|${W}readlink${F}f|${W}grep${F}P|${W}date${F}d|${W}mv${F}T|${W}sort${F}V"
+GNU_RE+="|${W}stat[[:space:]]+-c|${W}find[[:space:]].*-printf|${W}(gensub|strftime|systime|asorti?)[[:space:]]*[(]"
+# portability_hits <label>: the non-comment lines on stdin that match, as <label>:<line>: <text>.
+portability_hits() {
+  { grep -nE -- "$BASH4_RE|$GNU_RE" || true; } | { grep -vE '^[0-9]+:[[:space:]]*#' || true; } | sed "s|^|$1:|"
+}
+drift_step=$(awk '/^[[:space:]]+id: drift[[:space:]]*$/ { f = 1; next }
+                  f && /^[[:space:]]+- (name|uses):/ { exit }
+                  f' "$REPO_ROOT/.github/workflows/base-drift.yml")
+hits=$(cd "$REPO_ROOT" || exit 1
+       for f in scripts/lib/platforms.sh scripts/repin-chained-base.sh tests/test-chained-bases-reachable.sh \
+                tests/test-chained-bases-reachable-mocked.sh tests/test-repin-chained-base.sh \
+                tests/test-base-drift-step.sh; do
+         # shellcheck disable=SC2094  # the first "$f" is only the label; nothing writes to the file
+         portability_hits "$f" < "$f"
+       done
+       portability_hits "base-drift.yml drift step" <<<"$drift_step")
+if ! grep -q 'scripts/repin-chained-base.sh' <<<"$drift_step"; then
+  fail_case "static: base-drift.yml's drift step (id: drift) not found; cannot check it"
+elif [ -z "$hits" ]; then
+  pass_case "static: no bash >= 4 or GNU-only construct in the base-pin shell code"
+else
+  fail_case "static: bash >= 4 or GNU-only constructs (macOS runs bash 3.2 with BSD tools):"
+  printf '%s\n' "$hits" | sed 's/^/    | /'
+fi
+# The patterns themselves: probe lines 1-18 must be caught; the portable lines after them (and the
+# comment) must not be.
+probe=$(cat <<'PROBE'
+mapfile -t A <<<"$x"
+declare -A m
+local -n r=x
+echo "${v,,}" "${v^^}"
+echo "${v@Q}"
+[[ -v x ]]
+cmd |& tee log
+cmd &>> log
+sed -i "s/a/b/" f
+sed -Ei "s/a/b/" f
+readlink -f x
+grep -oP "x" f
+date -d now
+mv -T a b
+sort -V f
+find . -printf '%f'
+stat -c %s f
+awk '{ print gensub(/a/, "b", "g") }' f
+  # mapfile in a comment
+grep -f pats f; grep -vE '^P' f; grep -qxF -- "$p" f
+mv -f a b; sort -d f; date -u +%s; readlink x
+sed -n 's/a/b/p' f; sed -E 's/a/b/' f; perl -pi -e 's/a/b/' f
+declare -a A=(); local -r x=1; echo "${#A[@]}" "${A[@]}" "${x:-y}" "${x%/z}"
+PROBE
+)
+caught=$(portability_hits probe <<<"$probe" | cut -d: -f2 | tr '\n' ' ')
+if [ "$caught" = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 " ]; then
+  pass_case "static: the portability patterns catch each of the 18 probes, and no portable line"
+else
+  fail_case "static: portability probes caught: [$caught], want [1 .. 18]:"
+  portability_hits probe <<<"$probe" | sed 's/^/    | /'
+fi
+
 [ -f "$LIB" ] || { echo "ERROR: library not found: $LIB"; exit 1; }
 # shellcheck source=scripts/lib/platforms.sh disable=SC1091
 source "$LIB"

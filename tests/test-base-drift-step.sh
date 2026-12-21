@@ -16,7 +16,9 @@
 #     with PyYAML (same semantics for these fixtures); any other query exits 97.
 #   * Curated PATH: stub crane + yq, the caller's jq, and bash, grep, sed, awk, tail, dirname,
 #     mktemp, rm, cat, tr and perl resolved from /usr/bin:/bin first. A real crane (pixi's or
-#     setup-crane's) is never visible.
+#     setup-crane's) is never visible. On macOS that is bash 3.2 with BSD tools, so the step and
+#     scripts/repin-chained-base.sh must not need bash >= 4 or GNU-only options (no mapfile;
+#     tests/test-platforms-lib.sh checks this statically).
 #
 # Cases:
 #   (1) direct FROM drift -> FROM rewritten, changed=1   (2) direct FROM current -> changed=0

@@ -533,7 +533,7 @@ reset_images
 make_cf "test-img-j" "ghcr.io/nq-rdl/r-base-ubi9:4.5.0@${PLACEHOLDER_DIGEST}" "no"
 # Insert a bespoke (non-matching) comment before the ARG line.
 BESPOKE_COMMENT="# ARG BASE_CONTAINER default: a custom note that does not match the template."
-sed -i "s|ARG BASE_CONTAINER=|${BESPOKE_COMMENT}\nARG BASE_CONTAINER=|" \
+BESPOKE_COMMENT="$BESPOKE_COMMENT" perl -pi -e 's/ARG BASE_CONTAINER=/$ENV{BESPOKE_COMMENT}\nARG BASE_CONTAINER=/' \
   "$SANDBOX/images/test-img-j/Containerfile"
 CRANE_MODE=new_digest run_script_rc "images/test-img-j"
 if [ "$SCRIPT_EXIT" -eq 0 ]; then
@@ -924,7 +924,7 @@ echo ""
 echo "=== (ab) real old digest, unmatched BOOTSTRAP PLACEHOLDER comment -> NOTE ==="
 reset_images
 make_cf "test-img-ab" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
-sed -i 's|^ARG BASE_CONTAINER=|# BOOTSTRAP PLACEHOLDER (hand-written, not the template wording)\nARG BASE_CONTAINER=|' \
+perl -pi -e 's/^ARG BASE_CONTAINER=/# BOOTSTRAP PLACEHOLDER (hand-written, not the template wording)\nARG BASE_CONTAINER=/' \
   "$SANDBOX/images/test-img-ab/Containerfile"
 CRANE_MODE=new_digest run_script_rc "images/test-img-ab"
 assert_repinned "(ab) unmatched placeholder comment" "test-img-ab"
@@ -952,6 +952,22 @@ if grep -q '^Next:' <<<"$OUTPUT"; then
   fail_case "(ac) GITHUB_ACTIONS=true: 'Next:' hint printed in CI (output: $OUTPUT)"
 else
   pass_case "(ac) GITHUB_ACTIONS=true: no 'Next:' hint"
+fi
+
+# (ad): nothing to repin. Under bash 3.2 (macOS /bin/bash) with set -u, "${CFS[@]}" of the empty
+# list stopped the script at the loop ("CFS[@]: unbound variable", no summary line; bash 3.2.57
+# even exited 0). bash >= 4.4 never did, so on CI's bash this case only guards the result (it
+# passed there before and after the fix).
+echo ""
+echo "=== (ad) no chained image under images/ -> exit 0, nothing repinned, no registry call ==="
+reset_images
+mkdir -p "$SANDBOX/images/plain"
+printf 'FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@%s\n' "$REAL_OLD_DIGEST" > "$SANDBOX/images/plain/Containerfile"
+CRANE_MODE=new_digest run_script_rc
+if [ "$SCRIPT_EXIT" -eq 0 ] && grep -qF "Repinned 0, skipped 0, errors 0." <<<"$OUTPUT" && [ ! -s "$CRANE_LOG" ]; then
+  pass_case "(ad) no chained image: exit 0, 'Repinned 0, skipped 0, errors 0.', crane not called"
+else
+  fail_case "(ad) no chained image: exit $SCRIPT_EXIT, crane calls [$(cat "$CRANE_LOG")] (output: $OUTPUT)"
 fi
 
 # ---------------------------------------------------------------------------

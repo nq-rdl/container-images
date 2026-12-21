@@ -106,8 +106,9 @@ for cf in images/*/Containerfile; do
   if ! want=$(declared_platforms "$yaml" 2>&1); then
     fail "$cf: ${yaml} ${want}"; continue
   fi
+  # One platform per line (never empty here). A read loop, not mapfile: bash 3.2 has no mapfile.
   WANT=()
-  mapfile -t WANT <<<"$want"
+  while IFS= read -r plat; do WANT+=("$plat"); done <<<"$want"
 
   # 1) Tag existence probe (bootstrap detection). Capture stderr only:
   #    `2>&1 >/dev/null` order is intentional — point stderr at the $() capture first, THEN

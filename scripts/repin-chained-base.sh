@@ -85,7 +85,9 @@ CHANGED=0
 SKIPPED=0
 ERRORS=0
 
-for cf in "${CFS[@]}"; do
+# ${CFS[@]+...}: bash 3.2 (macOS /bin/bash) treats "${CFS[@]}" of an empty array as unbound
+# under set -u and stops the script there.
+for cf in ${CFS[@]+"${CFS[@]}"}; do
   [ -f "$cf" ] || { echo "SKIP: $cf not found"; SKIPPED=$((SKIPPED + 1)); continue; }
 
   # Last `ARG BASE_CONTAINER=` default (extraction kept in sync with tests/test-chained-bases-*.sh).
@@ -146,7 +148,9 @@ for cf in "${CFS[@]}"; do
     echo "ERROR: $cf — ${yaml} ${want}"
     ERRORS=$((ERRORS + 1)); continue
   fi
-  mapfile -t WANT <<<"$want"
+  # One platform per line (never empty here). A read loop, not mapfile: bash 3.2 has no mapfile.
+  WANT=()
+  while IFS= read -r plat; do WANT+=("$plat"); done <<<"$want"
   # crane rejects repo:tag@digest; address the (content-addressed) digest as repo@digest.
   digest_ref="${repo_tag%:*}@${new}"
   if ! mf=$(crane manifest "$digest_ref" 2>"$errf"); then
