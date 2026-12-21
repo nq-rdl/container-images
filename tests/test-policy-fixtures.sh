@@ -24,7 +24,9 @@
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
-#   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations.
+#   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
+#   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
+#     register-remove-waiver (a compile error, not a test failure).
 #
 # Usage: bash tests/test-policy-fixtures.sh   (needs conftest and jq on PATH; pixi provides both)
 set -euo pipefail
@@ -266,6 +268,54 @@ ENV TOKENIZERS_PARALLELISM=false KEYCLOAK_URL=https://keycloak.example.com
 ENV GOOGLE_APPLICATION_CREDENTIALS=/var/secrets/google/key.json GITHUB_TOKEN_FILE=/run/secrets/gh
 USER 1001
 EOF
+
+echo "=== waiver register snapshot (policy/waivers_test.rego) ==="
+
+# A waiver register edit without the matching snapshot edit must fail as the one named
+# snapshot test, and must leave the policy compiling: conftest test loads *_test.rego too, so
+# a type error in the snapshot would break the corpus check, the pre-commit hook and both
+# policy.yml steps instead. Each case edits a temp copy of policy/ with a sed expression.
+# register_case <name> <sed expression for waivers.rego>
+register_case() {
+  local name=$1 expr=$2 copy="$SANDBOX/register-$1"
+  mkdir -p "$copy"
+  cp -R "$ROOT/policy/." "$copy/"
+  sed -e "$expr" "$ROOT/policy/waivers.rego" > "$copy/waivers.rego"
+  if cmp -s "$ROOT/policy/waivers.rego" "$copy/waivers.rego"; then
+    echo "FAIL: $name — the edit did not change waivers.rego (has the register's layout changed?)"
+    FAIL=$((FAIL + 1))
+    return
+  fi
+
+  # The policy still compiles if conftest test writes its JSON report (it denies here, for
+  # the missing labels; only the report matters).
+  local out fails rc=0
+  out=$(conftest verify --no-color --policy "$copy" 2>&1) || rc=$?
+  fails=$(printf '%s\n' "$out" | grep -E '^FAIL' || true)
+  printf 'FROM %s\nUSER 1001\n' "$UBI" > "$copy.Containerfile"
+  conftest test --no-color --output json --policy "$copy" --parser dockerfile \
+    "$copy.Containerfile" > "$copy.json" 2> "$copy.err" || true
+
+  if [ "$rc" -ne 0 ] \
+      && [ "$(printf '%s\n' "$fails" | grep -c .)" -eq 1 ] \
+      && printf '%s\n' "$fails" | grep -q 'data\.main\.test_policy_waivers_snapshot$' \
+      && ! printf '%s\n' "$out" | grep -q 'rego_type_error' \
+      && jq -e 'type == "array" and length == 1' "$copy.json" > /dev/null 2>&1; then
+    echo "PASS: $name"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL: $name — expected exactly one failing test (test_policy_waivers_snapshot) and a policy that still compiles"
+    echo "  conftest verify exit ${rc}"
+    printf '%s\n' "$out" | tail -n 5 | sed 's/^/  | /'
+    tail -n 3 "$copy.err" | sed 's/^/  | conftest test: /'
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+register_case register-add-waiver \
+  's/"jamovi-deps-ubi9": "#116",/"jamovi-deps-ubi9": "#116", "zz-fixture-ubi9": "#1",/'
+register_case register-remove-waiver '/"starrocks-allin1-ubi9": "#117",/d'
+register_case register-repoint-waiver 's/"jamovi-ubi9": "#116"/"jamovi-ubi9": "#999"/'
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"

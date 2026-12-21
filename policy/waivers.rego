@@ -9,8 +9,9 @@ import data.helpers
 # which the [image_title] rule below ties to its images/<name>/ directory. Each value is the
 # GitHub issue that removes the waiver; the entry is deleted the moment that work lands.
 # An addition here is a policy change and is reviewed as one, like non_ubi_base_exceptions
-# in base_image.rego: waivers_test.rego snapshots this map, so growing it is a deliberate
-# two-file diff, and docs/is18-controls.md keeps the human-readable register.
+# in base_image.rego. Any change touches three places in one commit: this map, its snapshot
+# in waivers_test.rego (test_policy_waivers_snapshot fails until it matches), and the
+# human-readable register in docs/is18-controls.md.
 #
 #   #116  run the jamovi chain as non-root (no USER in the final stage today)
 #   #117  run the StarRocks images as non-root (be/cn/fe end on USER root for the

@@ -14,10 +14,17 @@ _it(msgs) := {m | some m in msgs; startswith(m, "[image_title]")}
 # Like non_ubi_base_exceptions (base_image_test.rego), the register is security-relevant
 # configuration: an over-broad entry silently switches a rule off for an image while every
 # other test still passes. Pinning the exact contents, tracking references included, makes
-# growing or re-pointing it a deliberate two-file diff that a reviewer cannot miss. Update
-# this snapshot, the register's comment and docs/is18-controls.md in the same commit.
+# growing, shrinking or re-pointing it a deliberate change that a reviewer cannot miss. Update
+# the register (waivers.rego), this snapshot and the register table in
+# docs/is18-controls.md in the same commit.
+#
+# Both sides go through json.marshal on purpose. Comparing the two objects directly lets
+# OPA's type checker, which knows the keys of both literals, reject any added or removed
+# entry at compile time; conftest test loads *_test.rego as well, so every policy run would
+# stop with a rego_type_error instead of this one test failing
+# (tests/test-policy-fixtures.sh checks this).
 test_policy_waivers_snapshot if {
-	policy_waivers == {"nonroot_user": {
+	json.marshal(policy_waivers) == json.marshal({"nonroot_user": {
 		"jamovi-deps-ubi9": "#116",
 		"jamovi-ubi9": "#116",
 		"r-base-ubi9": "#116",
@@ -25,7 +32,7 @@ test_policy_waivers_snapshot if {
 		"starrocks-be-ubi9": "#117",
 		"starrocks-cn-ubi9": "#117",
 		"starrocks-fe-ubi9": "#117",
-	}}
+	}})
 }
 
 # Every waiver names the GitHub issue that removes it.
