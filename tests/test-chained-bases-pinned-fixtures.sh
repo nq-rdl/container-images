@@ -16,7 +16,9 @@
 #       version: outside the block must not count)
 #   (j2) two ARG BASE_CONTAINER lines, the LAST one mismatching image.yaml (only it counts)
 #   (k) runtime.version / nested version decoys must not stand in for base.version, and a
-#       base: mapping nested under another key must not stand in for the top-level base:
+#       base: mapping nested under another key (k3) or in a sequence item at column 0
+#       ("- base:", "- - base:") (k4), (k5) must not stand in for, or repeat (k6), the
+#       top-level base:
 #   (l) one mismatching image among matching ones fails the run
 #   (m) a base.* value that YAML reads as multi-line: a plain scalar continued on a more-indented
 #       line ("version: 1.0" + "    unexpected" is "1.0 unexpected", not "1.0"), or a block
@@ -53,6 +55,9 @@
 #   (v) block structure YAML rejects: a line that lines up with nothing (v1), (v6), ": " in a
 #       plain value (v2), a top level that is not a mapping (v3), a line deeper than a complete
 #       value (v4), (v5), an item where a key is due and the reverse (v7), (v8).
+# Review of that reader then found these, which it passed (exit 0) though PyYAML disagrees:
+#   (k4), (k5) a "- base:" sequence item at column 0, read as the top-level base: (PyYAML and
+#       conftest have no top-level base; conftest's policy passed the file too).
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -404,6 +409,55 @@ base:
 EOF
 run_check
 expect "(k3) nested base: mapping under another key" 1 "FAIL: images/k-nestedbase/Containerfile" "base.version '2.7.29'"
+reset_images
+# A base: key in a sequence item at column 0 (an indentless sequence under owners:), matching the
+# ARG in every field, and no top-level base: at all. PyYAML: owners == [{base: {...}}] (k4) or
+# [[{base: {...}}]] (k5), and no top-level base. "- base:" starts at column 0 like a top-level
+# key, but it is an item, so it must not stand in for the top-level base: (as in (k3)).
+make_chained k-dashbase "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml k-dashbase <<'EOF'
+name: k-dashbase
+owners:
+- base:
+    registry: ghcr.io
+    repository: nq-rdl/p
+    version: "1.0"
+tags:
+  - "1.0"
+EOF
+make_chained k-dash2base "ghcr.io/nq-rdl/p:1.0@${D2}"
+make_yaml k-dash2base <<'EOF'
+name: k-dash2base
+owners:
+- - base:
+      registry: ghcr.io
+      repository: nq-rdl/p
+      version: "1.0"
+tags:
+  - "1.0"
+EOF
+run_check
+expect "(k4) a base: mapping in a column-0 sequence item, no top-level base:" 1 \
+  "FAIL: images/k-dashbase/Containerfile: images/k-dashbase/image.yaml lacks base.registry base.repository base.version"
+expect "(k5) a base: mapping in a column-0 nested sequence item, no top-level base:" 1 \
+  "FAIL: images/k-dash2base/Containerfile: images/k-dash2base/image.yaml lacks base.registry base.repository base.version"
+if grep -q '^PASS' <<<"$OUTPUT"; then fail_case "(k4)/(k5) neither may pass"; else pass_case "(k4)/(k5) none passes"; fi
+reset_images
+# Guard: a "- base:" item is not a second top-level base: either. PyYAML reads base.version "1.0"
+# from the top-level block and "9.9" only inside owners.
+make_chained k-dashdecoy "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml k-dashdecoy <<'EOF'
+name: k-dashdecoy
+owners:
+- base:
+    version: "9.9"
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+EOF
+run_check
+expect "(k6) a \"- base:\" item before the top-level base:" 0 "PASS: images/k-dashdecoy/Containerfile"
 
 # ---------------------------------------------------------------------------
 echo ""

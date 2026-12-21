@@ -75,8 +75,9 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #   - block structure YAML rejects: the first line not a key at column 0, a line that lines up
 #     with no open mapping or sequence, or one indented deeper than a line that already has a
 #     value (unless it continues a plain value, as YAML allows).
-# Then, for the top-level base: block (only keys at the block's own indentation count, so a
-# nested `version:` (or one under `runtime:`) can never stand in for base.version), it fails:
+# Then, for the top-level base: block (a `base:` key at column 0; a `- base:` item there is in a
+# sequence. Only keys at the block's own indentation count, so a nested `version:` (or one under
+# `runtime:`) can never stand in for base.version), it fails:
 #   - a base: line that is not a bare `base:` (optionally with a # comment), or a second one;
 #   - a line at the first key's indentation that is not `key: value` or `key:`, a repeated key,
 #     or a line indented less than the first key;
@@ -190,7 +191,7 @@ read_base() {
         }
       }
       if (perr != "") stop(perr)
-      if (col == 0 && key == "base") {
+      if (col == 0 && !nd && key == "base") {   # "- base:" at column 0 is an item, not a top-level key
         if (nbase++) layout("is a second top-level base: key (YAML keeps the last one); remove the duplicate")
         inblk = 1
       }
