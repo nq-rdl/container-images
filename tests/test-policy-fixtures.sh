@@ -21,7 +21,8 @@
 #   - emptying policy_waivers in policy/waivers.rego fails the waived-* cases;
 #   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
-#   - removing the *_proxy exemption in transport.rego fails transport-near-misses.
+#   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
+#   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations.
 #
 # Usage: bash tests/test-policy-fixtures.sh   (needs conftest and jq on PATH; pixi provides both)
 set -euo pipefail
@@ -210,6 +211,8 @@ RUN dnf install -y --setopt=sslverify=0 tar && dnf clean all
 RUN printf '[r]\ngpgcheck=0\n' > /etc/yum.repos.d/r.repo
 # expect: [no_plaintext_http]
 RUN curl -fsSL http://example.com/plain -o /tmp/p
+# expect: [no_plaintext_http]
+RUN https_proxy=http://proxy.example.com:3128 curl -fsSL http://example.com/behind-proxy -o /tmp/q
 # expect: [no_tls_bypass] [no_tls_bypass]
 ENV GIT_SSL_NO_VERIFY=1 NODE_TLS_REJECT_UNAUTHORIZED=0
 # expect: [no_tls_bypass]
@@ -227,6 +230,7 @@ ARG HTTP_PROXY=http://proxy.example.com:3128
 RUN curl -fsSL --retry 3 --retry-all-errors -o /tmp/k.tgz https://example.com/k.tgz && tar -xzkf /tmp/k.tgz -C /tmp
 RUN printf '%s\n' '[alma]' 'gpgcheck=1' 'repo_gpgcheck=0' > /etc/yum.repos.d/alma.repo
 RUN curl -fsS http://localhost:8080/health || true
+RUN export https_proxy=http://proxy.example.com:3128 && curl -fsSL -o /tmp/k https://example.com/k
 ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
 FROM ${UBI}
 HEALTHCHECK CMD curl -fsS http://example.com/ || exit 1

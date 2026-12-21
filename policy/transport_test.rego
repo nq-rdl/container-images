@@ -185,11 +185,32 @@ test_allows_plaintext_http_exemptions if {
 	}
 	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _arg("http_proxy=http://proxy.corp:3128")
 
+	# In a RUN, the proxy assignment's value is exempt wherever the assignment sits.
+	every c in [
+		"export https_proxy=http://proxy.corp:3128 && curl -fsSL https://example.com/a",
+		"HTTPS_PROXY=\"http://proxy.corp:3128\" curl -fsSL https://example.com/a",
+		"env http_proxy='http://proxy.corp:3128' NO_PROXY=localhost pip install foo",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+
 	# Runtime probes are not build-time fetches and are not inspected.
 	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as [
 		_ubi_from,
 		{"Cmd": "healthcheck", "Value": ["CMD", "curl -fsS http://example.com/ || exit 1"]},
 	]
+}
+
+# A *_proxy assignment exempts its own value only: any other http:// URL in the same RUN is
+# still a plaintext fetch.
+test_proxy_exemption_covers_only_the_proxy_value if {
+	every c in [
+		"http_proxy=http://proxy.corp:3128 curl http://evil.example.com/x",
+		"export https_proxy=http://proxy.corp:3128 && curl http://evil.example.com/x",
+		"http_proxy=http://proxy.corp:3128&&curl http://evil.example.com/x",
+	] {
+		_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://evil.example.com/x; use https:// (DES: encryption in transit)"} with input as _run(c)
+	}
 }
 
 test_plaintext_http_message if {

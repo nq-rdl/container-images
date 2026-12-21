@@ -103,14 +103,29 @@ deny contains msg if {
 }
 
 # Plaintext http:// URLs. Exempt: loopback hosts, and the values of *_proxy variables (an
-# HTTP proxy URL is http:// by design; the traffic tunnelled through it is still TLS).
+# HTTP proxy URL is http:// by design; the traffic tunnelled through it is still TLS). Only
+# the proxy value is exempt: an ENV or ARG pair named *_proxy is skipped whole, and in other
+# text each NAME_proxy=value assignment (bare, quoted, after `export` or `env`) is cut out
+# before the URLs are read, so `http_proxy=http://p:3128 curl http://x` still reports http://x.
 _loopback := `(?i)^http://(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?:[:/]|$)`
+
+_http_url := "(?i)http://[^\\s\"'`\\\\|;&()<>]+"
+
+_proxy_pair := `(?i)^[A-Za-z0-9_]*_proxy=`
+
+# An unquoted value ends where the URL pattern above would end.
+_proxy_assignment := "(?i)\\b[A-Za-z0-9_]*_proxy=(?:\"[^\"]*\"|'[^']*'|[^\\s\"'`\\\\|;&()<>]+)"
 
 _plain_http_urls contains [cmd, url] if {
 	some [cmd, text] in _fetch_text
-	not regex.match(`(?i)^[A-Za-z0-9_]*_proxy=`, text)
-	some url in regex.find_n("(?i)http://[^\\s\"'`\\\\|;&()<>]+", text, -1)
+	not _is_proxy_pair(cmd, text)
+	some url in regex.find_n(_http_url, regex.replace(text, _proxy_assignment, ""), -1)
 	not regex.match(_loopback, url)
+}
+
+_is_proxy_pair(cmd, text) if {
+	cmd in {"ENV", "ARG"}
+	regex.match(_proxy_pair, text)
 }
 
 deny contains msg if {
