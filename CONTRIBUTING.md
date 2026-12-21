@@ -52,12 +52,23 @@ builds `FROM ${BASE_CONTAINER}`. Chained images are built in one of two ways:
 | Standalone (no `bake_target`; built by `build.yml`'s per-image matrix) | `datascience-notebook-cuda` (on `scipy-notebook-ubi9`) | The real base of the published image: CI builds it from the pinned digest. |
 
 A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
-a block mapping of one-line values: `base.registry` (`ghcr.io`), `base.repository`
-(`nq-rdl/<parent>`) and `base.version` (the ARG tag). A tag bump updates both files in the same
-PR. Set the `ARG BASE_CONTAINER` default once, before the first `FROM`:
-`pixi run policy-check-chained-bases` (see *Checking chained pins*) fails a default set inside a
-stage (which cannot change `FROM ${BASE_CONTAINER}`); a bare `ARG BASE_CONTAINER` in a stage is
-fine.
+a block mapping of one-line `key: value` lines, indented with spaces and with a space after each
+colon (`registry:ghcr.io` is a string to YAML, not a key): `base.registry` (`ghcr.io`),
+`base.repository` (`nq-rdl/<parent>`) and `base.version` (the ARG tag, quoted: YAML reads an
+unquoted `4.10` as the number 4.1).
+
+```yaml
+base:
+  registry: ghcr.io
+  repository: nq-rdl/<parent>
+  version: "<tag>"
+```
+
+A tag bump updates both files in the same PR. Set the `ARG BASE_CONTAINER` default once, before
+the first `FROM`: `pixi run policy-check-chained-bases` (see *Checking chained pins*) fails a
+default set inside a stage (which cannot change `FROM ${BASE_CONTAINER}`); a bare
+`ARG BASE_CONTAINER` in a stage is fine. The chained-pin checks read `image.yaml` with awk, not
+yq, so the whole file must keep a layout they can read (see *`image.yaml` layout*).
 
 #### Standalone-build contract
 
@@ -73,11 +84,8 @@ So the default must be:
   `image.yaml` `base.registry`, `base.repository` and `base.version`;
 - a digest that exists in GHCR and is an image index covering every platform `image.yaml`
   declares (`platforms:` as a block list of `  - os/arch` items; no key means `linux/amd64`).
-  The checks read `image.yaml` without yq, so it must keep the simple layout they parse: keys at
-  column 0 (plain, or quoted without escapes), quoted values and `[ ]` lists closed on their line
-  (block scalars and plain text continued on more-indented lines are fine), an optional leading
-  `---`. Any other layout (a flow list, an anchor or tag on a key, an indented or multi-document
-  file, a multi-line quoted value, ...) fails the checks rather than defaulting.
+  A layout the checks cannot read fails them rather than defaulting (see
+  *`image.yaml` layout*).
 
 An old digest stays a valid build input only while GHCR keeps it. Once the parent's tag moves
 on, the old digest is untagged, and whether it survives a GHCR cleanup depends on the retention
@@ -90,7 +98,7 @@ relying on an old digest.
 |------|---------|--------------------------------|--------|
 | `pixi run policy-check-chained-bases` | no | yes | Every default is digest-pinned, set before the first `FROM`, and matches `image.yaml` `base.*`. |
 | `pixi run policy-check-chained-bases-reachable` | yes (GHCR) | no | Every pinned digest resolves and is an index covering the declared platforms (`tests/test-chained-bases-reachable.sh`). |
-| `pixi run test-repin-chained-base`, `test-chained-bases-reachable-mocked`, `test-platforms-lib`, `test-base-drift-step` | no | yes | Hermetic tests (stub `crane` where a registry is involved) of the repin script, the reachability check, the shared platform helpers and the `base-drift.yml` drift step. |
+| `pixi run test-chained-bases-pinned-fixtures`, `test-repin-chained-base`, `test-chained-bases-reachable-mocked`, `test-platforms-lib`, `test-base-drift-step` | no | yes | Hermetic tests (stub `crane` where a registry is involved) of the pin check's `image.yaml` reader, the repin script, the reachability check, the shared platform helpers and the `base-drift.yml` drift step. |
 
 CI runs all of them in `validate-base-pins.yml`, on pull requests and pushes to `main` that touch
 `images/**`, `tests/**`, the repin script, `scripts/lib/**`, `pyproject.toml`, `pixi.lock`, the
@@ -112,6 +120,59 @@ skipped emits a `::warning::`.
 ```bash
 CHAINED_BASES_STRICT=1 pixi run policy-check-chained-bases-reachable
 ```
+
+#### `image.yaml` layout
+
+Two awk readers parse a chained image's `image.yaml`, one for `base.*` and one for `platforms`.
+Each FAILs a layout it cannot read exactly rather than guessing or defaulting, and the file must
+pass both.
+
+**`base.*`** is read by `pixi run policy-check-chained-bases` (`read_base` in
+`tests/test-chained-bases-pinned.sh`). The check reads the file line by line, so the whole of a
+chained image's `image.yaml` must be block YAML that it can read one line at a time: plain keys
+(letters, digits, `_ . -`), `- ` list items, plain or quoted values, spaces for indentation, LF
+or CRLF line ends, valid UTF-8. A plain value may go on over more-indented lines, but
+`base.registry`, `base.repository` and `base.version` must each fit on one line. The check FAILs
+a file that has any of these, because YAML could read the `base:` lines differently, or PyYAML
+cannot load the file:
+
+- a quoted string or `[...]`/`{...}` that spans lines, a double-quoted escape YAML does not have,
+  or anything but a ` # comment` after a closing quote;
+- a block scalar (`|`, `>`), a flow collection, an anchor, alias or tag (`&`, `*`, `!`), a quoted
+  or `? ` key, or a second YAML document (one `---` before the first key is fine);
+- a tab outside a comment line, a NUL, control or other non-printable character, invalid UTF-8, a
+  CR outside a CRLF line end, or a Unicode line break (U+0085, U+2028, U+2029);
+- `: ` or a final `:` in a plain value, or a line that does not line up with the keys or items
+  above it;
+- a plain key or value that PyYAML cannot load: `=`, `<<`, `0b_` or `0x_` with no digits, a
+  decimal integer of more than 4300 digits, or a key of more than 1024 characters;
+- an unquoted key or value that starts with a date (`eol: 2027-06-30`): quote it.
+
+Some of the check's rules are stricter than YAML (fail-closed). PyYAML loads a block scalar, a
+one-line flow collection, a valid date, `"x"#c`, a `- ` or quoted line that continues a plain
+value, a surrogate escape (`"\uD800"`) and more than 100 nested blocks, but the check FAILs each.
+The check needs `cmp` (diffutils), which ubi9 and ubi-minimal images do not have: without it,
+every chained image FAILs with "cannot be checked for NUL bytes".
+
+**`platforms`** is read by the reachability check and the repin script (so also by
+`base-drift.yml`'s chained reconcile), with `declared_platforms` in `scripts/lib/platforms.sh`: a
+top-level `platforms:` key with nothing but a comment after the colon, then `  - os/arch` items
+at one indentation, each plain or quoted (a plain one not a YAML bool or null word such as `no`);
+no key means `linux/amd64`. That reader follows only a simple layout: keys at column 0 (plain, or
+quoted without escapes), quoted values and `[ ]` lists closed on their line, block scalars and
+plain text continued on more-indented lines, an optional leading `---`. Any other layout (a flow
+list as the `platforms:` value, an anchor or tag on a key, an indented or multi-document file, a
+multi-line quoted value, ...) fails these checks rather than defaulting.
+
+The two rule sets differ, and a chained `image.yaml` must keep both:
+
+- `declared_platforms` reads some lines that the `base.*` rules FAIL anywhere in the file: a
+  quoted key, a space before a key's colon, a one-line `[ ]` list, a block scalar, an anchor, tag
+  or alias on a value, a tab, a final `...`. `policy-check-chained-bases` still FAILs them.
+- `declared_platforms` FAILs some that the `base.*` rules accept: a `- ` item at column 0 (indent
+  the items of `platforms:` and of every other top-level list), a top-level key that starts with
+  a digit, a second `platforms:` key, and a `platforms:` key with a value on its line or with no
+  items.
 
 #### Bootstrap placeholder
 
