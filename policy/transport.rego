@@ -31,13 +31,18 @@ import data.helpers
 #   - each word that holds a command line of its own (sh -c "curl '-k' ...", "$(...)"),
 #     rebuilt the same way, one level deep.
 #
+#   - the command line, and each nested one, rebuilt with every command substitution ($(...)
+#     and `...`) read as empty (_dropped), which joins curl `true`-k into curl -k.
+#
 # These are word-level views of a shell command, not a shell: an option-shaped VALUE
 # (curl -d -k) counts as the option; variables, brace expansion and command output are not
-# expanded (curl -${X}k, curl -{k,s}, curl `echo -k`), except that a reference in front of a
-# flag or of curl is read as empty (${EMPTY}--insecure, curl $EMPTY-k, ${EMPTY}curl -k), so
-# curl -o ${NAME}-k.tgz counts as -k; $CURL -k, aliases, abbreviated long options
-# (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
-# them) and scripts COPY'd into the build are not seen either.
+# expanded (curl -${X}k, curl -{k,s}, curl `echo -k`), except that a reference or a command
+# substitution in front of a flag or of curl is read as empty (${EMPTY}--insecure,
+# curl $EMPTY-k, ${EMPTY}curl -k, curl `true`-k, "$(true)"curl -k), so curl -o ${NAME}-k.tgz
+# counts as -k; $CURL -k, aliases, abbreviated long options (curl --insec) and a .curlrc are
+# not seen. Heredoc RUN bodies (the parser drops them) and scripts COPY'd into the build are not
+# seen either. They catch a misconfigured Containerfile, not a contributor bent on hiding a
+# bypass in shell code (docs/is18-controls.md, "Threat model").
 
 # [label, key, views, url_groups, written]: key keeps items apart; views, in the order a message
 # prefers them, are what the bypass patterns read; url_groups are what the http:// URLs are read
@@ -102,11 +107,23 @@ _run_written(instr) := set() if _is_exec(instr)
 
 _run_written(instr) := {0} if not _is_exec(instr)
 
-_run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
+_run_views(instr) := array.concat(array.concat([text, _canonical(text)], _dropped(text)), _nested(words)) if {
 	not _is_exec(instr)
 	text := concat(" ", instr.Value)
 	words := [_run_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
 }
+
+# A command substitution: $(...), with one level of parentheses inside, or `...`.
+_substitution := `\$\((?:[^()]|\([^()]*\))*\)|\x60(?:[^\x60\\]|\\.)*\x60`
+
+# A command line rebuilt with every command substitution read as empty, as a list of one view
+# (none when it holds no substitution). The words views cut a word at a backtick, so in them
+# curl `true`-k is curl, a backtick line, then -k; here it is curl -k, as it is to the shell
+# when the substitution prints nothing. The command inside a substitution is read in the other
+# views.
+_dropped(text) := [_canonical(regex.replace(text, _substitution, ""))] if regex.match(_substitution, text)
+
+_dropped(text) := [] if not regex.match(_substitution, text)
 
 _run_url_groups(instr) := _url_groups([[_context(array.slice(instr.Value, 0, i)), w] | some i, w in instr.Value]) if _is_exec(instr)
 
@@ -227,8 +244,13 @@ _code_char(n) := "?" if n >= 128
 
 _quote_words(words) := concat(" ", [_shell_quote(w) | some w in words])
 
-# Words holding a command line of their own, rebuilt: any word with a space, ; & | or backtick.
-_nested(words) := sort({_canonical(w) | some w in words; regex.match(`[\s;&|\x60]`, w)})
+# Words holding a command line of their own, rebuilt: any word with a space, ; & | or backtick,
+# also with its command substitutions read as empty (_dropped).
+_nested(words) := sort({v |
+	some w in words
+	regex.match(`[\s;&|\x60]`, w)
+	some v in array.concat([_canonical(w)], _dropped(w))
+})
 
 # A word as a shell would need it written to pass it unchanged: bare if it holds only
 # characters no shell treats specially (Python's shlex.quote set), else single-quoted with
@@ -260,10 +282,11 @@ _excerpt(m) := trim_space(regex.replace(regex.replace(m, `^(?:[\s;&|(./='"\x60]|
 # option (-o, -H, ...) the rest of the cluster is that option's value (-okubectl).
 _curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
 
-# Variable references and quotes that may come out empty in front of a word: ${EMPTY}--insecure,
-# $EMPTY-k and "${EMPTY}"-k are bare flags once the shell is done, and ${EMPTY}curl is curl.
-# Fail-closed: any reference there counts as empty, so curl -o ${NAME}-k.tgz reads as -k.
-_empty_prefix := `(?:\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\})|['"])*`
+# Variable references, command substitutions and quotes that may come out empty in front of a
+# word: ${EMPTY}--insecure, $EMPTY-k, "${EMPTY}"-k, "$(true)"-k and `true`-k are bare flags once
+# the shell is done, and ${EMPTY}curl and "$(true)"curl are curl. Fail-closed: any reference or
+# substitution there counts as empty, so curl -o ${NAME}-k.tgz reads as -k.
+_empty_prefix := sprintf(`(?:\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\})|%s|['"])*`, [_substitution])
 
 # curl as a command word: at the start, after a separator, a path (/usr/bin/curl), a quote
 # (sh -c 'curl ...') or a backtick (\x60 is a backtick; rego raw strings cannot hold one), maybe

@@ -309,6 +309,61 @@ test_flag_starts_after_an_expansion if {
 	}
 }
 
+# A command substitution may come out empty too: `true`-k, "$(:)"-k and "$(true)-k" are a bare
+# -k once the shell is done, and "$(true)"curl is curl, also inside sh -c. A backtick one is cut
+# from its word by the word-by-word view, so a view with every substitution read as empty is
+# read as well.
+test_flag_starts_after_a_command_substitution if {
+	every c in [
+		"curl `true`-k https://x",
+		"curl `true` -k https://x",
+		"curl \"`true`\"-k https://x",
+		"curl \"$(:)\"-k https://x",
+		"curl \"$(true)-k\" https://x",
+		"curl $(true)-k https://x",
+		"\"$(true)\"curl -k https://x",
+		"`true`curl -k https://x",
+		"curl https://x `true`--insecure",
+		"curl https://x \"$(true)\"--proxy-insecure",
+		"sh -c 'curl `true`-k https://x'",
+		"sh -c 'curl \"$(:)\"-k https://x'",
+		"sh -c 'curl \"$(true)-k\" https://x'",
+		"sh -c '\"$(true)\"curl -k https://x'",
+		"sh -c \"curl \\\"\\$(printf '')\\\"-k https://x\"",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+	every argv in [
+		["sh", "-c", "curl `true`-k https://x"],
+		["sh", "-c", "curl \"$(:)\"-k https://x"],
+		["sh", "-c", "\"$(true)\"curl -k https://x"],
+		["sh", "-c", "curl \"`true`\"-k https://x"],
+
+		# Read like ["curl", "${EMPTY}-k"] (fail-closed), though no shell runs an exec-form one.
+		["curl", "`true`-k", "https://x"],
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _exec(argv)
+	}
+
+	# The empty prefix itself, at pattern level, on rebuilt words that keep the substitution (the
+	# view that reads substitutions as empty would catch these RUNs on its own).
+	every v in ["curl '$(:)-k' https://x", "curl '`true`-k' https://x", "'$(true)curl' -k https://x", "'$(a (b))curl' -k"] {
+		regex.match(_tls_bypass_patterns["curl -k"], v)
+	}
+	regex.match(_tls_bypass_patterns["--insecure"], "curl https://x '$(true)`true`--insecure'")
+
+	# A substitution elsewhere in an argument leaves it an argument, and one inside a quoted
+	# value leaves the value quoted.
+	every c in [
+		"curl -fsSL -H \"X-Flag: $(cat /tmp/v) -k\" https://x",
+		"curl -fsSL -H \"X-Flag: `cat /tmp/v`-k\" https://x",
+		"curl -fsSL https://x/$(uname -m)/a -o /tmp/a",
+		"X=`curl -fsSL -H 'X-Flag: -k' https://x`",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+}
+
 # The word-by-word RUN view sets operators apart, which hides the flag patterns' own end
 # anchors; they are checked here on text no view rebuilds (a RUN as written, an ENV value).
 test_flag_patterns_end_at_delimiters if {

@@ -57,6 +57,8 @@
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
 #     ending a flag without "$" fails transport-flag-end-expansions, and starting one (or the
 #     curl command name) only right after a separator fails transport-flag-start-expansions;
+#     not reading a RUN with its command substitutions as empty (no _dropped view) fails
+#     transport-flag-start-substitutions;
 #   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
 #     transport-add-forms, and taking an exec-form source as written fails
 #     transport-add-exec-quoting; not expanding its variables (no helpers.expand_word) fails
@@ -508,10 +510,31 @@ RUN ${EMPTY}curl -k -o /tmp/e https://example.com/e
 USER 1001
 EOF
 
+# A command substitution in front of a flag or of curl may come out empty as well. (Each RUN
+# gives a different excerpt: conftest reports a repeated message once.)
+run_case transport-flag-start-substitutions policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_tls_bypass]
+RUN curl `true`-k -o /tmp/a https://example.com/a
+# expect: [no_tls_bypass]
+RUN curl "$(:)"-fk -o /tmp/b https://example.com/b
+# expect: [no_tls_bypass]
+RUN curl "$(true)-sk" -o /tmp/c https://example.com/c
+# expect: [no_tls_bypass]
+RUN "$(true)"curl -Sk -o /tmp/d https://example.com/d
+# expect: [no_tls_bypass]
+RUN sh -c 'curl `true`-fSk -o /tmp/e https://example.com/e'
+# expect: [no_tls_bypass]
+RUN ["sh", "-c", "curl \"$(:)\"-fsk -o /tmp/f https://example.com/f"]
+USER 1001
+EOF
+
 run_case transport-flag-start-expansions-values policy-fixture <<'EOF'
 FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
 RUN curl -fsSL -o /tmp/${NAME}-linux.tgz https://example.com/a
 RUN curl -fsSL -H "X-Flag: ${V}-k" -o /tmp/b https://example.com/b
+RUN curl -fsSL -H "X-Flag: `cat /tmp/v`-k" -o /tmp/c https://example.com/$(uname -m)/c
+RUN X=`curl -fsSL -H 'X-Flag: -k' https://example.com/d`
 USER 1001
 EOF
 
