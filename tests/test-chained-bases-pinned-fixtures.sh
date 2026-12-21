@@ -21,11 +21,18 @@
 #   (m) a base.* value that YAML reads as multi-line: a plain scalar continued on a more-indented
 #       line ("version: 1.0" + "    unexpected" is "1.0 unexpected", not "1.0"), or a block
 #       scalar (| or >). The awk reader returned the first line, so an ARG tag 1.0 passed.
+#   (n) an `ARG BASE_CONTAINER=<default>` after the first FROM. It is stage-local: it cannot
+#       change FROM ${BASE_CONTAINER}, which only sees global ARGs, yet the check compared the
+#       LAST such line, so a stage-local copy of the right pin hid a wrong global one (n1), or
+#       stood in for a missing global default (n4). A bare `ARG BASE_CONTAINER` in a stage
+#       (re-importing the global) stays fine (n5).
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
 # letting a blank line end the value fails (m2); treating a comment line as a continuation
-# fails (m6); dropping the block-scalar check fails (m3), (m4).
+# fails (m6); dropping the block-scalar check fails (m3), (m4). Dropping the stage-local check
+# fails (n1)-(n4); matching FROM case-sensitively fails (n3); also counting a bare in-stage
+# `ARG BASE_CONTAINER` fails (n5).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -67,6 +74,9 @@ make_chained() {
     printf 'FROM ${BASE_CONTAINER}\n'
   } > "$dir/Containerfile"
 }
+
+# make_cf <name>: a Containerfile from stdin (written verbatim).
+make_cf() { mkdir -p "$SANDBOX/images/$1"; cat > "$SANDBOX/images/$1/Containerfile"; }
 
 # make_yaml <name>: image.yaml from stdin (written verbatim).
 make_yaml() { mkdir -p "$SANDBOX/images/$1"; cat > "$SANDBOX/images/$1/image.yaml"; }
@@ -438,6 +448,76 @@ EOF
 run_check
 expect "(m6) indented comment and a nested sibling mapping are not continuations" 0 \
   "PASS: images/m-ok/Containerfile"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (n) ARG BASE_CONTAINER=<default> after the first FROM -> exit 1; bare in-stage ARG -> exit 0 ==="
+reset_images
+# The global (effective) pin names the wrong parent; a stage-local copy of the right one follows.
+make_cf n-mask <<EOF
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/wrong-parent:1.0@${D1}
+FROM \${BASE_CONTAINER}
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/p:1.0@${D2}
+RUN true
+EOF
+std_yaml n-mask ghcr.io nq-rdl/p 1.0
+run_check
+expect "(n1) stage-local default hides a wrong global pin" 1 "FAIL: images/n-mask/Containerfile" \
+  "after the first FROM"
+reset_images
+# Matching global pin; a stage-local default in a later stage (it must not be compared instead).
+make_cf n-later <<EOF
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/p:1.0@${D1}
+FROM \${BASE_CONTAINER} AS build
+RUN true
+FROM \${BASE_CONTAINER} AS final
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/other:2.0@${D2}
+EOF
+std_yaml n-later ghcr.io nq-rdl/p 1.0
+run_check
+expect "(n2) stage-local default in a later stage" 1 "FAIL: images/n-later/Containerfile" \
+  "after the first FROM"
+reset_images
+# Docker instructions are case-insensitive: a lowercase `from` is the first FROM too.
+make_cf n-lower <<EOF
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/wrong-parent:1.0@${D1}
+from \${BASE_CONTAINER}
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/p:1.0@${D2}
+EOF
+std_yaml n-lower ghcr.io nq-rdl/p 1.0
+run_check
+expect "(n3) lowercase first FROM" 1 "FAIL: images/n-lower/Containerfile" "after the first FROM"
+reset_images
+# No global default at all (FROM gets an empty base); only a stage-local one.
+make_cf n-noglobal <<EOF
+ARG BASE_CONTAINER
+FROM \${BASE_CONTAINER}
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/p:1.0@${D1}
+EOF
+std_yaml n-noglobal ghcr.io nq-rdl/p 1.0
+run_check
+expect "(n4) only a stage-local default" 1 "FAIL: images/n-noglobal/Containerfile" "after the first FROM"
+reset_images
+# jamovi-ubi9 shape: several FROM \${BASE_CONTAINER} stages, bare in-stage ARGs, a commented-out
+# old pin and other ARG defaults inside stages.
+make_cf n-bare <<EOF
+# syntax=docker/dockerfile:1.7
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/p:1.0@${D1}
+ARG OTHER_VERSION=1.2.3
+FROM \${BASE_CONTAINER} AS source
+ARG BASE_CONTAINER
+ARG OTHER_VERSION
+# ARG BASE_CONTAINER=ghcr.io/nq-rdl/old-parent:0.1@${D2}
+RUN true
+FROM \${BASE_CONTAINER} AS server
+ARG BASE_CONTAINER
+ARG R_VERSION=4.5.0
+FROM source AS compiler
+FROM \${BASE_CONTAINER} AS final
+EOF
+std_yaml n-bare ghcr.io nq-rdl/p 1.0
+run_check
+expect "(n5) bare in-stage ARG BASE_CONTAINER across several stages" 0 "PASS: images/n-bare/Containerfile"
 
 # ---------------------------------------------------------------------------
 echo ""

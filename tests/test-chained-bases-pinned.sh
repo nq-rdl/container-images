@@ -2,7 +2,14 @@
 # Asserts every `ARG BASE_CONTAINER=` default in images/*/Containerfile (offline, no network):
 #   1. is a digest-pinned repo-internal base: ghcr.io/nq-rdl/<name>:<tag>@sha256:<64-hex>, and
 #   2. names the parent the sibling image.yaml declares: the ARG registry, repository and tag
-#      equal image.yaml base.registry, base.repository and base.version.
+#      equal image.yaml base.registry, base.repository and base.version, and
+#   3. is global: no `ARG BASE_CONTAINER=<default>` follows the first FROM. FROM ${BASE_CONTAINER}
+#      only sees global ARGs (before the first FROM); a default set inside a stage is stage-local
+#      and cannot change it. This check, tests/test-chained-bases-reachable.sh and
+#      scripts/repin-chained-base.sh all read the LAST `ARG BASE_CONTAINER=` line, so a
+#      stage-local default would be checked and repinned in place of the real pin. With (3),
+#      the last line is the last global default. A bare `ARG BASE_CONTAINER` (no `=`) in a stage
+#      re-imports the global and is fine.
 # (1) restores the digest-pin guarantee that test-base-images-pinned.sh drops for the
 # `FROM ${BASE_CONTAINER}` stage-ref form used by chained images. (2) catches a wrong-but-
 # reachable pin (e.g. minimal-notebook pointing at scipy-notebook's digest) or a typo'd tag,
@@ -74,9 +81,23 @@ shopt -s nullglob
 for cf in images/*/Containerfile; do
   # Only Containerfiles that actually chain (declare ARG BASE_CONTAINER) are in scope.
   grep -qE '^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER' "$cf" || continue
-  # Extract the default value of the LAST `ARG BASE_CONTAINER=...` line.
+  # (3) No `ARG BASE_CONTAINER=<default>` after the first FROM. FROM is matched
+  # case-insensitively, as Docker reads instructions; that can only move the first FROM up,
+  # i.e. fail more.
+  first_from=$(awk 'toupper($0) ~ /^[[:space:]]*FROM[[:space:]]/ { print NR; exit }' "$cf")
+  if [ -n "$first_from" ]; then
+    stage_local=$(awk -v n="$first_from" '
+      NR > n && /^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER=/ { printf "%s%d", sep, NR; sep = ", " }' "$cf")
+    if [ -n "$stage_local" ]; then
+      fail "$cf: ARG BASE_CONTAINER=<default> after the first FROM (line ${stage_local}) is stage-local: it cannot change FROM \${BASE_CONTAINER}, yet the pin tooling reads the last such line. Set the default once before the first FROM; in a stage use a bare 'ARG BASE_CONTAINER'"
+      continue
+    fi
+  fi
+  # Extract the default value of the LAST global `ARG BASE_CONTAINER=...` line (before the
+  # first FROM; after (3), the same line as the last one in the file).
   # Extraction kept in sync with tests/test-chained-bases-reachable.sh (incl. trailing-ws strip).
-  val=$(grep -E '^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER=' "$cf" | tail -1 \
+  val=$(awk -v n="${first_from:-0}" 'n == 0 || NR < n' "$cf" \
+        | grep -E '^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER=' | tail -1 \
         | sed -E 's/^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER=//; s/[[:space:]]+#.*$//; s/[[:space:]]*$//' || true)
   if [ -z "$val" ]; then
     fail "$cf: ARG BASE_CONTAINER has no digest-pinned default"; continue
@@ -129,7 +150,7 @@ done
 
 echo ""
 if [ "$FAILURES" -gt 0 ]; then
-  echo "${FAILURES} chained base problem(s): not digest-pinned, or not matching image.yaml base.*"; exit 1
+  echo "${FAILURES} chained base problem(s): not digest-pinned, not global, or not matching image.yaml base.*"; exit 1
 else
   echo "All chained bases are digest-pinned and match image.yaml base.* (or none present)"; exit 0
 fi
