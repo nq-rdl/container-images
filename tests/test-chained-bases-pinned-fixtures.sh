@@ -104,16 +104,32 @@
 # second leading --- (s14), a final ':' in a plain value (v11), a plain line at its key's own
 # column read as a continuation (v12), and a '#' with no space before it read as a comment (o17).
 # An operator-generated sweep then mutated read_base as it was before the (w) and (x) rules: each
-# relational and logical operator, numeric constant, regex anchor, quantifier and alternative,
-# condition operand and statement (658 mutants). 93 passed the suite. 40 of those are equivalent:
-# they cannot change what read_base prints or whether it fails (a -1 "unset" marker made -2, exit 2
-# made 1 or 3, a ^ or $ dropped where the match is anchored anyway or the subject is one character,
-# substr(s, 0, n), which all five awks read as substr(s, 1, n), a statement whose effect is reset or
-# never read). (x4), (x5) catch 3. Each of the other 50 now fails a (y) case: 26 passed a file
-# PyYAML rejects or reads with no top-level base (y1)-(y17), 3 relaxed a fail-closed rule
-# (y18)-(y20), 6 changed only the message (y21)-(y26), and 15 FAILed a file PyYAML loads (y27). The
-# same sweep of the (w) and (x) rules and the lines between them (90 mutants) left 7: a "+" sign in
-# (w5) and a0x_ in (w7) catch 2, and 5 are equivalent.
+# relational and logical operator, numeric constant in the awk code, regex anchor, + or *
+# quantifier and alternative, condition operand and statement (658 mutants). It left bracket
+# expressions, numbers inside a regex and ? quantifiers alone. 93 passed the suite. 40 of those are
+# equivalent: they cannot change what read_base prints or whether it fails (a -1 "unset" marker
+# made -2, exit 2 made 1 or 3, a ^ or $ dropped where the match is anchored anyway or the subject
+# is one character, substr(s, 0, n), which all five awks read as substr(s, 1, n), a statement whose
+# effect is reset or never read). (x4), (x5) catch 3. Each of the other 50 now fails a (y) case: 26
+# passed a file PyYAML rejects or reads with no top-level base (y1)-(y17), 3 relaxed a fail-closed
+# rule (y18)-(y20), 6 changed only the message (y21)-(y26), and 15 FAILed a file PyYAML loads
+# (y27). The same sweep of the (w) and (x) rules and the lines between them (90 mutants) left 7: a
+# "+" sign in (w5) and a0x_ in (w7) catch 2, and 5 are equivalent.
+# Review then mutated read_base with a second generator (976 mutants) that also changes each number
+# inside a regex by +1 or -1 or to 0 (the bounds of digit classes and octal byte ranges), and drops
+# each element of a bracket expression and each ? quantifier. It ran 780 (it left out those that
+# change only a message, and some on the UTF-8 line), and 169 passed the suite. 58 of those made the
+# check pass a file PyYAML rejects, each through a bracket bound in the date (12), 4300-digit (11),
+# control-character (18) or UTF-8 (17) rule; 6 relaxed the fail-closed surrogate rule; and 8
+# hand-written mutants of the same ranges passed too. The (z) cases test those rules at the ends of
+# their ranges: each of the 72 passed the suite before (z) and fails (z1)-(z5) now. All 976 and the
+# 8 were then run against the suite with (z1)-(z6): 2 that review had not run passed it, though each
+# passes a file PyYAML rejects (an ASCII byte after \355). (z4) now has \355A\200, which both fail.
+# 144 of the 984 still pass the suite: 97 change only the text or exit code of a FAIL (a number in a
+# message, the bytes show() masks, exit 1 or 3 for 2), and 47 are equivalent (as above, or comment
+# text). On 2753 files (the fixture inputs, review's 43 killing files and 1 in 100 of its fuzz
+# files), none of the 144 passes a file the check FAILs, FAILs a file it passes, or prints other
+# values.
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -139,6 +155,8 @@
 #   (w7) near misses of the (w) rules that PyYAML loads                  -> exit 0
 #   (x6) a 1024-character key and 100 nested blocks                     -> exit 0
 #   (y1)-(y27) rules the operator mutation sweep found unpinned (above)  -> exit 1; (y27) exit 0
+#   (z1)-(z5) the ends of the bracket ranges review's sweep found unpinned (above) -> exit 1
+#   (z6) the inner end of each of those ranges, which PyYAML loads       -> exit 0
 # (a) now quotes a-sq's base.version, which the quoting rule requires.
 set -euo pipefail
 
@@ -1530,6 +1548,84 @@ yaml_case "(y26) a multi-line base value, then a repeated key" y-multi 1.0 1 \
   printf '%s\n' 'base: #' '  registry: ghcr.io #' '  repository: nq-rdl/p   ' '  version: "1.0"' 'tags:' '  - "1.0"'
 } > "$IN"
 yaml_case "(y27) near misses of the rules above" y-ok 1.0 0 "PASS: images/y-ok/Containerfile" < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (z) the ends of the ranges in read_base's bracket expressions -> exit 1 ==="
+# A second mutation sweep also changed the bounds inside bracket expressions: the digit classes of
+# the date and 4300-digit rules, and the octal byte ranges of the control-character and UTF-8
+# rules. 60 of its mutants passed the suite, and each made the check pass a file PyYAML rejects
+# (see the header). Each case below tests one rule at the ends of its ranges, and fails against
+# those mutants; (z5) and (z6) pin the surrogate rule's hex forms and the inner end of each range.
+# byte_case <label> <name> <message> <printf escape>...: like value_case, for bytes. Line 8 of each
+# image, a comment after the base: block, holds the bytes one escape stands for; printf makes them
+# from the escape text, so no raw byte goes through the shell.
+byte_case() {
+  local label="$1" name="$2" msg="$3" i=0 e
+  local -a want
+  shift 3; want=()
+  reset_images
+  for e in "$@"; do
+    i=$((i + 1))
+    make_chained "$name$i" "ghcr.io/nq-rdl/p:1.0@${D1}"
+    # shellcheck disable=SC2059  # the escape is part of the format, by design
+    { printf 'name: %s%s\n' "$name" "$i"; good_tail; printf "# $e\\n"; } > "$IN"
+    make_yaml "$name$i" < "$IN"
+    want+=("images/$name$i/image.yaml has unsupported YAML: line 8")
+  done
+  run_check
+  expect "$label" 1 "${want[@]}"
+  if [ "$(grep -cF -- "$msg" <<<"$OUTPUT")" -ne "$i" ]; then
+    fail_case "$label: not every image FAILs with '$msg'"
+  else
+    pass_case "$label: every image FAILs with '$msg'"
+  fi
+}
+# PyYAML raises ValueError on each: no February 30 in 1999 or 9999, no September 31, October 32 or
+# February 29 in 2026, no hour 25. A one-digit month or day makes a date only with a time after it.
+value_case "(z1) invalid dates with a 9 or a 0 in each digit, and a lower-case t" z-date '%s' \
+  "starts with a date (YYYY-M-D)" '1999-02-30' '9999-02-30' '2026-9-31 1:00:00' '2026-10-32' \
+  '2026-09-31' '2026-02-9 25:00:00' '2026-02-29' '2026-01-01t25:00:00'
+# Every digit counts towards the 4300 (0 and 9 too, not only the 1 of (w5)), and a sexagesimal part
+# is :0 to :59, with one digit or two. Python's int() raises ValueError on each.
+z4300=$(printf '%s' "$d4300" | tr 1 0)
+n4301=$(printf '%s' "${d4300}1" | tr 1 9)
+value_case "(z2) 4301-digit integers of 0s or 9s, and each end of a sexagesimal part" z-int '%s' \
+  "has a plain integer of more than 4300 digits" "1$z4300" "$n4301" "${d4300}1:05" "${d4300}1:50" \
+  "${d4300}1:59" "${d4300}1:5"
+# PyYAML rejects each (special characters are not allowed): U+0001, U+0008, VT (U+000B), U+000E,
+# U+001F, DEL, U+0080, U+009F and U+FFFF. (u2)-(u4) test only FF, U+0092 and U+FFFE.
+byte_case "(z3) control characters at each end of each byte range" z-ctl \
+  "has a control or other non-printable character" \
+  '\001' '\010' '\013' '\016' '\037' '\177' '\302\200' '\302\237' '\357\277\277'
+# PyYAML cannot decode any of these (ReaderError): a lone continuation byte, an overlong form (C1 BF,
+# E0 9F BF, F0 8F BF BF), a lead byte before another lead or the line end, a surrogate (ED A0 80),
+# a code point above 10FFFF (F4 90 80 80, F5 80 80 80), and each form of 2 to 4 bytes with an
+# ASCII byte in place of each continuation byte. (u5) tests only FF.
+byte_case "(z4) invalid UTF-8 at the edges of each sequence form" z-utf8 "is not valid UTF-8" \
+  '\200' '\277' '\301\277' '\302\300' '\342\200' '\302A' '\340\237\277' '\340A\200' '\340\240A' \
+  '\341A\200' '\341\200A' '\355\240\200' '\355A\200' '\355\200A' '\360\217\277\277' '\360A\200\200' \
+  '\360\220A\200' '\360\220\200A' '\361A\200\200' '\361\200A\200' '\361\200\200A' '\364A\200\200' \
+  '\364\200A\200' '\364\200\200A' '\364\220\200\200' '\365\200\200\200'
+# Surrogate escapes in the forms (p12) leaves out: \u with D9 or an upper-case DA-DF, \U with a
+# lower-case d, D8, D9 or a lower-case da-df (fail-closed, as (p12)).
+esc_case "(z5) surrogate escapes in each hex form (fail-closed)" '\uD9FF' '\uDA00' '\udBff' \
+  '\U0000D800' '\U0000d9FF' '\U0000Dbff'
+# Guard: the inner end of these ranges, and of the key and --- rules, which PyYAML loads: keys with
+# upper case, _ . - and digits; two spaces before the comment after ---; \U with an upper- and a
+# lower-case hex digit in its range part; a 4300-digit integer with a sexagesimal part (only the
+# first part counts) and a :60 part (not an integer to YAML 1.1, so a string); and UTF-8 at the
+# lowest and highest byte of each sequence form (U+00A0, U+00C0, U+07FF, U+0800, U+0FFF, U+1000,
+# U+CFFF, U+D7FF, U+E000, U+FFBF, U+FFFD, U+10000, U+3FFFF, U+40000, U+FFFFF, U+100000, U+10FFFF).
+{
+  printf '%s\n' '---  # c' 'name: z-ok' 'Key: x' '_k: x' 'kEy: x' 'k.v: x' 'k-1: x' '9k: x'
+  printf '%s\n' 'esc: "\U000F0000\U000f0000"' "n1: ${d4300}:30" "n2: ${d4300}1:60"
+  printf 'text: \302\240 \303\200 \337\277 \340\240\200 \340\277\277 \341\200\200 \354\277\277'
+  printf ' \355\237\277 \356\200\200 \357\276\277 \357\277\275 \360\220\200\200 \360\277\277\277'
+  printf ' \361\200\200\200 \363\277\277\277 \364\200\200\200 \364\217\277\277\n'
+  good_tail
+} > "$IN"
+yaml_case "(z6) the inner end of each range, which PyYAML loads" z-ok 1.0 0 "PASS: images/z-ok/Containerfile" < "$IN"
 
 # ---------------------------------------------------------------------------
 echo ""
