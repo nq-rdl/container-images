@@ -5,6 +5,9 @@
 # .github/workflows/ into a temporary sandbox, breaks one thing, runs the REAL check from the
 # sandbox root and asserts the exit code plus a message substring. Case (a) is the unmodified
 # copy, so it also fails if the committed files drift apart. No network, no crane, no git.
+# Cases (o) cover check (7): validate-base-pins.yml, which runs the check, must trigger on every
+# workflow change (and on the check's other inputs), or a PR changing only another workflow
+# would skip it.
 #
 # The check is new code, so these cases guard its own grep/sed logic against silent false
 # passes. Mutation evidence (temp copies of the check, not committed): dropping the workflow
@@ -12,7 +15,8 @@
 # requiring an ARM64 pin fails (h); dropping the URL check fails (k1); also reading the
 # action's comment lines fails (g2, k2); matching the bare words "crane version" (which the
 # header and an ::error:: message contain) instead of the $(crane version) call, or dropping
-# that check, fails (m).
+# that check, fails (m). For check (7): also counting paths-ignore: items fails (o4); ignoring
+# which event a paths: list belongs to fails (o1)-(o4); reading commented-out items fails (o3).
 #
 # Portable to macOS's bash 3.2 and BSD userland as well as GNU/Linux CI: fixtures are edited
 # with `perl -pi -e` (see edit below), never GNU-only `sed -i`, `0,/re/` or `\U`.
@@ -108,7 +112,9 @@ reset_tree
 run_check
 expect "(a) real tree" 0 "CRANE_VERSION ${lock_v} == pixi.lock crane ${lock_v}" \
   "PASS: .github/workflows/validate-base-pins.yml: runs crane via ./.github/actions/setup-crane" \
-  "PASS: .github/workflows/base-drift.yml: runs crane via ./.github/actions/setup-crane"
+  "PASS: .github/workflows/base-drift.yml: runs crane via ./.github/actions/setup-crane" \
+  "PASS: .github/workflows/validate-base-pins.yml: on.pull_request.paths includes every input of this check" \
+  "PASS: .github/workflows/validate-base-pins.yml: on.push.paths includes every input of this check"
 
 echo ""
 echo "=== (b) action CRANE_VERSION != pixi.lock -> exit 1 ==="
@@ -252,6 +258,47 @@ reset_tree
 edit "$ACTION" 's/[[:space:]]--max-time[[:space:]]+[0-9]+//'
 run_check
 expect "(n2) curl without --max-time" 1 "download attempt is not time-bounded (curl --max-time)"
+
+echo ""
+echo "=== (o) validate-base-pins.yml must run on every workflow change -> exit 1 if not ==="
+VBP="$WF/validate-base-pins.yml"
+# A '.github/workflows/**' list item, any quoting; perl reads it as $ENV{WF_ITEM}.
+export WF_ITEM='^[[:space:]]*-[[:space:]]*["\x27]?\.github/workflows/\*\*["\x27]?[[:space:]]*$'
+reset_tree
+# The first such item is on.pull_request's, the second on.push's.
+edit "$VBP" '$_ = "" if /$ENV{WF_ITEM}/ && ++$n == 1'
+run_check
+expect "(o1) pull_request paths without .github/workflows/**" 1 \
+  "validate-base-pins.yml: on.pull_request.paths lacks '.github/workflows/**'"
+if grep -q "on.push.paths lacks" <<<"$OUTPUT"; then fail_case "(o1) on.push.paths wrongly reported"; fi
+reset_tree
+edit "$VBP" '$_ = "" if /$ENV{WF_ITEM}/ && ++$n == 2'
+run_check
+expect "(o2) push paths without .github/workflows/**" 1 \
+  "validate-base-pins.yml: on.push.paths lacks '.github/workflows/**'"
+reset_tree
+# Commented out: a comment must not count as a filter.
+edit "$VBP" 's/-/# -/ if /$ENV{WF_ITEM}/ && ++$n == 1'
+run_check
+expect "(o3) .github/workflows/** only in a comment" 1 \
+  "validate-base-pins.yml: on.pull_request.paths lacks '.github/workflows/**'"
+reset_tree
+# Only paths: counts: under paths-ignore: the same globs mean the opposite.
+edit "$VBP" 's/paths:/paths-ignore:/ if /^[[:space:]]*paths:/ && ++$n == 2'
+run_check
+expect "(o4) push filter is paths-ignore:" 1 "validate-base-pins.yml: on.push.paths lacks '.github/workflows/**'" \
+  "validate-base-pins.yml: on.push.paths lacks 'pixi.lock'"
+reset_tree
+# A double-quoted item with a trailing comment is still recognised.
+edit "$VBP" 's/[\x27"].*/".github\/workflows\/**"  # every workflow/ if /$ENV{WF_ITEM}/ && ++$n == 1'
+grep -qF '".github/workflows/**"  # every workflow' "$VBP" || fail_case "(o5) fixture setup: item not rewritten"
+run_check
+expect "(o5) double-quoted item with a comment" 0 \
+  "PASS: .github/workflows/validate-base-pins.yml: on.pull_request.paths includes every input of this check"
+reset_tree
+rm -f "$VBP"
+run_check
+expect "(o6) validate-base-pins.yml missing" 1 ".github/workflows/validate-base-pins.yml missing"
 
 echo ""
 echo "=================================================================="

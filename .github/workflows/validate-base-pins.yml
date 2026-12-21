@@ -1,5 +1,8 @@
 name: Validate Base Pins
 
+# '.github/workflows/**', not just this file and base-drift.yml: tests/test-crane-version-sync.sh
+# (below) scans every workflow, so a PR changing only another workflow must still run it. That
+# script also asserts these filters include each of its inputs.
 on:
   pull_request:
     paths:
@@ -9,8 +12,7 @@ on:
       - 'pyproject.toml'
       - 'pixi.lock'
       - '.github/actions/setup-crane/**'
-      - '.github/workflows/validate-base-pins.yml'
-      - '.github/workflows/base-drift.yml'
+      - '.github/workflows/**'
   push:
     branches: [main]
     paths:
@@ -20,8 +22,7 @@ on:
       - 'pyproject.toml'
       - 'pixi.lock'
       - '.github/actions/setup-crane/**'
-      - '.github/workflows/validate-base-pins.yml'
-      - '.github/workflows/base-drift.yml'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
