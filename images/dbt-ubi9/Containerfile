@@ -69,6 +69,8 @@ ENV PATH="/opt/dbt/bin:${PATH}"
 USER 1001
 WORKDIR /home/dbt
 
+# Shell form is deliberate: `|| exit 1` maps any failure to Docker's "unhealthy" code.
+# hadolint ignore=DL3025
 HEALTHCHECK CMD dbt --version || exit 1
 
 ENTRYPOINT ["dbt"]
