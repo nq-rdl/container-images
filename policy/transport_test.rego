@@ -216,6 +216,21 @@ test_flag_ends_at_shell_delimiters if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x --insecure; true")
 }
 
+# The word-by-word RUN view sets operators apart, which hides the flag patterns' own end
+# anchors; they are checked here on text no view rebuilds (a RUN as written, an ENV value).
+test_flag_patterns_end_at_delimiters if {
+	every t in ["--insecure; true", "--insecure&& true", "--insecure|x", "--insecure'", "--insecure\"", "--insecure)", "--insecure`", "--insecure>/dev/null", "--insecure=t;"] {
+		regex.match(_tls_bypass_patterns["--insecure"], sprintf("curl x %s", [t]))
+	}
+	every t in ["--insecure-skip-tls-verify; true", "--insecure-skip-tls-verify&&", "--insecure-skip-tls-verify'", "--insecure-skip-tls-verify=1)"] {
+		regex.match(_tls_bypass_patterns["kubectl/helm --insecure-skip-tls-verify"], sprintf("kubectl %s", [t]))
+	}
+	every t in ["--insecure-skip-tls-verify=false; true", "--insecure-skip-tls-verify=false'", "--insecure-skip-tls-verify-x"] {
+		not regex.match(_tls_bypass_patterns["kubectl/helm --insecure-skip-tls-verify"], sprintf("kubectl %s", [t]))
+	}
+	not regex.match(_tls_bypass_patterns["--insecure"], "curl x --insecure-skip-tls-verify")
+}
+
 # Commands that REMOVE a bypass are hardening, not a bypass: only the forms that turn one on
 # count. git turns verification off when GIT_SSL_NO_VERIFY is set at all, whatever its value.
 test_allows_commands_that_remove_a_bypass if {

@@ -29,7 +29,7 @@
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
 #     transport-quoted-options and transport-delimiters;
-#   - ending --insecure at whitespace only fails transport-delimiters (the ENV line);
+#   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
 #   - testing the ADD source as written (no helpers.shell_word or helpers.expand_word) fails
 #     transport-add-forms and transport-add-variables;
 #   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone fails
