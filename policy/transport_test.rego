@@ -216,6 +216,58 @@ test_flag_ends_at_shell_delimiters if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x --insecure; true")
 }
 
+# Commands that REMOVE a bypass are hardening, not a bypass: only the forms that turn one on
+# count. git turns verification off when GIT_SSL_NO_VERIFY is set at all, whatever its value.
+test_allows_commands_that_remove_a_bypass if {
+	every c in [
+		"pip config unset global.trusted-host",
+		"pip config --global unset global.trusted-host && pip install foo",
+		"pip config unset global.trusted-host; pip install foo",
+		"unset PIP_TRUSTED_HOST",
+		"unset PIP_TRUSTED_HOST UV_INSECURE_HOST && pip install foo",
+		"env -u PIP_TRUSTED_HOST pip install foo",
+		"PIP_TRUSTED_HOST= pip install foo",
+		"PIP_TRUSTED_HOST=\"\" pip install foo",
+		"test -z \"$PIP_TRUSTED_HOST\"",
+		"unset GIT_SSL_NO_VERIFY",
+		"env -u GIT_SSL_NO_VERIFY git clone https://x",
+		"git config --global --unset http.sslVerify",
+		"unset PIXI_TLS_NO_VERIFY",
+		"pixi config unset tls-no-verify",
+		"PIXI_TLS_NO_VERIFY=false pixi install",
+		"pixi config set tls-no-verify false",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _exec(["pip", "config", "unset", "global.trusted-host"])
+	count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _env("PIP_TRUSTED_HOST", "\"\"")
+	count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _env("PIXI_TLS_NO_VERIFY", "false")
+}
+
+test_denies_commands_that_enable_a_bypass if {
+	every c in [
+		"pip install --trusted-host=pypi.org foo",
+		"pip config --user set install.trusted-host \"pypi.org files.pythonhosted.org\"",
+		"export PIP_TRUSTED_HOST=pypi.org",
+		"printf '[global]\\ntrusted-host = pypi.org\\n' > /etc/pip.conf",
+		"echo 'allow-insecure-host = [\"pypi.org\"]' >> /etc/uv/uv.toml",
+		"UV_INSECURE_HOST=pypi.org uv pip install foo",
+		"export GIT_SSL_NO_VERIFY=true",
+		"GIT_SSL_NO_VERIFY=0 git clone https://x",
+		"GIT_SSL_NO_VERIFY= git clone https://x",
+		"PIXI_TLS_NO_VERIFY=true pixi install",
+		"pixi config set tls-no-verify true",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("GIT_SSL_NO_VERIFY", "0")
+
+	# A bare ARG declares a --build-arg that turns the bypass on.
+	every v in ["GIT_SSL_NO_VERIFY", "PIP_TRUSTED_HOST", "UV_INSECURE_HOST", "PIXI_TLS_NO_VERIFY"] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg(v)
+	}
+}
+
 test_tls_bypass_message if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -fsSLk` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl -fsSLk https://x -o /tmp/a")
 

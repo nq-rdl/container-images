@@ -32,6 +32,8 @@
 #   - ending --insecure at whitespace only fails transport-delimiters (the ENV line);
 #   - testing the ADD source as written (no helpers.shell_word or helpers.expand_word) fails
 #     transport-add-forms and transport-add-variables;
+#   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone fails
+#     transport-hardening-commands;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -391,6 +393,32 @@ ARG SRC=files/c.tgz
 ADD \${SRC} /tmp/
 ADD files/app-\${UNSET_VERSION}.tgz /tmp/
 ADD --checksum=sha256:${SUM} \${ARCHIVE_URL} /tmp/
+USER 1001
+EOF
+
+# Commands that remove a bypass are not one; the forms that turn one on still are.
+run_case transport-hardening-commands policy-fixture <<EOF
+FROM ${UBI}
+RUN pip config unset global.trusted-host && unset PIP_TRUSTED_HOST UV_INSECURE_HOST GIT_SSL_NO_VERIFY PIXI_TLS_NO_VERIFY
+RUN env -u GIT_SSL_NO_VERIFY git config --global --unset http.sslVerify || true
+RUN PIXI_TLS_NO_VERIFY=false pixi config set tls-no-verify false
+USER 1001
+EOF
+
+run_case transport-enabling-forms policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_tls_bypass]
+RUN pip config --user set global.trusted-host pypi.org
+# expect: [no_tls_bypass]
+RUN export PIP_TRUSTED_HOST=pypi.org && pip install tar
+# expect: [no_tls_bypass]
+RUN GIT_SSL_NO_VERIFY=0 git clone https://example.com/r.git /tmp/r
+# expect: [no_tls_bypass]
+RUN printf '[global]\\ntrusted-host = files.example.com\\n' > /etc/pip.conf
+# expect: [no_tls_bypass]
+RUN pixi config set tls-no-verify true
+# expect: [no_tls_bypass]
+ARG GIT_SSL_NO_VERIFY
 USER 1001
 EOF
 

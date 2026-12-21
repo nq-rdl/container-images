@@ -44,9 +44,9 @@ _fetch_items contains [label, [instr, 0], _run_views(instr), _run_views(instr)[_
 }
 
 # ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form). An ENV
-# value or ARG default is a shell word to BuildKit, so it is also read with its quotes removed
-# (ENV CURL_FLAGS="--insecure" holds --insecure).
-_fetch_items contains [label, [instr, j], [text, sprintf("%s=%s", [name, helpers.shell_word(value)])], text] if {
+# value or ARG default is a shell word to BuildKit, so it is read with its quotes removed
+# (ENV CURL_FLAGS="--insecure" holds --insecure) and, for the excerpt's sake second, as written.
+_fetch_items contains [label, [instr, j], [sprintf("%s=%s", [name, helpers.shell_word(value)]), text], text] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
@@ -55,7 +55,7 @@ _fetch_items contains [label, [instr, j], [text, sprintf("%s=%s", [name, helpers
 	text := sprintf("%s=%s", [name, value])
 }
 
-_fetch_items contains [label, [instr, v], [v, helpers.shell_word(v)], v] if {
+_fetch_items contains [label, [instr, v], [helpers.shell_word(v), v], v] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
@@ -121,8 +121,8 @@ _shell_quote(w) := concat("", ["'", replace(w, "'", `'\''`), "'"]) if not regex.
 # The first match of pattern across views (views in order, matches in order), for the message,
 # without the leading separator the pattern anchors on (whitespace, ; & | ( . / = a quote or
 # backtick, or a literal \n inside a printf string) or the delimiter a flag pattern ends on.
-_first_hit(pattern, views) := hits[0] if {
-	hits := [_excerpt(m) | some v in views; some m in regex.find_n(pattern, v, -1)]
+_first_hit(name, pattern, views) := hits[0] if {
+	hits := [_excerpt(m) | some v in views; some m in regex.find_n(pattern, v, -1); not _off_value(name, m)]
 	count(hits) > 0
 }
 
@@ -151,19 +151,61 @@ _tls_bypass_patterns := {
 	"curl -k": sprintf(`%s-[%s]*k`, [_curl_command, _curl_noarg_short]),
 	"--insecure": sprintf(`%s--(?:proxy-|doh-)?insecure(?:=(?i:true|t|1))?%s`, [_flag_start, _flag_end]),
 	"wget certificate check off": `--no-check-certificate|(?i)check_certificate\s*=\s*off\b`,
-	"pip/uv trusted or insecure host": `(?i)trusted[-_]host|UV_INSECURE_HOST|allow[-_]insecure[-_]host`,
+	"pip/uv trusted or insecure host": _trusted_host_pattern,
 	"sslverify off": `(?i)(?:^|[^A-Za-z0-9_]|\\n)sslverify\s*=\s*["']?(?:0|false|no|off)\b`,
-	"git TLS verification off": `(?i)GIT_SSL_NO_VERIFY|http\.(?:[^\s=]+\.)?sslverify\s+["']?(?:0|false|no|off)\b`,
+	"git TLS verification off": _git_no_verify_pattern,
 	"NODE_TLS_REJECT_UNAUTHORIZED=0": `NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0\b`,
 	"npm/yarn strict-ssl off": `(?i)strict[-_]?ssl(?:\s*=\s*|\s+)["']?(?:false|0)\b|--no-strict-ssl\b`,
 	"PYTHONHTTPSVERIFY=0": `PYTHONHTTPSVERIFY\s*=\s*["']?0\b`,
 	"conda ssl_verify off": `(?i)ssl_verify(?:\s*[=:]\s*|\s+)["']?(?:false|0|no)\b`,
-	"pixi tls-no-verify": `(?i)tls[-_]no[-_]verify`,
+	"pixi tls-no-verify": _pixi_no_verify_pattern,
 	"aws --no-verify-ssl": `--no-verify-ssl\b`,
 	"kubectl/helm --insecure-skip-tls-verify": sprintf(`--insecure-skip-tls-verify(?:=(?i:true|t|1))?%s`, [_flag_end]),
 	"podman/skopeo/buildah tls-verify off": `--(?:src-|dest-)?tls-verify(?:=|\s+)(?:false|0)\b`,
 	"ssh StrictHostKeyChecking=no": `(?i)StrictHostKeyChecking(?:\s*=\s*|\s+)["']?no\b`,
 }
+
+# Settings that are only a bypass when they are switched ON. Matching the bare name would also
+# deny the commands that remove one (pip config unset global.trusted-host, unset
+# GIT_SSL_NO_VERIFY), so these patterns match the forms that set a value:
+#
+#   - an option or config key followed by a value (--trusted-host <h>, --trusted-host=<h>,
+#     pip config set global.trusted-host <h>, trusted-host = <h> written to pip.conf,
+#     allow-insecure-host = ["<h>"] in uv.toml, pixi config set tls-no-verify true);
+#   - an assignment of a non-empty value to the environment variable (PIP_TRUSTED_HOST=<h>,
+#     export UV_INSECURE_HOST=<h>, ENV PIXI_TLS_NO_VERIFY=true);
+#   - a bare ARG of the variable, which only exists to let a --build-arg switch it on.
+#
+# git skips verification when GIT_SSL_NO_VERIFY is set at all (it tests getenv(), not the
+# value), so any assignment counts, even GIT_SSL_NO_VERIFY=0 or an empty one. pixi reads its
+# setting as a boolean, so an explicit off value (false, 0, no, off) is not a bypass
+# (_off_value). A value is a run of characters up to whitespace, a quote, a shell operator or
+# a backslash; an empty one ("" or nothing) is no host and no bypass. An assignment has no
+# space around its = (PIP_TRUSTED_HOST= pip install sets it empty); a config file line may.
+_set_value := `["'\[]*[^\s"'\[\];&|)<>\x60\\=-][^\s"'\[\];&|)<>\x60\\]*`
+
+_trusted_host_pattern := concat("|", [
+	`(?i)--(?:trusted-host|allow-insecure-host)\b`,
+	sprintf(`(?i)(?:^|[^A-Za-z0-9_-]|\\n)(?:[A-Za-z0-9_]+\.)?(?:trusted-host|allow-insecure-host)(?:\s*=\s*|\s+)%s`, [_set_value]),
+	sprintf(`(?i)(?:^|[^A-Za-z0-9_])(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)=%s`, [_set_value]),
+	`(?i)^(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)$`,
+])
+
+_git_no_verify_pattern := concat("|", [
+	`(?i)http\.(?:[^\s=]+\.)?sslverify\s+["']?(?:0|false|no|off)\b`,
+	`(?i)(?:^|[^A-Za-z0-9_])GIT_SSL_NO_VERIFY=["']*[^\s"';&|)<>\x60\\]*`,
+	`(?i)^GIT_SSL_NO_VERIFY$`,
+])
+
+_pixi_no_verify_pattern := concat("|", [
+	`(?i)--tls-no-verify\b(?:=[^\s"';&|)<>\x60\\]*)?`,
+	sprintf(`(?i)(?:^|[^A-Za-z0-9_])PIXI_TLS_NO_VERIFY=%s`, [_set_value]),
+	sprintf(`(?i)(?:^|[^A-Za-z0-9_-]|\\n)tls-no-verify(?:\s*=\s*|\s+)%s`, [_set_value]),
+	`(?i)^PIXI_TLS_NO_VERIFY$`,
+])
+
+# A match that sets the setting to an explicit off value, for the patterns read as booleans.
+_off_value("pixi tls-no-verify", m) if regex.match(`(?i)(?:=|\s)["']*(?:false|0|no|off|n|f)$`, m)
 
 _sig_bypass_patterns := {
 	"dnf/yum --nogpgcheck": `--no-?gpgchecks?\b`,
@@ -176,7 +218,7 @@ _sig_bypass_patterns := {
 deny contains msg if {
 	some [cmd, _, views, _] in _fetch_items
 	some name, pattern in _tls_bypass_patterns
-	excerpt := _first_hit(pattern, views)
+	excerpt := _first_hit(name, pattern, views)
 	not waived("no_tls_bypass")
 	msg := sprintf("[no_tls_bypass] %s `%s` turns off TLS or host verification (%s); trust the CA instead (DES: encryption in transit)", [cmd, excerpt, name])
 }
@@ -184,7 +226,7 @@ deny contains msg if {
 deny contains msg if {
 	some [cmd, _, views, _] in _fetch_items
 	some name, pattern in _sig_bypass_patterns
-	excerpt := _first_hit(pattern, views)
+	excerpt := _first_hit(name, pattern, views)
 	not waived("no_signature_bypass")
 	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, excerpt, name])
 }
