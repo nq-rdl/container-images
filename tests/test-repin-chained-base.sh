@@ -36,8 +36,12 @@
 #   (v) one image refused, another repinned in the same run (exit 1)
 #   (w) jq missing -> refused before any registry call
 #   (x) linux/arm (= arm/v7) not covered by arm/v6   (y) attestation-only index
+#   (z1) malformed image.yaml platform  (z2) malformed index platform  (z3) jq fails in the comparison
 # Mutation evidence (temporary copy, not committed): `if [ -n "$missing" ]` -> `if false` in the
-# script turns (l), (r2), (v) and (x) red.
+# script turns (l), (r2), (v) and (x) red. (z1)-(z3) were added after review as characterization
+# tests of the already-correct refusal of a failing missing_platforms: with its call mutated to
+# `missing=$(missing_platforms ... 2>/dev/null || true)` the suite went 86 passed, 12 failed (all
+# of (z1)-(z3); before they existed that mutant survived).
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/scripts/repin-chained-base.sh"
@@ -129,6 +133,8 @@ make_yaml() {
 #     amd64_arm64v8 -> OCI index: linux/amd64, linux/arm64/v8 + attestation
 #     amd64_armv6   -> OCI index: linux/amd64, linux/arm/v6 + attestation
 #     attest_only   -> OCI index whose only entry is the unknown/unknown attestation
+#     bad_platform  -> OCI index whose runnable entry has variant "v1/extra", which
+#                      index_platforms prints as the malformed platform linux/amd64/v1/extra
 #     empty         -> OCI index with "manifests": []
 #     single        -> a single-platform image manifest (not an index)
 #     network_error -> exit 1; prints "connection refused" on stderr
@@ -160,6 +166,7 @@ case "${1:-}" in
       amd64_arm64v8) idx linux/amd64 linux/arm64/v8 unknown/unknown; exit 0 ;;
       amd64_armv6) idx linux/amd64 linux/arm/v6 unknown/unknown; exit 0 ;;
       attest_only) idx unknown/unknown; exit 0 ;;
+      bad_platform) idx linux/amd64/v1/extra unknown/unknown; exit 0 ;;
       empty) idx; exit 0 ;;
       single)
         printf '%s\n' '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":7},"layers":[]}'
@@ -798,6 +805,49 @@ make_cf "test-img-y" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
 ORIGINAL_CONTENT=$(file_content "test-img-y")
 CRANE_MODE=new_digest MANIFEST_MODE=attest_only run_script_rc "images/test-img-y"
 assert_refused "(y) attestation-only index" "test-img-y" "$ORIGINAL_CONTENT" "lists no runnable platforms"
+
+# (z1)-(z3): missing_platforms itself refuses (status 1: a malformed platform on either side;
+# status 2: jq failed), so the coverage of the new digest is unknown. The script must not treat
+# that like "nothing missing".
+echo ""
+echo "=== (z1) image.yaml declares a malformed platform -> refused ==="
+reset_images
+make_cf "test-img-z1" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_yaml "test-img-z1" amd64
+ORIGINAL_CONTENT=$(file_content "test-img-z1")
+CRANE_MODE=new_digest run_script_rc "images/test-img-z1"
+assert_refused "(z1) image.yaml platform 'amd64' (no os/)" "test-img-z1" "$ORIGINAL_CONTENT" \
+  "^ERROR: images/test-img-z1/Containerfile .*cannot check ${NEW_REF} against .*invalid wanted platform \"amd64\""
+
+echo ""
+echo "=== (z2) the new index lists a malformed platform -> refused ==="
+reset_images
+make_cf "test-img-z2" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-z2")
+CRANE_MODE=new_digest MANIFEST_MODE=bad_platform run_script_rc "images/test-img-z2"
+assert_refused "(z2) index platform linux/amd64/v1/extra" "test-img-z2" "$ORIGINAL_CONTENT" \
+  "cannot check ${NEW_REF} against .*invalid index platform \"linux/amd64/v1/extra\""
+
+echo ""
+echo "=== (z3) jq fails inside missing_platforms (status 2) -> refused ==="
+reset_images
+make_cf "test-img-z3" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-z3")
+# A jq shim ahead of the real one: crashes on missing_platforms' --null-input call only, so the
+# manifest still parses (index_platforms) and the failure is the comparison's.
+REAL_JQ=$(type -P jq) || { echo "ERROR: jq not on PATH (run via pixi)"; exit 1; }
+JQSHIM="$SANDBOX/jqshim"
+mkdir -p "$JQSHIM"
+# shellcheck disable=SC2016  # $@ and $a belong to the shim, not to this script
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'for a in "$@"; do [ "$a" != --null-input ] || { echo "jq: error: simulated crash" >&2; exit 5; }; done\n'
+  printf 'exec %q "$@"\n' "$REAL_JQ"
+} > "$JQSHIM/jq"
+chmod +x "$JQSHIM/jq"
+PATH="$JQSHIM:$PATH" CRANE_MODE=new_digest run_script_rc "images/test-img-z3"
+assert_refused "(z3) jq crash in missing_platforms" "test-img-z3" "$ORIGINAL_CONTENT" \
+  "cannot check ${NEW_REF} against .*cannot be checked: jq failed: jq: error: simulated crash"
 
 # ---------------------------------------------------------------------------
 # Summary
