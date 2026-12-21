@@ -232,7 +232,8 @@ The lock rests on these assumptions:
   sees such a run, because it is a `build.yml` run. The exposure is a run that
   becomes active after a package's last check, during the seconds to minutes
   until that package's last deletion. While deletion is enabled, do not start
-  or re-run such a build.
+  or re-run such a build. Enabling deletion therefore waits until none can
+  still run (the prerequisite in "Enabling deletion" below).
 
 Pull request builds run the wait step too. They query the Actions API and wait
 while a cleanup run is active, for example during the Sunday 03:17 UTC run.
@@ -264,6 +265,32 @@ last created or updated, or while it is the package's newest superseded build.
 After that a cleanup may delete it.
 
 ### Enabling deletion
+
+**Prerequisite: every `build.yml` that can still run has the wait step.** The
+lock rests on this (see "The lock rests on these assumptions" above): a build
+that runs an older `build.yml` pushes without waiting. Do not set
+`GHCR_CLEANUP_APPLY` (step 3) until both of these hold:
+
+- **At least 30 days have passed since the publish lock reached the default
+  branch.** GitHub allows a re-run for 30 days, and a re-run of a build that
+  predates the lock uses that older `build.yml`.
+- **No branch that predates the lock is still used for manual Build Images
+  runs**, unless it has merged the default branch since the lock reached it. A
+  manual run uses its branch's `build.yml`.
+
+Until then leave `GHCR_CLEANUP_APPLY` unset: the weekly run only reports.
+Steps 1 and 2 can be done in the meantime. To check both conditions:
+
+```bash
+git fetch --prune origin
+# The date the lock reached the default branch; deletion can be enabled 30 days later.
+git log origin/main --first-parent --diff-filter=A --format='%cs %h %s' -- scripts/ghcr-publish-lock.sh
+# Branches whose build.yml has no wait step. Do not start Build Images from one of
+# them; merge the default branch into it first.
+for b in $(git branch -r --format='%(refname:short)'); do
+  git grep -q 'ghcr-publish-lock.sh wait' "$b" -- .github/workflows/build.yml || echo "$b"
+done
+```
 
 1. Give this repository the **Admin** role on every allowlisted package, both
    the canonical `-ubi9` and the alias (package page → **Package settings** →
@@ -298,7 +325,8 @@ After that a cleanup may delete it.
    bake image (`r-base-ubi9`), the index, its platform child and its
    attestation manifest must be `KEEP`, as must the digest `jamovi-deps-ubi9`
    pins and its children.
-3. Set the repository variable `GHCR_CLEANUP_APPLY` to `true` (**Settings** →
+3. Once the prerequisite above holds, set the repository variable
+   `GHCR_CLEANUP_APPLY` to `true` (**Settings** →
    **Secrets and variables** → **Actions** → **Variables**). Then run the
    workflow from the default branch (`main`) with `apply` ticked and
    `package` set to one package, e.g. `bun-ubi9`. A manual run started from

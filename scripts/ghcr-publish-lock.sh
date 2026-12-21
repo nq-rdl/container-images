@@ -60,7 +60,9 @@
 #     re-runs for 30 days), runs an older build.yml that publishes without waiting. The
 #     cleanup's per-package check still sees such a run (it is a build.yml run), so the
 #     exposure is a run that becomes active after a package's last check, during the seconds
-#     to minutes until that package's last DELETE.
+#     to minutes until that package's last DELETE. CONTRIBUTING.md ("Enabling deletion")
+#     makes this a prerequisite: deletion is enabled no sooner than 30 days after the lock
+#     reached the default branch, and only once no pre-lock branch is still built.
 # Cost: pull_request builds run the wait step too. They make Actions API calls and wait while a
 # cleanup run is active (e.g. the Sunday 03:17 UTC run), and any active build.yml run, a pull
 # request's included, stops a cleanup.
