@@ -25,14 +25,15 @@
 #       change FROM ${BASE_CONTAINER}, which only sees global ARGs, yet the check compared the
 #       LAST such line, so a stage-local copy of the right pin hid a wrong global one (n1), or
 #       stood in for a missing global default (n4). A bare `ARG BASE_CONTAINER` in a stage
-#       (re-importing the global) stays fine (n5).
+#       (re-importing the global) stays fine (n5). (n6) puts the stage-local default between
+#       two FROMs, so it is "after the first FROM" but not after the last one.
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
 # letting a blank line end the value fails (m2); treating a comment line as a continuation
 # fails (m6); dropping the block-scalar check fails (m3), (m4). Dropping the stage-local check
-# fails (n1)-(n4); matching FROM case-sensitively fails (n3); also counting a bare in-stage
-# `ARG BASE_CONTAINER` fails (n5).
+# fails (n1)-(n4), (n6); matching FROM case-sensitively fails (n3); also counting a bare in-stage
+# `ARG BASE_CONTAINER` fails (n5); anchoring on the LAST FROM instead of the first fails (n6).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -518,6 +519,19 @@ EOF
 std_yaml n-bare ghcr.io nq-rdl/p 1.0
 run_check
 expect "(n5) bare in-stage ARG BASE_CONTAINER across several stages" 0 "PASS: images/n-bare/Containerfile"
+reset_images
+# The stage-local default sits between two FROMs, not after the last one: only a check anchored
+# on the FIRST FROM sees it (one anchored on the last FROM would read it as the global pin).
+make_cf n-between <<EOF
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/wrong-parent:1.0@${D1}
+FROM \${BASE_CONTAINER} AS build
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/p:1.0@${D2}
+FROM \${BASE_CONTAINER} AS final
+EOF
+std_yaml n-between ghcr.io nq-rdl/p 1.0
+run_check
+expect "(n6) stage-local default between two FROMs" 1 "FAIL: images/n-between/Containerfile" \
+  "after the first FROM"
 
 # ---------------------------------------------------------------------------
 echo ""
