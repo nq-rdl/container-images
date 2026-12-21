@@ -722,6 +722,38 @@ test_plaintext_http_needs_a_host if {
 	}
 }
 
+# bash joins a command substitution and the text around it into one word, where the
+# word-by-word view cuts the word at a backtick or parenthesis. The URL is read from the whole
+# word too, so a substitution after a loopback host, or after a hostless http://, is not exempt.
+test_plaintext_http_reads_a_word_joined_by_a_substitution if {
+	every c in [
+		"curl http://localhost`echo @`evil.example.com/a",
+		"curl http://127.0.0.1:8080`echo @`evil.example.com/a",
+		"curl `echo http://`evil.example.com/a",
+		"curl $(echo http://)evil.example.com/a",
+		"curl \"$(printf 'http://')\"evil.example.com/a",
+		"X=1 curl http://localhost`echo @`evil.example.com/a; true",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost`echo @`evil.example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl http://localhost`echo @`evil.example.com/a")
+
+	# A URL the word's pieces already hold is reported once, as the pieces show it.
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl http://example.com/a`true`")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com; use https:// (DES: encryption in transit)"} with input as _run("curl http://example.com`echo /a`")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run("curl http://example.com$(echo /a)")
+
+	every c in [
+		"curl http://localhost:8080/`echo health`",
+		"curl -x http://proxy.example.com:3128`true` https://example.com/a",
+		"env X=`curl -x http://proxy.example.com:3128 https://example.com/a`",
+		"X=$(curl -fsS http://localhost:8080/health)",
+		"curl -fsSL https://example.com/$(uname -m)/a",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+}
+
 # The URL in a message is shown without the config text after it.
 test_plaintext_http_message_trims_trailing_text if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com:8080; use https:// (DES: encryption in transit)"} with input as _run("printf 'url=http://example.com:8080\\n' > /etc/x.conf")

@@ -127,7 +127,52 @@ _dropped(text) := [] if not regex.match(_substitution, text)
 
 _run_url_groups(instr) := _url_groups([[_context(array.slice(instr.Value, 0, i)), w] | some i, w in instr.Value]) if _is_exec(instr)
 
-_run_url_groups(instr) := _url_groups(_token_entries(_shell_tokens(concat(" ", instr.Value)))) if not _is_exec(instr)
+_run_url_groups(instr) := array.concat(_url_groups(_token_entries(_shell_tokens(text))), _joined_groups(text)) if {
+	not _is_exec(instr)
+	text := concat(" ", instr.Value)
+}
+
+# A word that holds a command substitution is one word to bash
+# (http://localhost`echo @`evil.example.com/a is one argument), but _shell_tokens cuts it at the
+# substitution (unless it is inside quotes), so a piece can look like a loopback or hostless URL
+# that the word is not. Each word it cuts is read again as a group of two readings: its pieces,
+# as the groups above read them (a URL found there gives the same message, so it is reported
+# once), then, when they hold none, the whole word, substitution text and all, which no
+# loopback or hostless reading accepts (a backtick, "$" or parenthesis right after the host or
+# the scheme ends neither).
+_joined_groups(text) := [[_piece_entries(ctx, t), [[ctx, _run_word(t)]]] |
+	some [ctx, t] in _raw_entries(tokens)
+	regex.match(_substitution, t)
+	count(_shell_tokens(t)) > 1
+] if {
+	tokens := _bash_tokens(text)
+}
+
+# Shell words as bash reads them at the top level: like _shell_tokens, but a command
+# substitution stays in the word it is written in.
+_bash_tokens(text) := regex.find_n(sprintf(`(?:%s|\$'(?:[^'\\]|\\.)*'|[^\s'"\\;&|()<>\x60]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+|[;&|()<>\x60]+`, [_substitution]), text, -1)
+
+# Like _token_entries, with each word as written.
+_raw_entries(tokens) := [[_context(_segment_before(tokens, ops, i)), t] |
+	some i, t in tokens
+	not _is_operator(t)
+] if {
+	ops := [j | some j, t in tokens; _is_operator(t)]
+}
+
+# The pieces of word t, read in context ctx, as [context, word] entries. A piece before any
+# operator in t goes on with ctx's simple command, so ctx comes first in its context.
+_piece_entries(ctx, t) := [[_piece_context(ctx, _context(_segment_before(toks, ops, i)), ops, i), _run_word(p)] |
+	some i, p in toks
+	not _is_operator(p)
+] if {
+	toks := _shell_tokens(t)
+	ops := [j | some j, x in toks; _is_operator(x)]
+}
+
+_piece_context(ctx, inner, ops, i) := concat("", [ctx, inner]) if count([j | some j in ops; j < i]) == 0
+
+_piece_context(_, inner, ops, i) := inner if count([j | some j in ops; j < i]) > 0
 
 # Each word as the command receives it, as [context, word]: context is the words in front of
 # it in its simple command (from the last ; & | ( ) < > or backtick), which the proxy exemption
@@ -502,7 +547,9 @@ _url_shown(c) := _trim_url(concat("", [auth, _shown_path(substring(c, count(auth
 	auth := _shown_authority(c)
 }
 
-_short_authority(c) := regex.find_n(`^(?i:http)://(?:[^/?#\s\\]|\\[^ntr/?#\s])*`, c, 1)[0]
+# Up to whitespace, a backslash escape but \n \t \r, or a backtick (a command substitution
+# joined to the URL: http://localhost`echo @`evil.example.com shows whole, below).
+_short_authority(c) := regex.find_n(`^(?i:http)://(?:[^/?#\s\\\x60]|\\[^ntr/?#\s])*`, c, 1)[0]
 
 _shown_authority(c) := a if {
 	a := _short_authority(c)
