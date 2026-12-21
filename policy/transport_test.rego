@@ -176,9 +176,16 @@ test_denies_quoted_options if {
 		"curl -H \"X-Flag: -k\" -o '/tmp/a b' https://x",
 		"curl -fsSL -o '/tmp/-k' https://x",
 		"sh -c \"curl -H 'X-Flag: -k' https://x\"",
+
+		# A nested line's quotes are escaped in the text as written; its words are read instead.
+		"bash -c \"curl -fsSL -H \\\"X-Flag: -k\\\" https://x\"",
+		"sh -c \"curl -H \\\"X-Flag: -k\\\" -o /tmp/a https://x && echo \\\"-k\\\"\"",
 	] {
 		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
 	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run("bash -c \"curl -fsSL -H \\\"X-Flag: x\\\" -k https://x\"")
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run("curl -fk$(true) https://x")
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run("curl -k\\; https://x")
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl '-k' https://x")
 }
 

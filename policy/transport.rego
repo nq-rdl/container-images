@@ -37,13 +37,15 @@ import data.helpers
 # options (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
 # them) and scripts COPY'd into the build are not seen either.
 
-# [label, key, views, url_groups]: key keeps items apart; views, in the order a message prefers
-# them, are what the bypass patterns read; url_groups are what the http:// URLs are read from,
-# each word as the tool receives it (quotes and escapes removed), so a quote or backslash cannot
-# cut a URL short of its real host. A group is one word's readings, each a list of texts, in
-# the order a message prefers them: the URLs of the first reading that has a plaintext one are
-# reported, so one word read two ways gives one finding, not two.
-_fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_groups(instr)] if {
+# [label, key, views, url_groups, written]: key keeps items apart; views, in the order a message
+# prefers them, are what the bypass patterns read; url_groups are what the http:// URLs are read
+# from, each word as the tool receives it (quotes and escapes removed), so a quote or backslash
+# cannot cut a URL short of its real host. A group is one word's readings, each a list of texts,
+# in the order a message prefers them: the URLs of the first reading that has a plaintext one
+# are reported, so one word read two ways gives one finding, not two. written holds the indexes
+# of the views that are the text as written, which the patterns that follow quoting skip
+# (_views_for).
+_fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_groups(instr), _run_written(instr)] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "run"
 }
@@ -52,7 +54,7 @@ _fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_groups(ins
 # value or ARG default is a shell word to BuildKit, so it is read with its quotes removed
 # (ENV CURL_FLAGS="--insecure" holds --insecure), with either escape character
 # (helpers.shell_words: ENV CURL_FLAGS=--in`secure under "# escape=`"), and, last, as written.
-_fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[w] | some w in words]]] if {
+_fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[w] | some w in words]], {count(words)}] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
@@ -62,13 +64,13 @@ _fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[w] | s
 	text := sprintf("%s=%s", [name, value])
 }
 
-_fetch_items contains [label, [instr, v], array.concat(helpers.shell_words(v), [v]), [[[w] | some w in helpers.shell_words(v)]]] if {
+_fetch_items contains [label, [instr, v], array.concat(helpers.shell_words(v), [v]), [[[w] | some w in helpers.shell_words(v)]], {count(helpers.shell_words(v))}] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
 }
 
-_fetch_items contains [label, [instr, k], words, [[[w] | some w in words]]] if {
+_fetch_items contains [label, [instr, k], words, [[[w] | some w in words]], set()] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "add"
 	some k, src in array.slice(instr.Value, 0, count(instr.Value) - 1)
@@ -92,6 +94,11 @@ _add_sources contains [label, instr, i, w] if {
 _is_exec(instr) if instr.JSON == true
 
 _run_views(instr) := array.concat([_quote_words(instr.Value)], _nested(instr.Value)) if _is_exec(instr)
+
+# A shell-form RUN's first view is its text as written; an exec-form RUN has none.
+_run_written(instr) := set() if _is_exec(instr)
+
+_run_written(instr) := {0} if not _is_exec(instr)
 
 _run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
 	not _is_exec(instr)
@@ -209,6 +216,14 @@ _shell_quote(w) := w if regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
 
 _shell_quote(w) := concat("", ["'", replace(w, "'", `'\''`), "'"]) if not regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
 
+# The views a pattern reads. The curl -k pattern steps over quoted arguments, so it reads only
+# rebuilt views, whose quoting it can follow: in the text as written, a nested command line is
+# one quoted word whose own quotes are escaped (bash -c "curl -H \"X-Flag: -k\" ..."), and it
+# would lose track of which -k is inside a header.
+_views_for("curl -k", views, written) := [v | some k, v in views; not k in written]
+
+_views_for(name, views, _) := views if name != "curl -k"
+
 # The first match of pattern across views (views in order, matches in order), for the message,
 # without the leading separator the pattern anchors on (whitespace, ; & | ( . / = a quote or
 # backtick, or a literal \n inside a printf string) or the delimiter a flag pattern ends on.
@@ -228,7 +243,8 @@ _curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
 # (sh -c 'curl ...') or a backtick (\x60 is a backtick; rego raw strings cannot hold one). Its
 # arguments run to the next unquoted ; & | newline or backtick: quoted strings and backslash
 # escapes are stepped over whole, so a ; inside -H 'Accept: a;q=1' does not end the scan and
-# a -k inside -H 'X-Flag: -k' is not an option.
+# a -k inside -H 'X-Flag: -k' is not an option. The option may start with a quote: a rebuilt
+# view single-quotes a word that holds a shell character (curl -k$(true) reads as '-k$').
 _curl_command := `(?:^|[\s;&|(/'"\x60])curl\s(?:(?:[^;&|\n'"\x60\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s)?`
 
 # A flag starts after whitespace, a shell operator, = (FLAGS=--insecure), a quote or a backtick,
@@ -241,7 +257,7 @@ _flag_start := `(?:^|[\s;&|(=\x60'"])`
 _flag_end := `(?:[\s;&|)<>\x60'"$]|$)`
 
 _tls_bypass_patterns := {
-	"curl -k": sprintf(`%s-[%s]*k`, [_curl_command, _curl_noarg_short]),
+	"curl -k": sprintf(`%s'?-[%s]*k`, [_curl_command, _curl_noarg_short]),
 	"--insecure": sprintf(`%s--(?:proxy-|doh-)?insecure(?:=(?i:true|t|1))?%s`, [_flag_start, _flag_end]),
 	"wget certificate check off": `--no-check-certificate|(?i)check_certificate\s*=\s*off\b`,
 	"pip/uv trusted or insecure host": _trusted_host_pattern,
@@ -330,10 +346,10 @@ _sig_bypass_patterns := {
 }
 
 deny contains msg if {
-	some [cmd, _, views, _] in _fetch_items
+	some [cmd, _, views, _, written] in _fetch_items
 	not _is_arg_switch(cmd, views)
 	some name, pattern in _tls_bypass_patterns
-	excerpt := _first_hit(name, pattern, views)
+	excerpt := _first_hit(name, pattern, _views_for(name, views, written))
 	not waived("no_tls_bypass")
 	msg := sprintf("[no_tls_bypass] %s `%s` turns off TLS or host verification (%s); trust the CA instead (DES: encryption in transit)", [cmd, excerpt, name])
 }
@@ -362,14 +378,14 @@ _arg_switch_name(cmd, views) := name if {
 _is_arg_switch(cmd, views) if _arg_switch_name(cmd, views)
 
 deny contains msg if {
-	some [cmd, _, views, _] in _fetch_items
+	some [cmd, _, views, _, _] in _fetch_items
 	name := _arg_switch_name(cmd, views)
 	not waived("no_tls_bypass")
 	msg := sprintf("[no_tls_bypass] %s `%s` lets a --build-arg turn off TLS or host verification (%s), whatever its default; remove the ARG and trust the CA instead (DES: encryption in transit)", [cmd, views[count(views) - 1], name])
 }
 
 deny contains msg if {
-	some [cmd, _, views, _] in _fetch_items
+	some [cmd, _, views, _, _] in _fetch_items
 	some name, pattern in _sig_bypass_patterns
 	excerpt := _first_hit(name, pattern, views)
 	not waived("no_signature_bypass")
@@ -458,7 +474,7 @@ _trim_url(u) := concat("", [t, "}"]) if {
 _proxy_assignment := `(?i)\b[A-Za-z0-9_]*_proxy=(?:"[^"]*"|'[^']*'|\S+)`
 
 _plain_http_urls contains [cmd, url] if {
-	some [cmd, _, _, groups] in _fetch_items
+	some [cmd, _, _, groups, _] in _fetch_items
 	some group in groups
 	some url in _first_reading_urls(group)
 }

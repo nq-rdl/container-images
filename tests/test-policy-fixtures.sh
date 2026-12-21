@@ -39,7 +39,8 @@
 #     with no port, fails transport-loopback-config-lookalikes;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
-#     transport-quoted-options; removing RUN words' quotes with helpers.shell_word (no $'...'
+#     transport-quoted-options, and letting the curl -k pattern read it too fails
+#     transport-quoted-option-values (a nested line's escaped quotes); removing RUN words' quotes with helpers.shell_word (no $'...'
 #     or $"...") instead of _run_word fails transport-bash-quoting;
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
 #     ending a flag without "$" fails transport-flag-end-expansions;
@@ -374,6 +375,10 @@ RUN curl "--insecure" -o /tmp/b https://example.com/b
 RUN curl -fsSL"k" -o /tmp/c https://example.com/c
 # expect: [no_tls_bypass]
 RUN sh -c "curl -fsS '-k' -o /tmp/d https://example.com/d"
+# expect: [no_tls_bypass]
+RUN bash -c "curl -fsS -H \\"X-Flag: x\\" -k -o /tmp/e https://example.com/e"
+# expect: [no_tls_bypass]
+RUN curl -fk\$(true) -o /tmp/f https://example.com/f
 USER 1001
 EOF
 
@@ -382,6 +387,7 @@ FROM ${UBI}
 RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/e https://example.com/e
 RUN curl -fsSL -H "X-Flag: -k" -o '/tmp/-k' https://example.com/f
 RUN sh -c "curl -fsSL -H 'X-Flag: -k' -o /tmp/g https://example.com/g"
+RUN bash -c "curl -fsSL -H \\"X-Flag: -k\\" -o /tmp/h https://example.com/h"
 USER 1001
 EOF
 
