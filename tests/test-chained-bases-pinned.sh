@@ -60,8 +60,8 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 # mapping of plain keys, with one-line values) and fails anything else, instead of guessing:
 #   - bytes: a NUL, control or other non-printable character, or invalid UTF-8 (YAML rejects
 #     them); a CR anywhere but in a CRLF line end, or U+0085, U+2028 or U+2029: YAML breaks the
-#     line there, so the rest of the awk line is a new line (a key) to YAML. A leading byte order
-#     mark is dropped, as YAML does.
+#     line there, so the rest of the awk line is a new line (a key) to YAML. A byte order mark
+#     at the start of the file is dropped, as YAML does (PyYAML keeps one anywhere else).
 #   - a tab outside a comment line (PyYAML rejects a tab as indentation, after a ':' and before
 #     a comment);
 #   - a line that is not `[- ...][key: ]value` with a plain key (letters, digits, _ . -; the
@@ -80,8 +80,9 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #   - a document marker (--- or ...), other than one --- before the first key;
 #   - block structure YAML rejects: the first line not a key at column 0, a line that lines up
 #     with no open mapping or sequence, or one indented deeper than a line that already has a
-#     value (unless it continues a plain value, as YAML allows; a " #" comment, on the value's
-#     line or a line of its own, ends the value).
+#     value (unless it is plain text that continues a plain value, as YAML allows; a " #"
+#     comment, on the value's line or a line of its own, ends the value. A "- " or quoted line
+#     there FAILs too, though YAML folds it into the value: fail-closed).
 # Then, for the top-level base: block (a `base:` key at column 0; a `- base:` item there is in a
 # sequence. Only keys at the block's own indentation count, so a nested `version:` (or one under
 # `runtime:`) can never stand in for base.version), it fails:

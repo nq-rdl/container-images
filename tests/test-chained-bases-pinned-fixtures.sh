@@ -101,6 +101,17 @@
 # making the check pass a file PyYAML rejects or reads differently. Each now fails a case: a
 # second leading --- (s14), a final ':' in a plain value (v11), a plain line at its key's own
 # column read as a continuation (v12), and a '#' with no space before it read as a comment (o17).
+# An operator-generated sweep then mutated read_base as it was before the (w) and (x) rules: each
+# relational and logical operator, numeric constant, regex anchor, quantifier and alternative,
+# condition operand and statement (658 mutants). 93 passed the suite. 40 of those are equivalent:
+# they cannot change what read_base prints or whether it fails (a -1 "unset" marker made -2, exit 2
+# made 1 or 3, a ^ or $ dropped where the match is anchored anyway or the subject is one character,
+# substr(s, 0, n), which all five awks read as substr(s, 1, n), a statement whose effect is reset or
+# never read). (x4), (x5) catch 3. Each of the other 50 now fails a (y) case: 26 passed a file
+# PyYAML rejects or reads with no top-level base (y1)-(y17), 3 relaxed a fail-closed rule
+# (y18)-(y20), 6 changed only the message (y21)-(y26), and 15 FAILed a file PyYAML loads (y27). The
+# same sweep of the (w) and (x) rules and the lines between them (90 mutants) left 7: a "+" sign in
+# (w5) and a0x_ in (w7) catch 2, and 5 are equivalent.
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -125,6 +136,7 @@
 #   (v10e) a '#' with no space before it inside a multi-line plain value -> exit 0
 #   (w7) near misses of the (w) rules that PyYAML loads                  -> exit 0
 #   (x6) a 1024-character key and 100 nested blocks                     -> exit 0
+#   (y1)-(y27) rules the operator mutation sweep found unpinned (above)  -> exit 1; (y27) exit 0
 # (a) now quotes a-sq's base.version, which the quoting rule requires.
 set -euo pipefail
 
@@ -1339,19 +1351,20 @@ yaml_case "(w4) a plain value starting with a date, continued on the next line" 
 # and a sign aside; sexagesimal (base 60) parts count from the first one.
 d4300=$(head -c 4300 /dev/zero | tr '\0' 1)
 value_case "(w5) a plain decimal integer of more than 4300 digits" w-int '%s' \
-  "has a plain integer of more than 4300 digits" "${d4300}1" "1_${d4300}" "-${d4300}1" "${d4300}1:30"
+  "has a plain integer of more than 4300 digits" "${d4300}1" "1_${d4300}" "-${d4300}1" "${d4300}1:30" \
+  "+${d4300}1"
 { printf '%s\n' 'name: w-key' '2026-13-45: x'; good_tail; } > "$IN"
 yaml_case "(w6) a key that starts with a date" w-key 1.0 1 \
   "images/w-key/image.yaml has unsupported YAML: line 2" "starts with a date (YYYY-M-D)" < "$IN"
 { printf '%s\n' 'name: w-keyradix' '0x_: x'; good_tail; } > "$IN"
 yaml_case "(w6b) a key that is a 0x integer with no digits" w-keyradix 1.0 1 \
   "images/w-keyradix/image.yaml has unsupported YAML: line 2" "has a plain 0b or 0x integer with no digits" < "$IN"
-# Guard: near misses PyYAML loads (as strings, or numbers it can build): 0b, 0x, 0b_1, 0_, ==, <<<,
-# "= x", 1:20, a 4300-digit integer (signed, or ending in a :30 part), a 5000-digit octal or hex
-# integer (Python's limit is for decimal only), a long float, and date-like text that does not
+# Guard: near misses PyYAML loads (as strings, or numbers it can build): 0b, 0x, 0b_1, 0_, a0x_, ==,
+# <<<, "= x", 1:20, a 4300-digit integer (signed, or ending in a :30 part), a 5000-digit octal or
+# hex integer (Python's limit is for decimal only), a long float, and date-like text that does not
 # start with YYYY-M-D.
 {
-  printf '%s\n' 'name: w-ok' 'notes:' '- 0b' '- 0x' '- 0b_1' '- 0_' '- ==' '- <<<' '- = x' '- 1:20'
+  printf '%s\n' 'name: w-ok' 'notes:' '- 0b' '- 0x' '- 0b_1' '- 0_' '- a0x_' '- ==' '- <<<' '- = x' '- 1:20'
   printf -- '- %s\n' "$d4300" "-$d4300" "${d4300%?}:30" "0$(head -c 5000 /dev/zero | tr '\0' 7)" \
     "0x$(head -c 5000 /dev/zero | tr '\0' f)" "$d4300$d4300.5" '2026-06' '2026.06.01' '12026-06-01' \
     'v2026-06-01' 'x 2026-06-01' '2026-1-1x'
@@ -1392,6 +1405,113 @@ yaml_case "(x5) 101 nested mappings, one key per line" x-deepmap 1.0 1 \
 # Guards: a 1024-character key (top level and in an item) and 100 open blocks, which PyYAML loads.
 { printf '%s\n' 'name: x-ok' "${k1024}: x" 'list:' "- ${k1024}: x" 'deep:' "$(dashes 99)x"; good_tail; } > "$IN"
 yaml_case "(x6) a 1024-character key and 100 nested blocks" x-ok 1.0 0 "PASS: images/x-ok/Containerfile" < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (y) rules an operator mutation sweep found unpinned ==="
+# A sweep of single-point mutants of read_base found rules no case pinned. Each case below fails
+# against at least one such mutant. (y1)-(y17): the mutant passes a file that PyYAML rejects, or
+# reads with no top-level base. (y18)-(y20) pin fail-closed rules that PyYAML is looser than, and
+# (y21)-(y26) pin a message where another rule would also FAIL the file. (y27) is a guard.
+{ printf '%s\n' 'name: y-doc' '---'; good_tail; } > "$IN"
+yaml_case "(y1) --- after a top-level key with a value" y-doc 1.0 1 \
+  "images/y-doc/image.yaml has unsupported YAML: line 2" "is a YAML document marker" < "$IN"
+{ printf '%s\n' '... ---' 'name: y-docend'; good_tail; } > "$IN"
+yaml_case "(y2) '... ---' as the first line" y-docend 1.0 1 \
+  "images/y-docend/image.yaml has unsupported YAML: line 1" "is a YAML document marker" < "$IN"
+{ printf '%s\n' '--- x' 'name: y-docval'; good_tail; } > "$IN"
+yaml_case "(y3) '--- x' as the first line" y-docval 1.0 1 \
+  "images/y-docval/image.yaml has unsupported YAML: line 1" "is a YAML document marker" < "$IN"
+# The first line must be a key at column 0: PyYAML rejects each of these files (ParserError, or
+# ScannerError for the plain text).
+{ printf '%s\n' '  name: y-top1'; good_tail; } > "$IN"
+yaml_case "(y4) an indented first key" y-top1 1.0 1 \
+  "images/y-top1/image.yaml has unsupported YAML: line 1" 'is not a top-level "key: value" line' < "$IN"
+{ printf '%s\n' '- name: y-top2'; good_tail; } > "$IN"
+yaml_case "(y5) a sequence item as the first line" y-top2 1.0 1 \
+  "images/y-top2/image.yaml has unsupported YAML: line 1" 'is not a top-level "key: value" line' < "$IN"
+{ printf '%s\n' 'y-top3'; good_tail; } > "$IN"
+yaml_case "(y6) plain text as the first line" y-top3 1.0 1 \
+  "images/y-top3/image.yaml has unsupported YAML: line 1" 'is not a top-level "key: value" line' < "$IN"
+# "- " or a lone "-" after a key's ": ": PyYAML raises (sequence entries are not allowed here).
+{ printf '%s\n' 'name: y-dash1' 'note: - x'; good_tail; } > "$IN"
+yaml_case "(y7) a value starting with '- '" y-dash1 1.0 1 \
+  "images/y-dash1/image.yaml has unsupported YAML: line 2" "starts with a YAML indicator" < "$IN"
+{ printf '%s\n' 'name: y-dash2' 'note: -'; good_tail; } > "$IN"
+yaml_case "(y8) the value '-'" y-dash2 1.0 1 \
+  "images/y-dash2/image.yaml has unsupported YAML: line 2" "starts with a YAML indicator" < "$IN"
+# An empty " #" comment ends a plain value too (PyYAML: ParserError on the deeper line).
+{ printf '%s\n' 'name: y-cmt'; good_tail; printf '%s\n' 'note: x #' '  y'; } > "$IN"
+yaml_case "(y9) a plain value ended by an empty comment, then a deeper line" y-cmt 1.0 1 \
+  "images/y-cmt/image.yaml has unsupported YAML: line 9" "is indented deeper than the line above it" < "$IN"
+# A ' after a closing " is text after the string (PyYAML: ScannerError), not a '' quote pair.
+value_case "(y10) a single quote after a double-quoted string" y-qq '%s' \
+  "has text after a quoted string" "\"x\"'y\"" "\"x\"''\"" "\"a\"'b\""
+# PyYAML raises on each: a block scalar header with text after it, an alias to no anchor.
+value_case "(y11) a block scalar header with text after it" y-bs '%s' \
+  "has a block scalar (| or >)" '|x' '|-x' '|1 x'
+value_case "(y12) an alias as a value" y-alias '%s' \
+  "has an anchor (&), alias (*) or tag (!)" '*a' '*b x' '*'
+# A line at an empty item's own column is not its value (PyYAML: ScannerError); an item at
+# column 0 under a nested key does not line up (PyYAML: ParserError).
+{ printf '%s\n' 'name: y-item'; good_tail; printf '%s\n' 'list:' '  -' '  y'; } > "$IN"
+yaml_case "(y13) a plain line at an empty item's column" y-item 1.0 1 \
+  "images/y-item/image.yaml has unsupported YAML: line 10" 'is not a "- " item, but the sequence above continues here' < "$IN"
+{ printf '%s\n' 'name: y-under'; good_tail; printf '%s\n' 'x:' '  a:' '- y'; } > "$IN"
+yaml_case "(y14) an item at column 0 after a nested key" y-under 1.0 1 \
+  "images/y-under/image.yaml has unsupported YAML: line 10" 'is not a "key: value" line, but the mapping above continues here' < "$IN"
+# A quoted value does not continue on deeper lines (PyYAML: ParserError), even after a plain one.
+{ printf '%s\n' 'name: y-qcont' 'note: "x"' '  y'; good_tail; } > "$IN"
+yaml_case "(y15) a deeper line after a quoted value" y-qcont 1.0 1 \
+  "images/y-qcont/image.yaml has unsupported YAML: line 3" "is indented deeper than the line above it" < "$IN"
+# A byte order mark is dropped only at the start of the file: elsewhere PyYAML keeps U+FEFF, so
+# the keys below are "ba<U+FEFF>se" and "<U+FEFF>base", and there is no top-level base.
+bom=$(printf '\357\273\277')
+{ printf '%s\n' "ba${bom}se:" '  registry: ghcr.io' '  repository: nq-rdl/p' '  version: "1.0"'; } > "$IN"
+yaml_case "(y16) a byte order mark inside the first line's key" y-bom1 1.0 1 \
+  "images/y-bom1/image.yaml has unsupported YAML: line 1" < "$IN"
+{ printf '%s\n' 'name: y-bom2' "${bom}base:" '  registry: ghcr.io' '  repository: nq-rdl/p' '  version: "1.0"'; } > "$IN"
+yaml_case "(y17) a byte order mark at the start of line 2" y-bom2 1.0 1 \
+  "images/y-bom2/image.yaml has unsupported YAML: line 2" < "$IN"
+# Fail-closed: PyYAML reads a "#" right after a closing quote as a comment, and folds a deeper
+# "- " or quoted line into a plain value ("x - y", "x \"y\""); the reader FAILs them all.
+value_case "(y18) a # right after a closing quote (fail-closed)" y-qhash '%s' \
+  "has text after a quoted string" '"x"#c' "'x'#c" '"x"#'
+{ printf '%s\n' 'name: y-contdash' 'note: x' '  - y'; good_tail; } > "$IN"
+yaml_case "(y19) a deeper '- ' line after a plain value (fail-closed)" y-contdash 1.0 1 \
+  "images/y-contdash/image.yaml has unsupported YAML: line 3" "is indented deeper than the line above it" < "$IN"
+{ printf '%s\n' 'name: y-contq' 'note: x' '  "y"'; good_tail; } > "$IN"
+yaml_case "(y20) a deeper quoted line after a plain value (fail-closed)" y-contq 1.0 1 \
+  "images/y-contq/image.yaml has unsupported YAML: line 3" "is indented deeper than the line above it" < "$IN"
+# Messages: an escape YAML rejects at the end of an open string is named as the escape.
+value_case "(y21) a bad escape ending an open double-quoted string" y-escend '"%s' \
+  "has a double-quoted string with an escape YAML rejects" 'a\q' '\E' "\\'"
+{ printf '%s\n' 'name: y-seqkey'; good_tail; printf '%s\n' 'list:' '- - a' '  k: v'; } > "$IN"
+yaml_case "(y22) a key at a nested item's column" y-seqkey 1.0 1 \
+  "images/y-seqkey/image.yaml has unsupported YAML: line 10" 'is not a "- " item, but the sequence above continues here' < "$IN"
+{ printf '%s\n' 'name: y-sqbase'; good_tail; printf '%s\n' "'base': x"; } > "$IN"
+yaml_case "(y23) a later single-quoted base key" y-sqbase 1.0 1 \
+  "images/y-sqbase/image.yaml has an unsupported base layout: line 8" 'is not a bare "base:" line' < "$IN"
+{ printf '%s\n' 'name: y-basecmt' 'base: x # base:' '  registry: ghcr.io' '  repository: nq-rdl/p' '  version: "1.0"'; } > "$IN"
+yaml_case "(y24) base: with a value and a comment ending in base:" y-basecmt 1.0 1 \
+  "images/y-basecmt/image.yaml has an unsupported base layout: line 2" 'is not a bare "base:" line' < "$IN"
+{ printf '%s\n' 'name: y-noversion' 'base:' '  registry: ghcr.io' '  repository: nq-rdl/p' '  version:' 'tags:' '  - "1.0"'; } > "$IN"
+yaml_case "(y25) an empty base.version" y-noversion 1.0 1 \
+  "images/y-noversion/image.yaml lacks base.version" < "$IN"
+{ printf '%s\n' 'name: y-multi' 'base:' '  registry: ghcr.io' '    io' '  registry: x' '  repository: nq-rdl/p' '  version: "1.0"'; } > "$IN"
+yaml_case "(y26) a multi-line base value, then a repeated key" y-multi 1.0 1 \
+  "images/y-multi/image.yaml base.registry has an unsupported multi-line value" < "$IN"
+# Guard: what PyYAML loads, at the edge of rules the mutants made stricter: an empty comment
+# after ---, a base: line, a quoted string and a value, a "#" line, "---" and "- " inside text,
+# a value continued with = << and a date, trailing spaces, \u0D80 and \U00000D80 (not
+# surrogates), and UTF-8 from U+0800, U+D000, U+50000 and U+100000.
+{
+  printf '%s\n' '--- #' 'name: y-ok' '#' 'description: a --- b - c' 'note: x' '  =' '  <<' '  2026-13-45'
+  printf '%s\n' 'quoted: "x" #' 'other:' '  ---' 'esc: "\u0D80\U00000D80"'
+  printf 'text: \340\240\200 \355\200\200 \361\220\200\200 \364\200\200\200\n'
+  printf '%s\n' 'base: #' '  registry: ghcr.io #' '  repository: nq-rdl/p   ' '  version: "1.0"' 'tags:' '  - "1.0"'
+} > "$IN"
+yaml_case "(y27) near misses of the rules above" y-ok 1.0 0 "PASS: images/y-ok/Containerfile" < "$IN"
 
 # ---------------------------------------------------------------------------
 echo ""
