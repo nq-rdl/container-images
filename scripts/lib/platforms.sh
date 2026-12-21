@@ -33,8 +33,10 @@
 #   missing_platforms "<have>" <want>...
 #       <have> is index_platforms output. Prints, one per line and once, each wanted platform
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
-#       Platforms compare in canonical form: arm64 = arm64/v8, arm = arm/v7, amd64 = amd64/v1,
-#       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
+#       Platforms compare in canonical form, containerd's platforms.Normalize spelling (see
+#       canonical in platforms.jq): arm64 = arm64/v8, arm64/9 = arm64/v9, arm = arm/v7,
+#       amd64 = amd64/v1, aarch64 = arm64, x86_64 = amd64, i386 = 386, armhf = arm/v7,
+#       armel = arm/v6, macos = darwin, case-insensitively; arm/v6 is not arm/v7.
 #       Status 1 on a platform that is not os/arch[/variant] or has whitespace or a control
 #       character in a part; the reason says which side it came from: 'invalid wanted platform
 #       "..."' (a <want>) or 'invalid index platform "..."' (<have>), the platform shown as JSON.

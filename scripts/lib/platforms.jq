@@ -4,20 +4,31 @@
 # Tests: tests/test-platforms-lib.sh. Needs jq >= 1.6 (include, $ARGS, IN); no regex builtins.
 
 # canonical: platform object {os, architecture, variant?} -> "os/arch[/variant]", spelled the way
-# containerd's platforms.Normalize spells it, so equivalent platforms compare equal:
-#   aarch64 -> arm64; x86_64, x86-64 -> amd64
-#   arm64 with variant v8, 8 or v8.0 -> arm64 (v8 is arm64's default variant)
+# containerd's platforms.Normalize spells it, so equivalent platforms compare equal. Mirrors
+# normalizeOS and normalizeArch in containerd/platforms database.go at v1.0.0-rc.5 (unchanged on
+# its main branch, 848e010, as of 2026-12-21):
+#   os macos -> darwin
+#   i386 -> 386, variant cleared
+#   x86_64, x86-64 -> amd64; amd64 with variant v1 -> amd64
+#   aarch64 -> arm64; arm64 with variant 8, v8 or v8.0 -> arm64 (v8 is arm64's default variant);
+#     arm64 with variant 9, 9.0 or v9.0 -> arm64/v9
+#   armhf -> arm/v7 and armel -> arm/v6, whatever the variant
 #   arm with no variant or 7 -> arm/v7; arm with 5, 6 or 8 -> arm/v5, arm/v6, arm/v8
-#   amd64 with variant v1 -> amd64
-# Everything is lowercased; any other variant is kept as is.
+# Everything is lowercased; any other variant is kept as is. containerd's empty os (meaning the
+# host's) has no counterpart: an empty os is never valid here.
 def canonical:
-  (.os | ascii_downcase) as $os
+  (.os | ascii_downcase | if . == "macos" then "darwin" else . end) as $os
   | (.architecture | ascii_downcase) as $a
   | (.variant // "" | ascii_downcase) as $v
-  | if $a == "arm64" or $a == "aarch64" then
-      ["arm64", (if $v == "v8" or $v == "8" or $v == "v8.0" then "" else $v end)]
+  | if $a == "i386" then ["386", ""]
     elif $a == "amd64" or $a == "x86_64" or $a == "x86-64" then
       ["amd64", (if $v == "v1" then "" else $v end)]
+    elif $a == "arm64" or $a == "aarch64" then
+      ["arm64", (if $v == "8" or $v == "v8" or $v == "v8.0" then ""
+                 elif $v == "9" or $v == "9.0" or $v == "v9.0" then "v9"
+                 else $v end)]
+    elif $a == "armhf" then ["arm", "v7"]
+    elif $a == "armel" then ["arm", "v6"]
     elif $a == "arm" then
       ["arm", (if $v == "" or $v == "7" then "v7"
                elif $v == "5" or $v == "6" or $v == "8" then "v" + $v

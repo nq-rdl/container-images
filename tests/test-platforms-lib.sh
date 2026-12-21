@@ -29,6 +29,8 @@
 # variant; a non-string or half-set platform; a non-object entry) were added before
 # component_problem/entry_platform and failed against the version that joined whatever strings it
 # found: architecture "amd64 linux/arm64" came out as two platforms, a numeric variant vanished.
+# The containerd alias cases (i386, armhf, armel, arm64 9/9.0/v9.0, macos) were added before
+# canonical knew those aliases; 16 of them failed.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -297,6 +299,49 @@ run_missing "linux/amd64" linux/x86_64
 ok_is "want x86_64, have amd64: covered" ""
 run_missing "linux/amd64" Linux/AMD64
 ok_is "comparison ignores case" ""
+
+echo ""
+echo "=== missing_platforms: the rest of containerd's normalizeArch / normalizeOS aliases ==="
+# containerd/platforms v1.0.0-rc.5 database.go: i386 -> 386 (variant cleared), armhf -> arm/v7,
+# armel -> arm/v6, arm64 variants 9, 9.0, v9.0 -> v9, os macos -> darwin. Both sides.
+run_missing "linux/i386" linux/386
+ok_is "want 386, have i386: covered" ""
+run_missing "linux/386" linux/i386
+ok_is "want i386, have 386: covered" ""
+run_missing "linux/i386/sse2" linux/386
+ok_is "want 386, have i386 with a variant (i386 clears it): covered" ""
+run_missing "linux/386/sse2" linux/386
+ok_is "want 386, have 386 with a variant (only i386 clears it): missing" "linux/386"
+run_missing "linux/amd64" linux/i386
+ok_is "want i386, have amd64: missing, printed canonical" "linux/386"
+run_missing "linux/armhf" linux/arm/v7 linux/arm
+ok_is "want arm/v7 and arm, have armhf: covered" ""
+run_missing "linux/arm/v7" linux/armhf
+ok_is "want armhf, have arm/v7: covered" ""
+run_missing "linux/armhf" linux/arm/v6
+ok_is "want arm/v6, have armhf (= arm/v7): missing" "linux/arm/v6"
+run_missing "linux/armhf/v6" linux/arm/v7
+ok_is "want arm/v7, have armhf with variant v6 (armhf is always v7): covered" ""
+run_missing "linux/armel" linux/arm/v6
+ok_is "want arm/v6, have armel: covered" ""
+run_missing "linux/arm/v7" linux/armel
+ok_is "want armel, have arm/v7: missing, printed canonical" "linux/arm/v6"
+run_missing "linux/arm64/9" linux/arm64/v9
+ok_is "want arm64/v9, have arm64/9: covered" ""
+run_missing "linux/aarch64/v9.0" linux/arm64/9.0
+ok_is "want arm64/9.0, have aarch64/v9.0: covered" ""
+run_missing "linux/arm64/v9" linux/arm64/9 linux/arm64/9.0 linux/arm64/v9.0
+ok_is "want arm64 9, 9.0, v9.0, have arm64/v9: covered" ""
+run_missing "linux/arm64" linux/arm64/9
+ok_is "want arm64/9 (= v9), have arm64 (= v8): missing, printed canonical" "linux/arm64/v9"
+run_missing "linux/arm64/v9" linux/arm64
+ok_is "want arm64 (= v8), have arm64/v9: missing" "linux/arm64"
+run_missing "macos/arm64" darwin/arm64
+ok_is "want darwin, have macos: covered" ""
+run_missing "darwin/arm64" macOS/arm64
+ok_is "want macOS, have darwin: covered" ""
+run_missing "linux/arm64" macos/arm64
+ok_is "want macos, have linux: missing, printed canonical" "darwin/arm64"
 run_missing "linux/amd64" linux/arm64 linux/s390x
 ok_is "several missing: one per line, in wanted order" "$(printf 'linux/arm64\nlinux/s390x')"
 run_missing "linux/amd64" linux/arm64 linux/arm64/v8 linux/aarch64
