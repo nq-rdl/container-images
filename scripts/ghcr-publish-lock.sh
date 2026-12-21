@@ -18,13 +18,19 @@
 #       hold the push (Protocol, below). An Actions API error (or an answer without a run
 #       count) is retried up to 3 times, with the same backoff; a look that gets an answer
 #       resets that count. Exit 1 at a 4th error in a row, or once N minutes (default 90,
-#       longer than the cleanup job's 60-minute timeout) were spent waiting, retries included:
-#       never publish while a cleanup may be deleting. Only a look whose every query answered,
-#       without an error, that no run is in progress lets the push go ahead.
+#       longer than the cleanup job's 60-minute timeout) have passed since the wait began:
+#       never publish while a cleanup may be deleting. The N minutes are a deadline on the
+#       clock (date +%s), so time spent in API calls counts as well as the backoff, and each
+#       `gh api` call is bounded by the time left (at least 1 s) with coreutils `timeout` when
+#       it is on PATH (GitHub's ubuntu runners have it). Without `timeout` a call is not
+#       bounded: the deadline is still checked after every look, and a call that hangs runs
+#       until the job's own timeout-minutes. Only a look whose every query answered, without
+#       an error, that no run is in progress lets the push go ahead.
 #   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo, or a WORKFLOW is not a file
 #   in this checkout's .github/workflows, so a typo cannot pass for "no runs").
 # WORKFLOW is a workflow file name in .github/workflows (e.g. build.yml). Needs GITHUB_REPOSITORY
-# and gh credentials (GH_TOKEN) with actions: read; plus jq.
+# and gh credentials (GH_TOKEN) with actions: read; plus jq, and for wait date (and, if present,
+# timeout).
 #
 # A workflow GitHub has not registered yet has no runs: its runs query answers HTTP 404. That is
 # ghcr-cleanup.yml until it is on the default branch (GitHub registers a workflow that only has
@@ -126,12 +132,34 @@ for t in gh jq; do command -v "$t" > /dev/null 2>&1 || die "${t} not found on PA
 ERRF=$(mktemp "${TMPDIR:-/tmp}/ghcr-publish-lock.XXXXXX")
 trap 'rm -f "$ERRF"' EXIT
 
+# now: epoch seconds. wait's deadline is on this clock, so API calls count toward it.
+now() { date -u +%s; }
+# gh_api <path>: `gh api <path>`, its answer on stdout and its stderr in ERRF. In wait (once
+# DEADLINE is set) it is bounded by the time left before DEADLINE, at least 1 s (`timeout 0`
+# would mean no bound), when coreutils timeout is on PATH (TIMEOUT_CMD); a call cut off there
+# fails (exit 124) and says so in ERRF. Without timeout the call is not bounded (see Usage).
+DEADLINE="" TIMEOUT_CMD=""
+gh_api() {
+  local left rc=0
+  if [ -z "$DEADLINE" ] || [ -z "$TIMEOUT_CMD" ]; then
+    gh api "$1" 2> "$ERRF"
+    return
+  fi
+  left=$((DEADLINE - $(now)))
+  [ "$left" -ge 1 ] || left=1
+  "$TIMEOUT_CMD" "$left" gh api "$1" 2> "$ERRF" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "no answer within the ${left}s left of the ${TIMEOUT_MIN} min wait" >> "$ERRF"
+  fi
+  return "$rc"
+}
+
 # registered <workflow>: 0 when the repository's workflow list has .github/workflows/<workflow>,
 # 1 when the complete list does not, 2 when the API cannot tell (ERR says why).
 registered() {
   local p=".github/workflows/$1" page=1 seen=0 total=0 n has out res
   while [ "$page" -le 10 ]; do
-    if ! out=$(gh api "repos/${REPO}/actions/workflows?per_page=100&page=${page}" 2> "$ERRF"); then
+    if ! out=$(gh_api "repos/${REPO}/actions/workflows?per_page=100&page=${page}"); then
       ERR="cannot list the workflows of ${REPO}: $(tr '\n' ' ' < "$ERRF" | cut -c1-300)"
       return 2
     fi
@@ -167,7 +195,7 @@ runs_in() {
   local wf=$1 st out n rc
   shift
   for st in "$@"; do
-    if ! out=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?status=${st}&per_page=1" 2> "$ERRF"); then
+    if ! out=$(gh_api "repos/${REPO}/actions/workflows/${wf}/runs?status=${st}&per_page=1"); then
       ERR="cannot list ${wf} runs (status ${st}): $(tr '\n' ' ' < "$ERRF" | cut -c1-300)"
       grep -q 'HTTP 404' "$ERRF" || return 2
       rc=0
@@ -224,8 +252,11 @@ fi
 
 # wait. Only a look that ends in rc 1 (every query answered: nothing in progress) publishes. An
 # API error (rc 2) is retried like a busy look, up to RETRIES times in a row; any look that gets
-# an answer (rc 0: a run is in progress) resets the count.
-limit=$((TIMEOUT_MIN * 60)) waited=0 delay=15 errors=0
+# an answer (rc 0: a run is in progress) resets the count. The limit is a deadline on the clock
+# (now), not a sum of the backoff: a slow API call uses up the wait as much as a sleep does.
+TIMEOUT_CMD=$(command -v timeout || true)
+limit=$((TIMEOUT_MIN * 60)) start=$(now) delay=15 errors=0
+DEADLINE=$((start + limit))
 while :; do
   rc=0
   running "$@" || rc=$?
@@ -238,7 +269,9 @@ while :; do
          exit 1
        fi ;;
   esac
-  if [ "$waited" -ge "$limit" ]; then
+  t=$(now)
+  waited=$((t - start))
+  if [ "$t" -ge "$DEADLINE" ]; then
     if [ "$rc" -eq 0 ]; then
       echo "::error::GHCR publish lock: still ${FOUND} after ${TIMEOUT_MIN} min of waiting. Not publishing while a GHCR cleanup may be deleting; re-run this job once it has finished."
     else
@@ -246,14 +279,13 @@ while :; do
     fi
     exit 1
   fi
-  [ "$delay" -le $((limit - waited)) ] || delay=$((limit - waited))
+  [ "$delay" -le $((DEADLINE - t)) ] || delay=$((DEADLINE - t))
   if [ "$rc" -eq 0 ]; then
     echo "GHCR publish lock: ${FOUND}; a push now could reuse a version it is deleting. Next look in ${delay}s (waited ${waited}s of ${limit}s)."
   else
     echo "GHCR publish lock: ${ERR}. Retry ${errors} of ${RETRIES} in ${delay}s (waited ${waited}s of ${limit}s)."
   fi
   sleep "$delay"
-  waited=$((waited + delay))
   delay=$((delay * 2))
   [ "$delay" -le 120 ] || delay=120
 done

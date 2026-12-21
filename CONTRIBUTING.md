@@ -203,10 +203,14 @@ run.
   while a GHCR Cleanup run is in progress, report-only runs included. A
   cleanup run that is only requested, pending, waiting or queued does not hold
   it. If a cleanup is still in progress after 90 minutes, the job fails rather
-  than push. Re-run it once the cleanup has finished. An Actions API error is
-  retried up to 3 times, with the same backoff and within the same 90 minutes;
-  a fourth error in a row fails the job rather than push. Only a look in which
-  every query answered, and found no cleanup in progress, lets the job push.
+  than push. Re-run it once the cleanup has finished. The 90 minutes run on the
+  clock from the start of the step, so time spent in Actions API calls counts
+  too, and each call is cut off when the time is up (with coreutils `timeout`,
+  which GitHub's Ubuntu runners have; without it the time is still checked
+  after each look). An Actions API error is retried up to 3 times, with the
+  same backoff and within the same 90 minutes; a fourth error in a row fails
+  the job rather than push. Only a look in which every query answered, and
+  found no cleanup in progress, lets the job push.
 
 The repo pins are read once, from the default branch as the run checked it
 out. A merge to the default branch during the run could pin a version that the

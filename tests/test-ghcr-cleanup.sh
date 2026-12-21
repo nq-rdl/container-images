@@ -92,6 +92,12 @@
 # two "not a workflow file of this checkout" cases failed too). Mutation evidence: treating any
 # 404 as "none" without the workflow list, a first page of that list (or an empty list) as the
 # complete list, or dropping the local workflow-file check each fail a check of (y7)/(y8).
+# (y9) was added red (review 5003343308): wait's 90-minute limit summed only its sleeps, so
+# time spent in Actions API calls did not count and no call was bounded. With 20 s calls and a
+# 1-minute limit it still slept 15s, 30s, 15s; a call taking 100 minutes ended in a publish;
+# the "waited" it logged left out the calls. Against ae4f7b3 8 of its 11 checks failed. The
+# limit is now a deadline on the clock (date +%s, the stub's simulated clock here), and each
+# gh api call is bounded by the time left with coreutils timeout when it is on PATH.
 # GHCR publish lock (scripts/ghcr-publish-lock.sh, review 4999468658). (y) tests the lock
 # script with the stub gh and a stub sleep: idle -> proceeds, a cleanup in progress for some
 # polls -> backs off 15s/30s/60s/120s then proceeds (one in_progress query per look), a cleanup
@@ -355,6 +361,7 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_WORKFLOWS_SHORT=1     the workflow list's total_count is one more than it lists
 #   GH_WORKFLOWS_EMPTY=1     the workflow list is empty (total_count 0)
 #   GH_WORKFLOWS_NOISE=<n>   <n> other workflows come first in the list (default 2)
+#   GH_CALL_SECONDS=<n>      each call takes <n> s on the lock tests' simulated clock ($STUB_STATE/clock)
 # Every call is also appended to $STUB_STATE/calls.log ("gh ..."), interleaved with crane's.
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
 #   GH_SNAPSHOT_PLAN=<file>  each DELETE first copies <file> to $STUB_STATE/plan-at-delete.<pkg>.<id>.json
@@ -372,6 +379,9 @@ set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
 printf '%s\n' "$*" >> "$STATE/gh.log"
 printf 'gh %s\n' "$*" >> "$STATE/calls.log"
+if [ -n "${GH_CALL_SECONDS:-}" ] && [ -f "$STATE/clock" ]; then
+  read -r c < "$STATE/clock"; echo "$((c + GH_CALL_SECONDS))" > "$STATE/clock"
+fi
 if [ "${1:-}" = auth ] && [ "${2:-}" = token ]; then echo stub-token; exit 0; fi
 [ "${1:-}" = api ] || { echo "stub gh: unsupported: $*" >&2; exit 2; }
 shift
@@ -1649,29 +1659,60 @@ echo ""
 echo "=== (y) ghcr-publish-lock.sh ==="
 LOCK="$REPO_ROOT/scripts/ghcr-publish-lock.sh"
 SLEEPBIN="$SANDBOX/sleepbin"; mkdir -p "$SLEEPBIN"
+# The lock's wait measures its time limit on the clock (date +%s). Here that is a simulated
+# clock, $STUB_STATE/clock (epoch seconds, set by run_lock): the stub sleep advances it by its
+# argument, the stub gh by GH_CALL_SECONDS per call, and the stub timeout ends a call that
+# would run past its bound. Nothing really sleeps or waits.
 cat > "$SLEEPBIN/sleep" <<'STUB'
 #!/usr/bin/env bash
-# Stub sleep: logs its argument to $STUB_STATE/sleep.log; never sleeps.
+# Stub sleep: logs its argument to $STUB_STATE/sleep.log and advances the simulated clock by it;
+# never sleeps.
 printf '%s\n' "$*" >> "$STUB_STATE/sleep.log"
+if [ -f "$STUB_STATE/clock" ]; then read -r c < "$STUB_STATE/clock"; echo "$((c + $1))" > "$STUB_STATE/clock"; fi
 STUB
-chmod +x "$SLEEPBIN/sleep"
+cat > "$SLEEPBIN/date" <<'STUB'
+#!/usr/bin/env bash
+# Stub date: `date -u +%s` prints the simulated clock.
+[ "$*" = "-u +%s" ] || { echo "stub date: unsupported: $*" >&2; exit 2; }
+read -r c < "$STUB_STATE/clock"
+echo "$c"
+STUB
+cat > "$SLEEPBIN/timeout" <<'STUB'
+#!/usr/bin/env bash
+# Stub timeout <seconds> <command...>: logs <seconds> to $STUB_STATE/timeout.log and runs the
+# command. If the command took longer than <seconds> on the simulated clock, the clock is set to
+# its start + <seconds> and the stub exits 124, as coreutils timeout does when it ends a command.
+lim=$1
+shift
+printf '%s\n' "$lim" >> "$STUB_STATE/timeout.log"
+read -r t0 < "$STUB_STATE/clock"
+rc=0
+"$@" || rc=$?
+read -r t1 < "$STUB_STATE/clock"
+if [ "$((t1 - t0))" -gt "$lim" ]; then echo "$((t0 + lim))" > "$STUB_STATE/clock"; exit 124; fi
+exit "$rc"
+STUB
+chmod +x "$SLEEPBIN/sleep" "$SLEEPBIN/date" "$SLEEPBIN/timeout"
 # run_lock <args...>: run the lock script (GITHUB_REPOSITORY from $LOCK_REPO, default
-# test-org/test-repo). Sets $OUTPUT and $RC. With the stub sleep a wait that never ends (e.g.
-# one whose timeout branch is gone) would spin forever, so lock_watchdog kills a run still going
-# after $LOCK_WATCHDOG seconds (default 120; a normal run takes well under one): RC is then 124
-# and OUTPUT says so, and the case's checks fail instead of the suite hanging. Portable: a
-# background loop with the real sleep, ps and kill, not GNU timeout.
+# test-org/test-repo; the stub sleep, date and timeout from $LOCK_STUBS, default $SLEEPBIN; the
+# simulated clock starting at $LOCK_T0). Sets $OUTPUT and $RC. With the stub sleep a wait that
+# never ends (e.g. one whose timeout branch is gone) would spin forever, so lock_watchdog kills
+# a run still going after $LOCK_WATCHDOG seconds (default 120; a normal run takes well under
+# one): RC is then 124 and OUTPUT says so, and the case's checks fail instead of the suite
+# hanging. Portable: a background loop with the real sleep, ps and kill, not GNU timeout.
 LOCK_RUNS=0
+LOCK_T0=1800000000
 run_lock() {
   local rc=0 pid limit="${LOCK_WATCHDOG:-120}" mark
   LOCK_RUNS=$((LOCK_RUNS + 1))
   mark="$STATE/lock-done.${LOCK_RUNS}"
   : > "$STATE/gh.log"; : > "$STATE/calls.log"; : > "$STATE/sleep.log"; : > "$STATE/deleted.log"
+  : > "$STATE/timeout.log"; echo "$LOCK_T0" > "$STATE/clock"
   # lock.out exists even if the child dies before its redirection (e.g. killed for memory):
   # that is a failed case (its RC), never a `cat` error that ends the suite under set -e.
   : > "$STATE/lock.out"
   rm -f "$STATE"/count.* "$STATE/lock-killed"
-  PATH="$SLEEPBIN:$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$ORG" TMPDIR="$SANDBOX" \
+  PATH="${LOCK_STUBS:-$SLEEPBIN}:$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$ORG" TMPDIR="$SANDBOX" \
     GITHUB_REPOSITORY="${LOCK_REPO-test-org/test-repo}" bash "$LOCK" "$@" > "$STATE/lock.out" 2>&1 &
   pid=$!
   lock_watchdog "$pid" "$limit" "$mark" > /dev/null 2>&1 &
@@ -1783,6 +1824,39 @@ else
   GH_BUSY_STATUS=in_progress run_lock wait ghcr-cleanup.yml
   check "(y5) the default timeout is 90 minutes" \
     "$RC $(awk '{ s += $1 } END { print s }' "$STATE/sleep.log")" "1 5400"
+
+  # (y9) The time limit is a deadline on the clock, not a sum of the backoff: time spent in API
+  #      calls counts too (review 5003343308), and each gh api call is bounded by the time left
+  #      (coreutils timeout; here the stub, on the simulated clock). GH_CALL_SECONDS makes each
+  #      call take that long.
+  timeouts() { paste -sd' ' - < "$STATE/timeout.log"; }
+  GH_BUSY_STATUS=in_progress GH_CALL_SECONDS=20 run_lock wait --timeout-minutes 1 ghcr-cleanup.yml
+  check "(y9) 20 s calls, --timeout-minutes 1, a cleanup in progress: exit 1 after sleeping 15s, 5s" \
+    "$RC $(sleeps)" "1 15 5"
+  check "(y9) ... each call bounded by the time left: 60s, 25s, then 1s (the least it gets)" "$(timeouts)" "60 25 1"
+  check_grep "(y9) ... the call cut off at the deadline says so, and the job fails" \
+    "^::error::GHCR publish lock: .*no answer within the 1s left of the 1 min wait.*1 min of waiting are spent"
+  GH_CALL_SECONDS=6000 run_lock wait ghcr-cleanup.yml
+  check "(y9) a call that never answers ends the wait at the 90-minute deadline: exit 1, no sleep" \
+    "$RC $(sleeps) $(timeouts)" "1  5400"
+  check_grep "(y9) ... ::error:: names the cut-off call" "^::error::.*no answer within the 5400s left of the 90 min wait"
+  GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=2 GH_CALL_SECONDS=10 run_lock wait ghcr-cleanup.yml
+  check "(y9) 10 s calls, a cleanup in progress for two looks: exit 0 after 15s, 30s" "$RC $(sleeps)" "0 15 30"
+  check "(y9) ... the bound shrinks by the time spent, calls included: 5400s, 5375s, 5335s" "$(timeouts)" "5400 5375 5335"
+  check_grep "(y9) ... the time waited counts the calls" "Next look in 30s \(waited 35s of 5400s\)"
+  # Without timeout on PATH a call is not bounded, but the deadline is still checked after each
+  # look. MINBIN has only what the lock, its stubs and run_lock need (the last rm on PATH: a
+  # wrapper earlier on it may run the next one), and no timeout.
+  MINBIN="$SANDBOX/minbin" NOTIMEOUT="$SANDBOX/notimeout"
+  mkdir -p "$MINBIN" "$NOTIMEOUT"
+  for t in bash cat cut dirname grep jq mktemp ps sed sleep tr; do ln -sf "$(type -P "$t")" "$MINBIN/$t"; done
+  ln -sf "$(type -ap rm | tail -n 1)" "$MINBIN/rm"
+  ln -sf "$SLEEPBIN/sleep" "$NOTIMEOUT/sleep"; ln -sf "$SLEEPBIN/date" "$NOTIMEOUT/date"
+  check "(y9) control: no timeout on the reduced PATH" "$(PATH="$NOTIMEOUT:$BIN:$MINBIN" command -v timeout || true)" ""
+  LOCK_STUBS="$NOTIMEOUT" PATH="$MINBIN" GH_BUSY_STATUS=in_progress GH_CALL_SECONDS=4000 run_lock wait ghcr-cleanup.yml
+  check "(y9) no timeout, 4000 s calls, a cleanup in progress: exit 1 after one 15s sleep (the second look ends past the deadline)" \
+    "$RC $(sleeps) $(timeouts)" "1 15 "
+  check_grep "(y9) ... ::error:: says the 90 min are spent" "^::error::GHCR publish lock: still ghcr-cleanup\.yml: 1 run\(s\) in_progress after 90 min"
 
   run_lock check build.yml
   check "(y6) check, nothing active: exit 0, no output" "$RC|$OUTPUT" "0|"
