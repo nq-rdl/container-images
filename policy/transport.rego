@@ -62,15 +62,15 @@ _fetch_items contains [label, [instr, v], [v, helpers.shell_word(v)], v] if {
 }
 
 _fetch_items contains [label, [instr, src], [src], src] if {
-	some [label, instr, src] in _add_sources
+	some [label, instr, _, src] in _add_sources
 }
 
-# ADD sources: every argument but the last (the destination), as [label, instruction, source].
-# A shell-form source is a shell word, and BuildKit removes its quotes and escapes before it
-# decides whether it is a URL (ADD "https://..." fetches); an exec-form (JSON) source is taken
-# as written.
-_add_sources contains [label, instr, _add_source(instr, src)] if {
-	some [kind, label, instr] in helpers.build_steps
+# ADD sources: every argument but the last (the destination), as [label, instruction, index,
+# source]. A shell-form source is a shell word, and BuildKit removes its quotes and escapes
+# before it decides whether it is a URL (ADD "https://..." fetches); an exec-form (JSON) source
+# is taken as written.
+_add_sources contains [label, instr, i, _add_source(instr, src)] if {
+	some [i, kind, label, instr] in helpers.build_steps_at
 	kind == "add"
 	some src in array.slice(instr.Value, 0, count(instr.Value) - 1)
 }
@@ -230,13 +230,46 @@ deny contains msg if {
 # A remote ADD bypasses the repo's download idiom (curl + sha256sum -c) unless it pins the
 # content with --checksum. The parser drops ONBUILD flags, so a remote ONBUILD ADD never shows
 # a --checksum and is always denied (fail-closed).
+#
+# A source that starts with a variable (ADD ${ARCHIVE_URL} /tmp/) is read as each value the
+# ARG defaults and ENV values its stage can see give it (helpers.expand_word); a remote value
+# counts like a literal one. A value with a part the stage does not set, where the text before
+# that part could still begin a remote URL ("" for ${UNSET}, "http" for http${S}://...), may
+# be remote and is denied too (fail-closed). A local source with a variable later in it
+# (files/app-${VERSION}.tgz) is not affected. A --build-arg override is not seen.
+_remote_url := `(?i)^(?:https?://|git://|git@|ssh://)`
+
+_remote_schemes := ["https://", "http://", "git://", "ssh://", "git@"]
+
+_unset_may_be_remote(v) if {
+	contains(v, "$")
+	head := lower(split(v, "$")[0])
+	some scheme in _remote_schemes
+	startswith(scheme, head)
+}
+
 deny contains msg if {
-	some [label, instr, src] in _add_sources
-	regex.match(`(?i)^(?:https?://|git://|git@|ssh://)`, src)
+	some [label, instr, i, src] in _add_sources
+	some v in helpers.expand_word(src, i)
+	regex.match(_remote_url, v)
 	not _has_checksum(instr)
 	not waived("no_remote_add")
-	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, src, _remote_add_fix(label)])
+	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, _add_shown(src, v), _remote_add_fix(label)])
 }
+
+deny contains msg if {
+	some [label, instr, i, src] in _add_sources
+	some v in helpers.expand_word(src, i)
+	not regex.match(_remote_url, v)
+	_unset_may_be_remote(v)
+	not _has_checksum(instr)
+	not waived("no_remote_add")
+	msg := sprintf("[no_remote_add] %s %s has no --checksum, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)", [label, src])
+}
+
+_add_shown(src, v) := src if src == v
+
+_add_shown(src, v) := sprintf("%s (%s)", [src, v]) if src != v
 
 _remote_add_fix("ADD") := "has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c"
 

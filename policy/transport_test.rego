@@ -400,6 +400,63 @@ test_remote_add_reads_the_source_as_buildkit_does if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _add(["--checksum=sha256:abc"], ["\"http://example.com/a.tgz\"", "/tmp/"])
 }
 
+_argi(v) := {"Cmd": "arg", "Value": [v]}
+
+_url_arg := _argi("ARCHIVE_URL=https://example.com/a.tgz")
+
+# An ADD source that starts with a variable is resolved from the ARG defaults and ENV values its
+# stage can see (helpers.expand_word); a remote value needs --checksum like a literal one.
+test_remote_add_resolves_variables if {
+	every fixture in [
+		[_ubi_from, _url_arg, {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "add", "Flags": [], "Value": ["$ARCHIVE_URL", "/tmp/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "add", "Flags": [], "Value": ["\"${ARCHIVE_URL}\"", "/tmp/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "add", "JSON": true, "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "onbuild", "SubCmd": "ADD", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "env", "Value": ["BASE", "https://example.com", "="]}, _argi("URL=${BASE}/a.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${URL}", "/tmp/"]}],
+		[_url_arg, _ubi_from, _argi("ARCHIVE_URL"), {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["${URL:-https://example.com/a.tgz}", "/tmp/"]}],
+		[_ubi_from, _argi("PROTO=https"), {"Cmd": "add", "Flags": [], "Value": ["${PROTO}://example.com/a.tgz", "/tmp/"]}],
+		[_ubi_from, _argi("REPO=git@github.com:x/y.git"), {"Cmd": "add", "Flags": [], "Value": ["${REPO}", "/src/"]}],
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+}
+
+# A source that starts with a variable this stage does not set (declared nowhere, an ARG with
+# no default, a global ARG not redeclared, a later ARG), or whose literal start could still
+# begin a URL (http${S}://...), may be remote: it needs --checksum or COPY (fail-closed).
+test_remote_add_unset_variable_fails_closed if {
+	every fixture in [
+		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, _argi("ARCHIVE_URL"), {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_url_arg, _ubi_from, {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}, _url_arg],
+		[_ubi_from, _argi("S=s"), {"Cmd": "add", "Flags": [], "Value": ["http${S}://example.com/a.tgz", "/tmp/"]}],
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+}
+
+test_allows_local_or_pinned_variable_add if {
+	every fixture in [
+		[_ubi_from, _argi("SRC=files/a.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${SRC}", "/tmp/"]}],
+		[_ubi_from, _argi("DIR=files"), {"Cmd": "add", "Flags": [], "Value": ["${DIR}/a.tgz", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["files/${VERSION}.tgz", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["app-${VERSION}.tgz", "/opt/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["${UNSET_URL}", "/tmp/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "copy", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 0 with input as fixture
+	}
+}
+
+test_remote_add_variable_messages if {
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD ${ARCHIVE_URL} (https://example.com/a.tgz) has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as [_ubi_from, _url_arg, {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}]
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD ${ARCHIVE_URL} has no --checksum, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)"} with input as [_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}]
+}
+
 test_remote_add_message if {
 	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD https://example.com/a.tgz has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as [
 		_ubi_from,

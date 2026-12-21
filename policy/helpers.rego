@@ -16,13 +16,16 @@ final_stage_instructions contains instruction if {
 # ("RUN", "ONBUILD RUN"). A trigger runs in every build FROM the image, so the rules that
 # read build steps hold it to the same standard. The dockerfile parser drops a trigger's
 # flags: an ONBUILD instruction's Flags is always empty.
-build_steps contains [lower(instr.Cmd), upper(instr.Cmd), instr] if {
-	some instr in input
+build_steps contains [kind, label, instr] if some [_, kind, label, instr] in build_steps_at
+
+# The same, with each step's index in input first: [index, kind, label, instruction].
+build_steps_at contains [i, lower(instr.Cmd), upper(instr.Cmd), instr] if {
+	some i, instr in input
 	instr.Cmd != "onbuild"
 }
 
-build_steps contains [lower(instr.SubCmd), concat(" ", ["ONBUILD", upper(instr.SubCmd)]), instr] if {
-	some instr in input
+build_steps_at contains [i, lower(instr.SubCmd), concat(" ", ["ONBUILD", upper(instr.SubCmd)]), instr] if {
+	some i, instr in input
 	instr.Cmd == "onbuild"
 }
 

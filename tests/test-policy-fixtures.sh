@@ -30,6 +30,8 @@
 #   - reading only the RUN text as written (no word-by-word view) fails
 #     transport-quoted-options and transport-delimiters;
 #   - ending --insecure at whitespace only fails transport-delimiters (the ENV line);
+#   - testing the ADD source as written (no helpers.shell_word or helpers.expand_word) fails
+#     transport-add-forms and transport-add-variables;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -369,6 +371,26 @@ ADD ["https://example.com/b.tgz", "/tmp/"]
 ADD 'git@github.com:example/c.git' /tmp/c
 ADD --checksum=sha256:${SUM} "https://example.com/d.tgz" /tmp/
 ADD --checksum=sha256:${SUM} ["https://example.com/e.tgz", "/tmp/"]
+USER 1001
+EOF
+
+# An ADD source that starts with a variable is resolved from the ARG and ENV values its stage
+# sees; one this stage does not set may be remote and fails closed.
+run_case transport-add-variables policy-fixture <<EOF
+ARG BASE_URL=https://example.com
+FROM ${UBI}
+ARG ARCHIVE_URL=https://example.com/a.tgz
+# expect: [no_remote_add]
+ADD \${ARCHIVE_URL} /tmp/
+ARG BASE_URL
+# expect: [no_remote_add]
+ADD "\${BASE_URL}/b.tgz" /tmp/
+# expect: [no_remote_add]
+ADD \${UNSET_URL} /tmp/
+ARG SRC=files/c.tgz
+ADD \${SRC} /tmp/
+ADD files/app-\${UNSET_VERSION}.tgz /tmp/
+ADD --checksum=sha256:${SUM} \${ARCHIVE_URL} /tmp/
 USER 1001
 EOF
 
