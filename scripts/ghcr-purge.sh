@@ -1,84 +1,401 @@
 #!/usr/bin/env bash
-# One-time, reachability-safe GHCR cleanup for THIS repo's packages.
-# Keeps every tagged version AND every child manifest referenced by a tagged
-# index (multi-arch safe). Dry-run by default; pass --apply to delete.
-# Scope: images/*/ names plus their {service}-ubi{N} -> {service} aliases.
-# Never touches packages outside that allowlist. Fail-closed on resolve errors.
+# Reachability-safe GHCR cleanup for THIS repo's packages (issue #64). Dry-run by default.
+#
+# For each allowlisted package it lists every version (GitHub Packages API), every registry tag
+# (crane ls: ALL tags, not only image.yaml's) and every version's manifest (crane manifest), then
+# lets the pure selector scripts/ghcr-cleanup-select.jq decide. A version is deleted only when
+# nothing reaches it from a retention root:
+#   - a tag (registry or API);
+#   - a digest pinned in the repo: ghcr.io/<org>/<pkg>[:tag]@sha256:<64hex> in
+#     images/*/Containerfile or docker-bake.hcl;
+#   - an untagged version younger than --min-age-days (newest of created_at/updated_at);
+#   - the newest --keep-superseded superseded builds no other rule keeps (rollback headroom);
+# or from the closure of those: index children (each platform, buildx attestation manifests) and
+# any manifest whose .subject is kept (referrers). A package that cannot be proven safe (a tag
+# racing the listing, an unfetchable manifest, a dangling reference, more than --max-delete
+# deletions) is aborted: nothing in it is deleted.
+#
+# Usage (from the repo root):
+#   scripts/ghcr-purge.sh [--apply] [--package NAME]... [--min-age-days N] [--keep-superseded N]
+#                         [--max-delete N] [--plan-out FILE]
+#     --apply             delete the selected versions (default: report only)
+#     --package NAME      limit to this package (repeatable); it must be allowlisted
+#     --min-age-days N    keep untagged versions active within N days (default 30, minimum 1)
+#     --keep-superseded N keep the newest N superseded builds (default 1)
+#     --max-delete N      abort a package that would lose more than N versions (default 100)
+#     --plan-out FILE     write the plan (and, with --apply, what was deleted) as JSON
+#
+# Allowlist: `name:` of every images/*/image.yaml whose directory has a Containerfile (it must
+# equal the directory name, which build.yml publishes), plus the {service} alias of each
+# {service}-ubi{N} name. Nothing else is ever listed or deleted. A package the API answers 404
+# for (e.g. an alias never published) is skipped.
+#
+# Race safety (build.yml publishes without a concurrency group, so a build can overlap a run):
+#   - min-age >= 1 day: a child pushed just before its index is never a candidate;
+#   - busy guard: with GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml (comma/space list) and
+#     GITHUB_REPOSITORY=owner/repo, any queued/in-progress/waiting/requested/pending run of those
+#     workflows ends the run (exit 0) before listing, and again before the first DELETE;
+#   - with --apply, each package's tags are re-resolved right before its DELETEs, and the package
+#     is skipped if any tag was added, removed or moved since planning;
+#   - DELETEs go parents first; a version whose parent's DELETE failed is not deleted;
+#   - post-apply verify: every tag and repo pin of a package that lost versions must still
+#     resolve, with all its children; otherwise the restore commands are printed.
+# Deleted versions can be restored for 30 days:
+#   gh api -X POST /orgs/<org>/packages/container/<pkg>/versions/<id>/restore
+#
+# Environment: GHCR_ORG (default nq-rdl); gh credentials (GH_TOKEN or `gh auth login`) that can
+# list, and with --apply delete, the org's package versions; crane logged in to ghcr.io for
+# private packages; NOW_EPOCH overrides the clock (tests); GITHUB_STEP_SUMMARY, when set,
+# receives the per-package table.
+#
+# Exit: 0 every package planned (and applied) cleanly, or a build was running when the run
+# started; 1 a package aborted, a DELETE failed, or post-apply verify failed; 2 usage or setup
+# error.
+# Tests: tests/test-ghcr-cleanup.sh (`pixi run test-ghcr-cleanup`).
 set -euo pipefail
 
+die() { echo "ERROR: $*" >&2; exit 2; }
+usage() { sed -n '/^# Usage/,/^#     --plan-out/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+SELECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ghcr-cleanup-select.jq"
+[ -f "$SELECT" ] || die "selector not found: ${SELECT}"
+
 ORG="${GHCR_ORG:-nq-rdl}"
+ORG="${ORG,,}"
 APPLY=0
-[ "${1:-}" = "--apply" ] && APPLY=1
+MIN_AGE_DAYS=30
+KEEP_SUPERSEDED=1
+MAX_DELETE=100
+PLAN_OUT=""
+PACKAGES=()
 
-TOKEN="${GHCR_TOKEN:-$(gh auth token 2>/dev/null || true)}"
-[ -n "$TOKEN" ] || { echo "ERROR: no token (set GHCR_TOKEN or run 'gh auth login')" >&2; exit 1; }
-export GH_TOKEN="$TOKEN"   # gh api and skopeo use the SAME credential
-GHCR_USER="${GHCR_USER:-$(gh api user --jq .login 2>/dev/null || true)}"
-[ -n "$GHCR_USER" ] || { echo "ERROR: cannot resolve GHCR username (set GHCR_USER)" >&2; exit 1; }
+need_int() { [[ "$2" =~ ^[0-9]+$ ]] || die "$1 needs a non-negative integer (got '$2')"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --package|--min-age-days|--keep-superseded|--max-delete|--plan-out)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case "$1" in
+        --package) PACKAGES+=("$2") ;;
+        --min-age-days) need_int "$1" "$2"; MIN_AGE_DAYS=$((10#$2)) ;;
+        --keep-superseded) need_int "$1" "$2"; KEEP_SUPERSEDED=$((10#$2)) ;;
+        --max-delete) need_int "$1" "$2"; MAX_DELETE=$((10#$2)) ;;
+        --plan-out) PLAN_OUT="$2" ;;
+      esac
+      shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1 (see --help)" ;;
+  esac
+  shift
+done
+[ "$MIN_AGE_DAYS" -ge 1 ] \
+  || die "--min-age-days must be at least 1 (a just-pushed child is unreferenced until its index lands)"
+[[ "$ORG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid GHCR_ORG '${ORG}'"
+NOW="${NOW_EPOCH:-$(date -u +%s)}"
+[[ "$NOW" =~ ^[0-9]+$ ]] || die "NOW_EPOCH must be epoch seconds (got '${NOW}')"
 
-if [ "$APPLY" = 1 ]; then MODE=APPLY; else MODE=DRY-RUN; fi
+[ -d images ] || die "run from the repo root (no images/ in $(pwd))"
+for t in gh crane jq; do command -v "$t" > /dev/null 2>&1 || die "${t} not found on PATH"; done
 
-# Build the allowlist: image dirs + stripped aliases.
+# ---------------------------------------------------------------------------------------------
+# Allowlist
+# ---------------------------------------------------------------------------------------------
 declare -A ALLOW=()
-for d in images/*/; do
-  name=$(basename "$d")
-  [ -f "${d}Containerfile" ] || continue
+shopt -s nullglob
+for yaml in images/*/image.yaml; do
+  dir=$(dirname "$yaml")
+  [ -f "${dir}/Containerfile" ] || continue
+  name=$(sed -nE 's/^name:[[:space:]]*["'\'']?([^"'\''#[:space:]]+)["'\'']?[[:space:]]*(#.*)?$/\1/p' "$yaml" | head -n 1)
+  [[ "$name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "${yaml}: no valid top-level name:"
+  # build.yml publishes ghcr.io/<owner>/<directory>: a different name: would allowlist a package
+  # this repo does not publish and leave the published one out.
+  [ "$name" = "$(basename "$dir")" ] || die "${yaml}: name: ${name} differs from its directory ($(basename "$dir"))"
   ALLOW["$name"]=1
   if [[ "$name" =~ ^(.+)-ubi[0-9]+$ ]]; then ALLOW["${BASH_REMATCH[1]}"]=1; fi
 done
-allow_keys="${!ALLOW[*]}"
-echo "Allowlisted packages: ${allow_keys:-(none)}"
-echo "Mode: ${MODE}"
-echo
+for cf in images/*/Containerfile; do
+  [ -f "$(dirname "$cf")/image.yaml" ] || echo "WARN: $(dirname "$cf") has no image.yaml; not allowlisted"
+done
+shopt -u nullglob
+mapfile -t ALL < <(printf '%s\n' "${!ALLOW[@]}" | sed '/^$/d' | sort)
+if [ "${#PACKAGES[@]}" -gt 0 ]; then
+  for p in "${PACKAGES[@]}"; do
+    [ -n "${ALLOW[$p]:-}" ] || die "--package ${p} is not allowlisted (allowlist: ${ALL[*]:-none})"
+  done
+  mapfile -t TARGETS < <(printf '%s\n' "${PACKAGES[@]}" | sort -u)
+else
+  TARGETS=("${ALL[@]}")
+fi
 
-total_del=0
-for pkg in "${!ALLOW[@]}"; do
-  versions=$(gh api "/orgs/${ORG}/packages/container/${pkg}/versions" --paginate 2>/dev/null || echo "")
-  [ -n "$versions" ] || { echo "skip ${pkg}: not found / unreadable"; continue; }
+if [ "$APPLY" = 1 ]; then MODE=APPLY; else MODE=DRY-RUN; fi
+echo "GHCR cleanup for ghcr.io/${ORG}: ${MODE}; min-age ${MIN_AGE_DAYS}d, keep-superseded ${KEEP_SUPERSEDED}, max-delete ${MAX_DELETE}"
+echo "Packages: ${TARGETS[*]:-(none)}"
 
-  declare -A KEEP=()
-  resolve_ok=1
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 
-  # Keep every tagged version's own digest.
-  while IFS= read -r d; do
-    [ -n "$d" ] && KEEP["$d"]=1
-  done < <(echo "$versions" | jq -r '.[] | select((.metadata.container.tags // []) | length > 0) | .name')
+summary() { if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$@" >> "$GITHUB_STEP_SUMMARY"; fi; }
 
-  # Keep every child manifest referenced by a tagged index (multi-arch safe).
-  while IFS= read -r tagged; do
-    [ -z "$tagged" ] && continue
-    raw=$(skopeo inspect --raw --creds "${GHCR_USER}:${TOKEN}" "docker://ghcr.io/${ORG}/${pkg}@${tagged}" 2>/dev/null || true)
-    if [ -z "$raw" ] || ! jq -e . >/dev/null 2>&1 <<< "$raw"; then
-      echo "  WARN ${pkg}: cannot resolve/parse ${tagged} — keeping ALL versions (fail-closed)"
-      resolve_ok=0
-      break
-    fi
-    while IFS= read -r child; do
-      [ -n "$child" ] && KEEP["$child"]=1
-    done < <(jq -r 'if (.manifests | type) == "array" then .manifests[].digest else empty end' <<< "$raw")
-  done < <(echo "$versions" | jq -r '.[] | select((.metadata.container.tags // []) | length > 0) | .name')
-
-  if [ "$resolve_ok" -ne 1 ]; then unset KEEP; continue; fi
-
-  while IFS=$'\t' read -r vid vname vtags; do
-    [ -z "$vid" ] && continue
-    if [ -n "${KEEP[$vname]:-}" ]; then
-      echo "  KEEP   ${pkg} ${vname} [${vtags}]"
-    else
-      echo "  DELETE ${pkg} ${vname} [${vtags}]"
-      total_del=$((total_del + 1))
-      if [ "$APPLY" = 1 ]; then
-        gh api --method DELETE "/orgs/${ORG}/packages/container/${pkg}/versions/${vid}"
+# ---------------------------------------------------------------------------------------------
+# Busy guard: returns 0 (and sets BUSY) while a listed workflow has a pending or running run.
+# A failed query exits 1: nothing else proves that no build is publishing.
+# ---------------------------------------------------------------------------------------------
+BUSY=""
+busy() {
+  [ -n "${GHCR_CLEANUP_BUSY_WORKFLOWS:-}" ] || return 1
+  local repo="${GITHUB_REPOSITORY:-}" wf st n
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+    || die "GHCR_CLEANUP_BUSY_WORKFLOWS needs GITHUB_REPOSITORY=owner/repo"
+  for wf in ${GHCR_CLEANUP_BUSY_WORKFLOWS//,/ }; do
+    for st in queued in_progress waiting requested pending; do
+      if ! n=$(gh api "repos/${repo}/actions/workflows/${wf}/runs?status=${st}&per_page=1" 2> "$WORK/busy.err" \
+               | jq -er '.total_count | numbers'); then
+        echo "ERROR: busy guard: cannot list ${wf} runs (status ${st}): $(tr '\n' ' ' < "$WORK/busy.err" | head -c 300)" >&2
+        echo "Nothing deleted: cannot prove that no ${wf} run is publishing."
+        exit 1
       fi
-    fi
-  done < <(echo "$versions" | jq -r '.[] | [(.id|tostring), .name, ((.metadata.container.tags // []) | join(","))] | @tsv')
+      if [ "$n" -gt 0 ]; then BUSY="${wf}: ${n} run(s) ${st}"; return 0; fi
+    done
+  done
+  return 1
+}
+# busy_exit <message> <exit code>
+busy_exit() {
+  echo "::notice::GHCR cleanup skipped: ${BUSY}. $1"
+  summary "GHCR cleanup skipped: ${BUSY}. $1"
+  exit "$2"
+}
 
-  unset KEEP
+if busy; then busy_exit "Nothing listed or deleted; the next run retries." 0; fi
+
+# ---------------------------------------------------------------------------------------------
+# Plan
+# ---------------------------------------------------------------------------------------------
+# Repo pins: every ghcr.io/<org>/<pkg>[:tag]@sha256:<64hex>, comment lines included (keeping a
+# version is always safe).
+PIN_FILES=()
+for f in images/*/Containerfile docker-bake.hcl; do if [ -f "$f" ]; then PIN_FILES+=("$f"); fi; done
+pins_of() {
+  local re="ghcr\\.io/${ORG}/${1//./\\.}(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}"
+  if [ "${#PIN_FILES[@]}" -gt 0 ]; then
+    { grep -hoE "$re" "${PIN_FILES[@]}" || true; } | sed 's/.*@//' | sort -u
+  fi | jq -R . | jq -s .
+}
+
+# resolve_tags <pkg> <out.json>: {"<tag>": "<digest>"} for every registry tag; 1 on failure
+# (the reason is in $WORK/crane.err).
+resolve_tags() {
+  local pkg=$1 out=$2 tag dig
+  crane ls "ghcr.io/${ORG}/${pkg}" > "$WORK/tags.txt" 2> "$WORK/crane.err" || return 1
+  : > "$WORK/tags.ndjson"
+  while IFS= read -r tag; do
+    [ -n "$tag" ] || continue
+    dig=$(crane digest "ghcr.io/${ORG}/${pkg}:${tag}" 2> "$WORK/crane.err") || return 1
+    if ! [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      echo "bad digest '${dig}' for tag ${tag}" > "$WORK/crane.err"; return 1
+    fi
+    jq -nc --arg t "$tag" --arg d "$dig" '{key: $t, value: $d}' >> "$WORK/tags.ndjson"
+  done < "$WORK/tags.txt"
+  jq -s from_entries "$WORK/tags.ndjson" > "$out"
+}
+
+oneline() { tr '\n' ' ' < "$1" | head -c "${2:-300}"; }
+
+# result <pkg> <status> <reason>: a plan entry made without the selector (skip / early abort).
+result() {
+  jq -n --arg p "$1" --arg s "$2" --arg r "$3" \
+    '{package: $p, status: $s, reason: $r, notes: [], keep: [], delete: []}' > "$WORK/$1/plan.json"
+}
+
+plan_package() {
+  local pkg=$1 d="$WORK/$1" dig
+  mkdir -p "$d"
+  if ! gh api --paginate --slurp "/orgs/${ORG}/packages/container/${pkg}/versions?per_page=100" \
+         > "$d/pages.json" 2> "$d/gh.err"; then
+    if grep -q 'HTTP 404' "$d/gh.err"; then result "$pkg" skip "package not found (HTTP 404)"
+    else result "$pkg" abort "cannot list versions: $(oneline "$d/gh.err")"; fi
+    return
+  fi
+  if ! jq -e 'if type == "array" and all(.[]; type == "array") then add // [] else error("unexpected response") end' \
+         "$d/pages.json" > "$d/versions.json" 2> "$d/jq.err"; then
+    result "$pkg" abort "cannot parse the versions listing: $(oneline "$d/jq.err")"; return
+  fi
+  if ! resolve_tags "$pkg" "$d/tags.json"; then
+    result "$pkg" abort "cannot resolve registry tags: $(oneline "$WORK/crane.err")"; return
+  fi
+  pins_of "$pkg" > "$d/pins.json"
+  : > "$d/manifests.ndjson"
+  while IFS= read -r dig; do
+    if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/m.json" 2> "$d/crane.err" \
+         && jq -e 'type == "object"' "$d/m.json" > /dev/null 2>&1; then
+      jq -c --arg k "$dig" '{key: $k, value: .}' "$d/m.json" >> "$d/manifests.ndjson"
+    else
+      echo "  WARN   ${pkg}: cannot fetch ${dig}: $(oneline "$d/crane.err" 200)"
+      jq -nc --arg k "$dig" '{key: $k, value: null}' >> "$d/manifests.ndjson"
+    fi
+  done < <(jq -r '.[].name | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$d/versions.json")
+  jq -s from_entries "$d/manifests.ndjson" > "$d/manifests.json"
+  jq -n --arg pkg "$pkg" --slurpfile v "$d/versions.json" --slurpfile t "$d/tags.json" \
+        --slurpfile p "$d/pins.json" --slurpfile m "$d/manifests.json" --argjson now "$NOW" \
+        --argjson age "$MIN_AGE_DAYS" --argjson ks "$KEEP_SUPERSEDED" --argjson max "$MAX_DELETE" \
+        '{package: $pkg, versions: $v[0], tag_digests: $t[0], pins: $p[0], manifests: $m[0],
+          now: $now, min_age_days: $age, keep_superseded: $ks, max_delete: $max}' > "$d/input.json"
+  if ! jq -f "$SELECT" "$d/input.json" > "$d/plan.json" 2> "$d/jq.err"; then
+    result "$pkg" abort "selector failed: $(oneline "$d/jq.err")"
+  fi
+}
+
+print_plan() {
+  jq -r '
+    (if .status == "ok" then
+       (.keep[] | "  KEEP   \(.digest) id=\(.id) \(.why)\(if (.tags | length) > 0 then " [\(.tags | join(","))]" else "" end)"),
+       (.delete[] | "  DELETE \(.digest) id=\(.id) created=\(.created_at)"),
+       (.notes[] | "  NOTE   \(.)")
+     else empty end),
+    (if .status == "ok" then "\(.package): keep \(.keep | length), delete \(.delete | length)"
+     elif .status == "skip" then "SKIP \(.package): \(.reason)"
+     else "ABORT \(.package): \(.reason) (nothing deleted)" end)' "$WORK/$1/plan.json"
+}
+
+for pkg in "${TARGETS[@]}"; do
+  echo ""
+  echo "== ${pkg}"
+  plan_package "$pkg"
+  print_plan "$pkg"
 done
 
-echo
+write_plan() {
+  [ -n "$PLAN_OUT" ] && [ "${#TARGETS[@]}" -gt 0 ] || return 0
+  local files=() pkg
+  for pkg in "${TARGETS[@]}"; do files+=("$WORK/$pkg/plan.json"); done
+  jq -s --arg org "$ORG" --arg mode "$MODE" --argjson now "$NOW" --argjson age "$MIN_AGE_DAYS" \
+        --argjson ks "$KEEP_SUPERSEDED" --argjson max "$MAX_DELETE" \
+        '{org: $org, mode: $mode, now: $now, min_age_days: $age, keep_superseded: $ks, max_delete: $max,
+          packages: .}' "${files[@]}" > "$PLAN_OUT"
+}
+write_plan
+
+RC=0
+for pkg in "${TARGETS[@]}"; do
+  if [ "$(jq -r .status "$WORK/$pkg/plan.json")" = abort ]; then RC=1; fi
+done
+
+# ---------------------------------------------------------------------------------------------
+# Apply
+# ---------------------------------------------------------------------------------------------
+# verify <pkg>: every kept tagged or pinned digest still resolves, recursively through its index
+# children. Prints what is missing; 1 if anything is.
+verify() {
+  local pkg=$1 d="$WORK/$1" dig bad=0 queue=()
+  local -A seen=()
+  mapfile -t queue < <(jq -r '.keep[] | select(.why == "tagged" or .why == "pinned") | .digest' "$d/plan.json")
+  while [ "${#queue[@]}" -gt 0 ]; do
+    dig=${queue[0]}; queue=("${queue[@]:1}")
+    [ -z "${seen[$dig]:-}" ] || continue
+    seen[$dig]=1
+    if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/v.json" 2> "$d/crane.err"; then
+      mapfile -t -O "${#queue[@]}" queue < <(jq -r '(.manifests // [])[]? | .digest // empty' "$d/v.json" 2> /dev/null)
+    else
+      echo "  VERIFY FAILED ${pkg}: ${dig}: $(oneline "$d/crane.err" 200)"
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+# mark_abort <pkg> <reason>: turn an ok plan into an abort before any DELETE.
+mark_abort() {
+  echo "ABORT $1: $2 (nothing deleted; the next run re-plans)"
+  jq --arg r "$2" '.status = "abort" | .reason = $r' "$WORK/$1/plan.json" > "$WORK/$1/p.json"
+  mv "$WORK/$1/p.json" "$WORK/$1/plan.json"
+  RC=1
+}
+
+apply_package() {
+  local pkg=$1 d="$WORK/$1" id dig parents p verify_status=skipped
+  local -A failed=()
+  : > "$d/deleted.ndjson"; : > "$d/failed.ndjson"; : > "$d/skipped.ndjson"
+  if ! resolve_tags "$pkg" "$d/tags.now.json"; then
+    mark_abort "$pkg" "cannot re-resolve tags before deleting: $(oneline "$WORK/crane.err" 200)"; return
+  fi
+  if [ "$(jq -cS . "$d/tags.json")" != "$(jq -cS . "$d/tags.now.json")" ]; then
+    mark_abort "$pkg" "tags changed since planning"; return
+  fi
+  while IFS=$'\t' read -r id dig parents; do
+    for p in $parents; do
+      if [ -n "${failed[$p]:-}" ]; then
+        echo "  SKIP   ${dig} id=${id}: its parent ${p} was not deleted"
+        failed[$dig]=1
+        echo "$id" >> "$d/skipped.ndjson"
+        continue 2
+      fi
+    done
+    if gh api --method DELETE "/orgs/${ORG}/packages/container/${pkg}/versions/${id}" > /dev/null 2> "$d/gh.err"; then
+      echo "  DELETED ${dig} id=${id}"
+      echo "$id" >> "$d/deleted.ndjson"
+    else
+      echo "  DELETE FAILED ${pkg} ${dig} id=${id}: $(oneline "$d/gh.err" 200)"
+      failed[$dig]=1
+      jq -nc --argjson id "$id" --arg e "$(oneline "$d/gh.err" 200)" '{id: $id, error: $e}' >> "$d/failed.ndjson"
+      RC=1
+    fi
+  done < <(jq -r '.delete[] | [(.id | tostring), .digest, (.parents | join(" "))] | @tsv' "$d/plan.json")
+
+  if [ -s "$d/deleted.ndjson" ]; then
+    if verify "$pkg"; then
+      verify_status=ok
+    else
+      verify_status=failed
+      RC=1
+      echo "  Restore what was deleted from ${pkg} (possible for 30 days):"
+      jq -r --arg org "$ORG" --arg pkg "$pkg" \
+        '"    gh api -X POST /orgs/\($org)/packages/container/\($pkg)/versions/\(.)/restore"' "$d/deleted.ndjson"
+    fi
+  fi
+  jq --slurpfile del "$d/deleted.ndjson" --slurpfile fail "$d/failed.ndjson" \
+     --slurpfile skip "$d/skipped.ndjson" --arg v "$verify_status" \
+     '.applied = {deleted: $del, failed: $fail, skipped: $skip, verify: $v}' "$d/plan.json" > "$d/p.json"
+  mv "$d/p.json" "$d/plan.json"
+}
+
 if [ "$APPLY" = 1 ]; then
-  echo "Deleted ${total_del} version(s)."
-else
-  echo "Would delete ${total_del} version(s). Re-run with --apply to perform deletions."
+  echo ""
+  # Planning aborts (RC=1) still fail the run.
+  if busy; then busy_exit "Nothing deleted (the plan above was not applied); the next run retries." "$RC"; fi
+  for pkg in "${TARGETS[@]}"; do
+    [ "$(jq -r '.status == "ok" and (.delete | length) > 0' "$WORK/$pkg/plan.json")" = true ] || continue
+    echo "== apply ${pkg}"
+    apply_package "$pkg"
+  done
+  write_plan
 fi
+
+# ---------------------------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------------------------
+TABLE=("| package | status | tags | keep | delete | deleted | note |" "|---|---|---|---|---|---|---|")
+for pkg in "${TARGETS[@]}"; do
+  TABLE+=("$(jq -r '
+    "| \(.package) | \(.status) | \([.keep[].tags[]] | length) | \(.keep | length) | \(.delete | length) | "
+    + (if .applied then "\(.applied.deleted | length)"
+         + ([ (if (.applied.failed | length) > 0 then "\(.applied.failed | length) failed" else empty end),
+              (if (.applied.skipped | length) > 0 then "\(.applied.skipped | length) skipped" else empty end) ]
+            | if length > 0 then " (\(join(", ")))" else "" end)
+       else "-" end)
+    + " | \(.reason // (if .applied then "verify \(.applied.verify)" else "" end) | gsub("[|]"; "/")) |"' \
+    "$WORK/$pkg/plan.json")")
+done
+echo ""
+echo "Mode: ${MODE}"
+printf '%s\n' "${TABLE[@]}"
+summary "## GHCR cleanup (${MODE})" "" \
+  "min-age ${MIN_AGE_DAYS}d, keep-superseded ${KEEP_SUPERSEDED}, max-delete ${MAX_DELETE}" "" "${TABLE[@]}"
+if [ "$APPLY" = 1 ]; then
+  echo "Deleted versions can be restored for 30 days: gh api -X POST /orgs/${ORG}/packages/container/<pkg>/versions/<id>/restore (ids in the plan)."
+else
+  echo "Report only: nothing was deleted. Re-run with --apply to delete the versions marked DELETE."
+fi
+if [ "$RC" -ne 0 ]; then
+  echo "Exit 1: a package aborted, a DELETE failed or post-apply verify failed (see ABORT / FAILED lines)."
+fi
+exit "$RC"

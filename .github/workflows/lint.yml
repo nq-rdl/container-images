@@ -59,3 +59,14 @@ jobs:
 
       - name: Run changie length linter tests
         run: python3 -m unittest discover -s tests -p test_check_changie_length.py
+
+  # Hermetic (stub gh + stub crane, temp sandbox): needs only bash and the runner's jq. Here
+  # rather than in validate-base-pins.yml because Lint runs on every PR, so a change to the
+  # cleanup script, selector, workflow or test is always tested.
+  ghcr-cleanup-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test GHCR cleanup selector and script (offline, hermetic)
+        run: bash tests/test-ghcr-cleanup.sh

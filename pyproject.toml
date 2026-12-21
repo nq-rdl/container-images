@@ -45,6 +45,10 @@ policy-check-chained-bases-reachable = "bash tests/test-chained-bases-reachable.
 policy-check-crane-pin = "bash tests/test-crane-version-sync.sh"
 # Hermetic (temp sandbox; no network): fixture cases for the check above.
 test-crane-version-sync-fixtures = "bash tests/test-crane-version-sync-fixtures.sh"
+# Hermetic (stub gh + stub crane, temp sandbox; no network): the GHCR cleanup selector
+# (scripts/ghcr-cleanup-select.jq) and orchestrator (scripts/ghcr-purge.sh). CI runs it in
+# lint.yml and as the pre-flight of every .github/workflows/ghcr-cleanup.yml run.
+test-ghcr-cleanup = "bash tests/test-ghcr-cleanup.sh"
 repin-chained-bases = "scripts/repin-chained-base.sh"
 test-repin-chained-base = "bash tests/test-repin-chained-base.sh"
 test-proxy-ca-probe-report = "bash tests/test-proxy-ca-probe-report.sh"
@@ -66,6 +70,7 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 # test-chained-bases-pinned-fixtures and test-crane-version-sync-fixtures are hermetic too
 # (temp sandbox) and belong here.
 # test-changie-length is hermetic too (unittest over temp dirs) and belongs here.
+# test-ghcr-cleanup is hermetic too (stub gh + stub crane, temp sandbox) and belongs here.
 [tool.pixi.tasks.policy-check]
 depends-on = [
     "policy-check-containerfiles",
@@ -79,6 +84,7 @@ depends-on = [
     "test-repin-chained-base",
     "test-proxy-ca-probe-report",
     "test-changie-length",
+    "test-ghcr-cleanup",
 ]
 
 [tool.pixi.tasks.lint-all]

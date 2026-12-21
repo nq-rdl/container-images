@@ -1,0 +1,638 @@
+#!/usr/bin/env bash
+# Offline, hermetic test suite for the GHCR cleanup: scripts/ghcr-purge.sh (I/O orchestrator)
+# and scripts/ghcr-cleanup-select.jq (pure reachability selector).
+#
+# Each case runs the REAL script from a temporary sandbox repo (its own images/ tree and
+# docker-bake.hcl) with a stub `gh` and a stub `crane` first on PATH. The stubs serve fixture
+# package graphs from $SANDBOX/fixtures and log every call; the gh stub records DELETEs, and the
+# crane stub then answers MANIFEST_UNKNOWN for deleted digests, like the registry would. No
+# network, no real gh/crane, no credentials. Needs bash and jq only (CI: ubuntu-latest jq 1.7).
+#
+# Fixture digests are sha256:<id zero-padded to 64 digits>, so version id 108 is ...0108.
+# multi-ubi9 (multi-arch, buildx-style attestations), now = 2026-12-21, min-age 30 days:
+#   KEEP  101 index tagged latest,1.0 -> 102 amd64, 103 arm64, 104 attestation (subject 102)
+#   KEEP  105 index with registry tag 0.9 only (absent from the API tags and image.yaml) -> 106, 107
+#   DEL   108 old untagged index (tag moved on) -> 109, 110, 111 attestation (subject 109)
+#   KEEP  112 old untagged index pinned by images/chain-ubi9/Containerfile -> 113
+#   DEL   114 old orphan manifest (a lookalike pin of multi-ubi9-extra must not protect it)
+#   KEEP  115 young untagged manifest; 116 young index -> its OLD child 117
+#   DEL   118 old orphan index -> 119 (and live 102, which stays)
+#   KEEP  120 untagged manifest whose .subject is live 103 (referrer)
+#   KEEP  121 old created_at but recent updated_at
+# With --keep-superseded 1 (the default) the newest orphan root, 108, and its graph are kept.
+# single-ubi9: KEEP 201 tagged single-arch manifest, 203 pinned in docker-bake.hcl; DEL 202.
+# single (the -ubiN alias): KEEP 301 tagged; DEL 302. broken-ubi9: the tagged index cannot be
+# fetched (UNAUTHORIZED) -> abort. race-ubi9: registry tag `new` points outside the listing ->
+# abort. fhir-jit has a fixture but no images/ dir: it must never be requested.
+#
+# TDD: written before the rewrite. Against the previous script (skopeo, API tags as the only
+# roots, flags ignored) 82 of 102 checks failed; the 20 that passed are met by a no-op run
+# (exit 0, no DELETE, the shared allowlist rule). Given a stub skopeo it deleted registry-only-tagged 105-107, pinned
+# 112/113 and 203, young 115-117 and 121, and referrer 120. Mutation evidence (temp copies, not
+# committed): removing any retention root, the child or referrer closure, the depth ordering,
+# the race / unfetchable / dangling / max-delete aborts, the unparseable-timestamp rule,
+# keep-superseded, the tag re-check, the failed-parent skip, the busy re-check, the post-apply
+# verify, the pin-regex boundary, the 404 skip or the name/directory check fails a case.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="$REPO_ROOT/scripts/ghcr-purge.sh"
+SELECT="$REPO_ROOT/scripts/ghcr-cleanup-select.jq"
+[ -f "$SCRIPT" ] || { echo "ERROR: script not found: $SCRIPT"; exit 1; }
+command -v jq >/dev/null 2>&1 || { echo "ERROR: jq is required"; exit 1; }
+
+# The script reads these; a CI job's own values must not leak into the cases.
+unset GITHUB_STEP_SUMMARY GITHUB_REPOSITORY GHCR_CLEANUP_BUSY_WORKFLOWS GHCR_ORG NOW_EPOCH
+
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+REPO="$SANDBOX/repo"      # sandbox repo root (images/, docker-bake.hcl)
+FIX="$SANDBOX/fixtures"   # fixtures/<pkg>/{versions.json,tags.json,manifests/<hex>.json}
+STATE="$SANDBOX/state"    # stub logs and counters
+BIN="$SANDBOX/bin"        # stub gh + crane
+mkdir -p "$REPO/images" "$FIX" "$STATE" "$BIN"
+
+NOW=$(jq -n '"2026-12-21T00:00:00Z" | fromdateiso8601')
+ORG=test-org
+
+D() { printf 'sha256:%064d' "$1"; }
+hex() { printf '%s' "${1#sha256:}"; }
+
+# ---------------------------------------------------------------------------
+# Fixture builders
+# ---------------------------------------------------------------------------
+# verd <pkg> <id> <digest> <created_at> [<updated_at>] [<API tags, comma-separated>]
+verd() {
+  local pkg=$1 id=$2 dig=$3 created=$4 updated=${5:-} tags=${6:-}
+  [ -n "$updated" ] || updated=$created
+  mkdir -p "$FIX/$pkg/manifests"
+  jq -nc --argjson id "$id" --arg name "$dig" --arg c "$created" --arg u "$updated" --arg t "$tags" \
+    '{id: $id, name: $name, url: "https://api.github.com/stub/\($id)", created_at: $c, updated_at: $u,
+      metadata: {package_type: "container",
+                 container: {tags: ($t | if . == "" then [] else split(",") end)}}}' \
+    >> "$FIX/$pkg/versions.ndjson"
+}
+ver() { local pkg=$1 id=$2; shift 2; verd "$pkg" "$id" "$(D "$id")" "$@"; }
+
+# imgd <pkg> <digest> [<subject digest>]: image manifest (an attestation when a subject is given).
+imgd() {
+  local pkg=$1 dig=$2 subj=${3:-}
+  mkdir -p "$FIX/$pkg/manifests"
+  jq -n --arg s "$subj" '
+    {schemaVersion: 2, mediaType: "application/vnd.oci.image.manifest.v1+json",
+     config: {mediaType: "application/vnd.oci.image.config.v1+json", digest: "sha256:\("c" * 64)", size: 1},
+     layers: []}
+    + (if $s == "" then {} else
+        {artifactType: "application/vnd.docker.attestation.manifest.v1+json",
+         subject: {mediaType: "application/vnd.oci.image.manifest.v1+json", digest: $s, size: 1}} end)' \
+    > "$FIX/$pkg/manifests/$(hex "$dig").json"
+}
+img() { local pkg=$1 id=$2 subj=${3:-}; imgd "$pkg" "$(D "$id")" "${subj:+$(D "$subj")}"; }
+
+# idxd <pkg> <digest> <child digest>=<os/arch> ...: image index.
+idxd() {
+  local pkg=$1 dig=$2; shift 2
+  mkdir -p "$FIX/$pkg/manifests"
+  printf '%s\n' "$@" | jq -R 'split("=") | {mediaType: "application/vnd.oci.image.manifest.v1+json",
+      digest: .[0], size: 1, platform: (.[1] | split("/") | {os: .[0], architecture: .[1]})}' \
+    | jq -s '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: .}' \
+    > "$FIX/$pkg/manifests/$(hex "$dig").json"
+}
+# idx <pkg> <id> <child id>=<os/arch> ...
+idx() {
+  local pkg=$1 id=$2 c kids=(); shift 2
+  for c in "$@"; do kids+=("$(D "${c%%=*}")=${c#*=}"); done
+  idxd "$pkg" "$(D "$id")" "${kids[@]}"
+}
+# tagmap <pkg> <tag>=<digest> ...: the registry's tags (crane ls / crane digest).
+tagmap() {
+  local pkg=$1; shift
+  mkdir -p "$FIX/$pkg"
+  printf '%s\n' "$@" | jq -R 'split("=") | {key: .[0], value: .[1]}' | jq -s from_entries \
+    > "$FIX/$pkg/tags.json"
+}
+seal() { jq -s . "$FIX/$1/versions.ndjson" > "$FIX/$1/versions.json"; }
+
+# image_dir <dir> [name] [no-containerfile]: a sandbox images/<dir> with image.yaml (+ Containerfile).
+image_dir() {
+  local dir=$1 name=${2:-$1} cf=${3:-}
+  mkdir -p "$REPO/images/$dir"
+  printf 'name: %s\ndescription: fixture\ntags:\n  - "1.0"\n  - "latest"\n' "$name" \
+    > "$REPO/images/$dir/image.yaml"
+  if [ "$cf" != "no-containerfile" ]; then
+    printf 'FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:%s\n' "$(printf 'a%.0s' {1..64})" \
+      > "$REPO/images/$dir/Containerfile"
+  fi
+}
+
+OLD_A=2026-01-10T00:00:00Z
+T101=2026-11-01T08:00:00Z
+# --- multi-ubi9 -------------------------------------------------------------
+P=multi-ubi9
+ver $P 101 "$T101" "" latest,1.0; idx $P 101 102=linux/amd64 103=linux/arm64 104=unknown/unknown
+ver $P 102 "$T101"; img $P 102
+ver $P 103 "$T101"; img $P 103
+ver $P 104 "$T101"; img $P 104 102
+ver $P 105 "$OLD_A"; idx $P 105 106=linux/amd64 107=linux/arm64
+ver $P 106 "$OLD_A"; img $P 106
+ver $P 107 "$OLD_A"; img $P 107
+ver $P 108 2026-10-01T00:00:00Z; idx $P 108 109=linux/amd64 110=linux/arm64 111=unknown/unknown
+ver $P 109 2026-10-01T00:00:00Z; img $P 109
+ver $P 110 2026-10-01T00:00:00Z; img $P 110
+ver $P 111 2026-10-01T00:00:00Z; img $P 111 109
+ver $P 112 2026-02-01T00:00:00Z; idx $P 112 113=linux/amd64
+ver $P 113 2026-02-01T00:00:00Z; img $P 113
+ver $P 114 2026-05-01T00:00:00Z; img $P 114
+ver $P 115 2026-12-15T00:00:00Z; img $P 115
+ver $P 116 2026-12-10T00:00:00Z; idx $P 116 117=linux/amd64
+ver $P 117 2026-09-01T00:00:00Z; img $P 117
+ver $P 118 2026-06-01T00:00:00Z; idx $P 118 102=linux/amd64 119=linux/arm64
+ver $P 119 2026-06-01T00:00:00Z; img $P 119
+ver $P 120 2026-03-01T00:00:00Z; img $P 120 103
+ver $P 121 2026-04-01T00:00:00Z 2026-12-01T00:00:00Z; img $P 121
+seal $P
+tagmap $P "latest=$(D 101)" "1.0=$(D 101)" "0.9=$(D 105)"
+image_dir multi-ubi9
+
+# --- single-ubi9 + its alias `single` ---------------------------------------
+P=single-ubi9
+ver $P 201 "$OLD_A" "" latest; img $P 201
+ver $P 202 2026-01-02T00:00:00Z; img $P 202
+ver $P 203 2026-01-03T00:00:00Z; img $P 203
+seal $P
+tagmap $P "latest=$(D 201)"
+image_dir single-ubi9
+P=single
+ver $P 301 "$OLD_A" "" latest; img $P 301
+ver $P 302 2026-01-02T00:00:00Z; img $P 302
+seal $P
+tagmap $P "latest=$(D 301)"
+
+# --- chain-ubi9: pins multi-ubi9 112; a lookalike pin of multi-ubi9-extra must not pin 114 ----
+image_dir chain-ubi9
+cat > "$REPO/images/chain-ubi9/Containerfile" <<EOF
+# ghcr.io/${ORG}/multi-ubi9-extra:1.0@$(D 114)
+ARG BASE_CONTAINER=ghcr.io/${ORG}/multi-ubi9:1.0@$(D 112)
+# hadolint ignore=DL3006
+FROM \${BASE_CONTAINER}
+EOF
+cat > "$REPO/docker-bake.hcl" <<EOF
+target "single-pinned" {
+  args = { BASE_CONTAINER = "ghcr.io/${ORG}/single-ubi9@$(D 203)" }
+}
+EOF
+
+# --- broken-ubi9: tagged index unfetchable; race-ubi9: tag outside the listing ----------------
+P=broken-ubi9
+ver $P 401 "$OLD_A" "" latest; idx $P 401 402=linux/amd64
+ver $P 402 "$OLD_A"; img $P 402
+ver $P 403 "$OLD_A"; img $P 403
+seal $P
+tagmap $P "latest=$(D 401)"
+printf '%s\n' "$(D 401)" > "$FIX/$P/unauthorized"   # stub crane answers UNAUTHORIZED for these digests
+image_dir broken-ubi9
+P=race-ubi9
+ver $P 501 "$OLD_A" "" latest; img $P 501
+ver $P 502 "$OLD_A"; img $P 502
+seal $P
+tagmap $P "latest=$(D 501)" "new=$(D 599)"
+image_dir race-ubi9
+
+# --- not allowlisted ---------------------------------------------------------------------------
+image_dir docs-only-ubi9 docs-only-ubi9 no-containerfile   # image.yaml but no Containerfile
+P=fhir-jit                                                 # foreign package, fixture only
+ver $P 601 "$OLD_A"; img $P 601
+seal $P
+tagmap $P "latest=$(D 601)"
+
+# ---------------------------------------------------------------------------
+# Stubs
+# ---------------------------------------------------------------------------
+cat > "$BIN/gh" <<'STUB'
+#!/usr/bin/env bash
+# Stub gh. Serves fixtures for `gh api`; logs every call to $STUB_STATE/gh.log.
+#   GH_BUSY_STATUS=<status>  workflow-runs queries for that status report total_count 1
+#   GH_BUSY_AFTER_PLAN=1     ...but only once a package versions listing has been requested
+#   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
+#   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
+set -euo pipefail
+FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
+printf '%s\n' "$*" >> "$STATE/gh.log"
+if [ "${1:-}" = auth ] && [ "${2:-}" = token ]; then echo stub-token; exit 0; fi
+[ "${1:-}" = api ] || { echo "stub gh: unsupported: $*" >&2; exit 2; }
+shift
+method=GET slurp=0 path=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --method|-X) method="$2"; shift ;;
+    --paginate) ;;
+    --slurp) slurp=1 ;;
+    --jq|-q) shift ;;
+    -*) echo "stub gh: unsupported flag $1" >&2; exit 2 ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+path="${path#/}"
+not_found() { echo '{"message":"Not Found"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+case "$method $path" in
+  "GET user") echo stub-user ;;
+  "GET repos/"*"/actions/workflows/"*"/runs?"*)
+    if [ -n "${GH_RUNS_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    st="${path##*status=}"; st="${st%%&*}"; n=0
+    if [ "$st" = "${GH_BUSY_STATUS:-}" ]; then
+      if [ -z "${GH_BUSY_AFTER_PLAN:-}" ] || grep -q '/versions' "$STATE/gh.log"; then n=1; fi
+    fi
+    printf '{"total_count": %s, "workflow_runs": []}\n' "$n" ;;
+  "GET orgs/"*"/packages/container/"*"/versions"*)
+    rest="${path#orgs/}"; org="${rest%%/*}"; pkg="${rest#*/packages/container/}"; pkg="${pkg%%/*}"
+    [ "$org" = "$ORG" ] && [ -f "$FIX/$pkg/versions.json" ] || not_found
+    # Two-plus pages of 4, as `gh api --paginate` would fetch them.
+    if [ "$slurp" = 1 ]; then jq -c '[range(0; length; 4) as $i | .[$i:$i+4]]' "$FIX/$pkg/versions.json"
+    else jq -c 'range(0; length; 4) as $i | .[$i:$i+4]' "$FIX/$pkg/versions.json"; fi ;;
+  "DELETE orgs/"*"/packages/container/"*"/versions/"*)
+    rest="${path#orgs/}"; org="${rest%%/*}"; pkg="${rest#*/packages/container/}"; pkg="${pkg%%/*}"
+    id="${path##*/}"
+    [ "$org" = "$ORG" ] && [ -f "$FIX/$pkg/versions.json" ] || not_found
+    dig=$(jq -r --arg id "$id" '.[] | select((.id | tostring) == $id) | .name' "$FIX/$pkg/versions.json")
+    [ -n "$dig" ] || not_found
+    for f in ${GH_FAIL_DELETE_IDS:-}; do
+      if [ "$f" = "$id" ]; then echo '{"message":"Forbidden"}'; echo "gh: Forbidden (HTTP 403)" >&2; exit 1; fi
+    done
+    printf '%s %s %s\n' "$pkg" "$id" "$dig" >> "$STATE/deleted.log" ;;
+  *) echo "stub gh: unsupported: $method $path" >&2; exit 2 ;;
+esac
+STUB
+
+cat > "$BIN/crane" <<'STUB'
+#!/usr/bin/env bash
+# Stub crane: ls / digest / manifest from fixtures; logs every call to $STUB_STATE/crane.log.
+#   fixtures/<pkg>/unauthorized   digests whose manifest fetch fails with UNAUTHORIZED
+#   CRANE_MOVE_TAG=<pkg>:<tag>=<digest>  from the 2nd `crane digest` of that tag on, return <digest>
+#   CRANE_VERIFY_FAIL=<digest>    once anything was deleted, fetching <digest> fails
+# Digests the gh stub deleted answer MANIFEST_UNKNOWN, as the registry would.
+set -euo pipefail
+FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
+printf '%s\n' "$*" >> "$STATE/crane.log"
+cmd="${1:-}"; ref="${2:-}"
+case "$ref" in "ghcr.io/${ORG}/"*) ;; *) echo "DENIED: stub crane: unexpected ref '$ref'" >&2; exit 1 ;; esac
+rest="${ref#ghcr.io/"${ORG}"/}"
+unknown() { echo "MANIFEST_UNKNOWN: manifest unknown; $ref" >&2; exit 1; }
+case "$cmd" in
+  ls)
+    [ -f "$FIX/$rest/tags.json" ] || { echo "NAME_UNKNOWN: repository name not known" >&2; exit 1; }
+    jq -r 'keys_unsorted[]' "$FIX/$rest/tags.json" ;;
+  digest)
+    pkg="${rest%%:*}"; tag="${rest#*:}"
+    f="$STATE/count.digest.${pkg}.${tag}"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
+    if [ -n "${CRANE_MOVE_TAG:-}" ] && [ "${CRANE_MOVE_TAG%%=*}" = "${pkg}:${tag}" ] && [ "$n" -ge 2 ]; then
+      echo "${CRANE_MOVE_TAG#*=}"; exit 0
+    fi
+    d=$(jq -r --arg t "$tag" '.[$t] // empty' "$FIX/$pkg/tags.json" 2>/dev/null || true)
+    [ -n "$d" ] || unknown
+    echo "$d" ;;
+  manifest)
+    case "$rest" in
+      *@sha256:*) pkg="${rest%%@*}"; dig="${rest#*@}" ;;
+      *) pkg="${rest%%:*}"; dig=$(jq -r --arg t "${rest#*:}" '.[$t] // empty' "$FIX/$pkg/tags.json") ;;
+    esac
+    if [ -f "$FIX/$pkg/unauthorized" ] && grep -qxF "$dig" "$FIX/$pkg/unauthorized"; then
+      echo "UNAUTHORIZED: authentication required" >&2; exit 1
+    fi
+    if [ -s "$STATE/deleted.log" ]; then
+      if grep -qF " ${dig}" "$STATE/deleted.log"; then unknown; fi
+      if [ "${CRANE_VERIFY_FAIL:-}" = "$dig" ]; then unknown; fi
+    fi
+    [ -f "$FIX/$pkg/manifests/${dig#sha256:}.json" ] || unknown
+    cat "$FIX/$pkg/manifests/${dig#sha256:}.json" ;;
+  *) echo "stub crane: unsupported: $*" >&2; exit 2 ;;
+esac
+STUB
+chmod +x "$BIN/gh" "$BIN/crane"
+
+# ---------------------------------------------------------------------------
+# Harness
+# ---------------------------------------------------------------------------
+PASS_COUNT=0
+FAIL_COUNT=0
+pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+check() { if [ "$2" = "$3" ]; then pass_case "$1"; else fail_case "$1 (expected '$3', got '$2')"; fi; }
+check_grep() { if grep -qE -- "$2" <<<"$OUTPUT"; then pass_case "$1"; else fail_case "$1 (no /$2/ in output)"; echo "$OUTPUT" | tail -n 25 | sed 's/^/    | /'; fi; }
+
+# run_purge [args...]: run the real script from the sandbox repo. Extra env comes from the
+# caller's prefix assignments. Sets $OUTPUT, $RC; $PLAN is the --plan-out path.
+PLAN="$STATE/plan.json"
+run_purge() {
+  local rc=0 org="${GHCR_ORG:-$ORG}"
+  : > "$STATE/gh.log"; : > "$STATE/crane.log"; : > "$STATE/deleted.log"
+  rm -f "$STATE"/count.* "$PLAN"
+  OUTPUT=$(cd "${RUN_REPO:-$REPO}" && \
+    PATH="$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$org" \
+    GHCR_ORG="$org" NOW_EPOCH="$NOW" bash "$SCRIPT" "$@" 2>&1) || rc=$?
+  RC=$rc
+}
+# Ids deleted (gh DELETE log), in call order, space-separated.
+deleted_ids() { awk -v p="$1" '$1 == p { printf "%s%s", sep, $2; sep = " " }' "$STATE/deleted.log"; }
+# Ids the plan selects for deletion, in plan order / sorted.
+plan_delete() { jq -r --arg p "$1" '[.packages[] | select(.package == $p) | .delete[].id] | map(tostring) | join(" ")' "$PLAN" 2>/dev/null || true; }
+sorted() { tr ' ' '\n' <<<"$1" | grep -v '^$' | sort -n | paste -sd' ' -; }
+plan_field() { jq -r --arg p "$1" ".packages[] | select(.package == \$p) | $2" "$PLAN" 2>/dev/null || true; }
+why() { jq -r --arg p "$1" --argjson id "$2" '.packages[] | select(.package == $p) | .keep[] | select(.id == $id) | .why' "$PLAN" 2>/dev/null || true; }
+# order_ok <space-separated ids> <parent:child>...: every parent appears before its child.
+order_ok() {
+  local -A pos=()
+  local i=0 id pair
+  for id in $1; do pos[$id]=$i; i=$((i + 1)); done
+  shift
+  for pair in "$@"; do
+    [ -n "${pos[${pair%%:*}]:-}" ] && [ -n "${pos[${pair#*:}]:-}" ] || return 1
+    [ "${pos[${pair%%:*}]}" -lt "${pos[${pair#*:}]}" ] || return 1
+  done
+}
+MULTI_DEL="108 109 110 111 114 118 119"
+MULTI_EDGES=(108:109 108:110 108:111 111:109 118:119)
+
+# ---------------------------------------------------------------------------
+# (a) Full dry-run: allowlist, per-package plans, fail-closed aborts, no DELETE.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (a) full dry-run (default mode), --keep-superseded 0 ==="
+run_purge --keep-superseded 0 --plan-out "$PLAN"
+check "(a) exit 1: broken-ubi9 and race-ubi9 abort (fail-closed)" "$RC" 1
+check "(a) dry-run: no DELETE calls" "$(grep -c -- '--method DELETE' "$STATE/gh.log" || true)" 0
+requested=$(sed -nE 's#.*/packages/container/([^/]+)/versions.*#\1#p' "$STATE/gh.log" | sort -u | paste -sd' ' -)
+check "(a) allowlist: image.yaml names + -ubiN aliases, nothing else" "$requested" \
+  "broken broken-ubi9 chain chain-ubi9 multi multi-ubi9 race race-ubi9 single single-ubi9"
+check "(a) plan: multi-ubi9 delete set" "$(sorted "$(plan_delete multi-ubi9)")" "$MULTI_DEL"
+if order_ok "$(plan_delete multi-ubi9)" "${MULTI_EDGES[@]}"; then pass_case "(a) plan: parents before children"
+else fail_case "(a) plan: parents before children (order: $(plan_delete multi-ubi9))"; fi
+check "(a) KEEP 101 tagged index" "$(why multi-ubi9 101)" tagged
+for id in 102 103 104; do check "(a) KEEP ${id} (child of tagged 101)" "$(why multi-ubi9 "$id")" child-of-kept; done
+check "(a) KEEP 105: registry tag 0.9 absent from API tags and image.yaml" "$(why multi-ubi9 105)" tagged
+check "(a) KEEP 112: pinned by images/chain-ubi9/Containerfile" "$(why multi-ubi9 112)" pinned
+check "(a) KEEP 113: child of pinned 112" "$(why multi-ubi9 113)" child-of-kept
+check "(a) KEEP 115: younger than min-age" "$(why multi-ubi9 115)" younger-than-min-age
+check "(a) KEEP 116: young index" "$(why multi-ubi9 116)" younger-than-min-age
+check "(a) KEEP 117: old child of young 116 (graph-consistent min-age)" "$(why multi-ubi9 117)" child-of-kept
+check "(a) KEEP 120: referrer whose subject is live 103" "$(why multi-ubi9 120)" referrer-of-kept
+check "(a) KEEP 121: recent updated_at counts as young" "$(why multi-ubi9 121)" younger-than-min-age
+check "(a) plan: single-ubi9 deletes 202 only (203 pinned in docker-bake.hcl)" "$(plan_delete single-ubi9)" 202
+check "(a) KEEP 203 pinned via docker-bake.hcl" "$(why single-ubi9 203)" pinned
+check "(a) plan: alias 'single' processed (deletes 302)" "$(plan_delete single)" 302
+check "(a) broken-ubi9 aborts" "$(plan_field broken-ubi9 .status)" abort
+check "(a) broken-ubi9 deletes nothing" "$(plan_delete broken-ubi9)" ""
+check "(a) race-ubi9 aborts" "$(plan_field race-ubi9 .status)" abort
+check "(a) race-ubi9 deletes nothing" "$(plan_delete race-ubi9)" ""
+check_grep "(a) race-ubi9 abort names the tag whose digest is not listed" "race-ubi9: registry tag.*new=$(D 599)"
+check_grep "(a) broken-ubi9 abort says the manifest could not be fetched" "broken-ubi9.*(fetch|UNAUTHORIZED)"
+check "(a) 404 alias package is skipped" "$(plan_field chain .status)" skip
+check "(a) foreign package fhir-jit never requested" "$(grep -c 'fhir-jit' "$STATE/gh.log" "$STATE/crane.log" | awk -F: '{s += $2} END {print s}')" 0
+check "(a) docs-only-ubi9 (no Containerfile) never requested" "$(grep -c 'docs-only' "$STATE/gh.log" || true)" 0
+check_grep "(a) report says DRY-RUN" "DRY-RUN"
+
+# ---------------------------------------------------------------------------
+# (b) Dry-run of healthy packages exits 0 and deletes nothing.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (b) dry-run, healthy packages only ==="
+run_purge --package multi-ubi9 --package single-ubi9 --package single --keep-superseded 0 --plan-out "$PLAN"
+check "(b) exit 0" "$RC" 0
+check "(b) no DELETE calls" "$(grep -c -- '--method DELETE' "$STATE/gh.log" || true)" 0
+check "(b) only the named packages are listed" \
+  "$(sed -nE 's#.*/packages/container/([^/]+)/versions.*#\1#p' "$STATE/gh.log" | sort -u | paste -sd' ' -)" \
+  "multi-ubi9 single single-ubi9"
+
+# ---------------------------------------------------------------------------
+# (c) --apply deletes exactly the plan, parents first, and the post-apply verify passes.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (c) --apply ==="
+GITHUB_STEP_SUMMARY="$STATE/summary.md" run_purge --apply --package multi-ubi9 --package single-ubi9 \
+  --keep-superseded 0 --plan-out "$PLAN"
+check "(c) exit 0" "$RC" 0
+check "(c) DELETE set == plan (multi-ubi9)" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(c) DELETE order == plan order" "$(deleted_ids multi-ubi9)" "$(plan_delete multi-ubi9)"
+if order_ok "$(deleted_ids multi-ubi9)" "${MULTI_EDGES[@]}"; then pass_case "(c) DELETE log: parents before children"
+else fail_case "(c) DELETE log: parents before children (order: $(deleted_ids multi-ubi9))"; fi
+check "(c) single-ubi9 DELETE 202" "$(deleted_ids single-ubi9)" 202
+check "(c) plan records what was deleted" "$(plan_field multi-ubi9 '.applied.deleted | length')" 7
+check "(c) post-apply verify ok" "$(plan_field multi-ubi9 .applied.verify)" ok
+check_grep "(c) restore hint printed" "versions/<id>/restore|/restore"
+if grep -q 'multi-ubi9' "$STATE/summary.md" 2>/dev/null && grep -q '^|' "$STATE/summary.md"; then
+  pass_case "(c) per-package table written to GITHUB_STEP_SUMMARY"
+else fail_case "(c) per-package table written to GITHUB_STEP_SUMMARY"; fi
+
+# ---------------------------------------------------------------------------
+# (d) Default --keep-superseded 1 keeps the newest superseded build (108) and its graph.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (d) default --keep-superseded 1 ==="
+run_purge --package multi-ubi9 --plan-out "$PLAN"
+check "(d) exit 0" "$RC" 0
+check "(d) delete set without the newest superseded graph" "$(sorted "$(plan_delete multi-ubi9)")" "114 118 119"
+check "(d) KEEP 108 as superseded" "$(why multi-ubi9 108 | cut -d' ' -f1)" superseded
+for id in 109 110 111; do
+  w=$(why multi-ubi9 "$id")
+  case "$w" in child-of-kept|referrer-of-kept) pass_case "(d) KEEP ${id} with superseded 108 (${w})" ;;
+    *) fail_case "(d) KEEP ${id} with superseded 108 (got '${w}')" ;; esac
+done
+
+# ---------------------------------------------------------------------------
+# (e) --min-age-days is honoured (10 days: 116 and 121 become old; 115 is still young).
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (e) --min-age-days 10 ==="
+run_purge --package multi-ubi9 --keep-superseded 0 --min-age-days 10 --plan-out "$PLAN"
+check "(e) exit 0" "$RC" 0
+check "(e) delete set" "$(sorted "$(plan_delete multi-ubi9)")" "108 109 110 111 114 116 117 118 119 121"
+check "(e) KEEP 115 (6 days old)" "$(why multi-ubi9 115)" younger-than-min-age
+
+# ---------------------------------------------------------------------------
+# (f) Busy guard: a queued/in-progress build.yml run -> exit 0, nothing listed or deleted.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (f) busy guard ==="
+GH_BUSY_STATUS=in_progress GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+  run_purge --apply --keep-superseded 0 --plan-out "$PLAN"
+check "(f) exit 0" "$RC" 0
+check "(f) no package listed" "$(grep -c '/packages/' "$STATE/gh.log" || true)" 0
+check "(f) no crane call" "$(wc -l < "$STATE/crane.log" | tr -d ' ')" 0
+check_grep "(f) says a build is running" "build\.yml.*in_progress"
+n=$(grep -c 'repos/test-org/test-repo/actions/workflows/build.yml/runs?status=' "$STATE/gh.log" || true)
+if [ "$n" -ge 1 ]; then pass_case "(f) build.yml runs queried in GITHUB_REPOSITORY"
+else fail_case "(f) build.yml runs queried in GITHUB_REPOSITORY (no such gh call)"; fi
+
+echo ""
+echo "=== (g) busy guard re-checked before apply ==="
+GH_BUSY_STATUS=queued GH_BUSY_AFTER_PLAN=1 GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml \
+  GITHUB_REPOSITORY=test-org/test-repo run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(g) exit 0" "$RC" 0
+check "(g) planned" "$(sorted "$(plan_delete multi-ubi9)")" "$MULTI_DEL"
+check "(g) nothing deleted" "$(wc -l < "$STATE/deleted.log" | tr -d ' ')" 0
+check_grep "(g) says nothing was deleted because a build started" "[Nn]othing (was )?deleted"
+
+echo ""
+echo "=== (h) busy-guard query failure fails closed ==="
+GH_RUNS_FAIL=1 GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+  run_purge --apply --package multi-ubi9 --plan-out "$PLAN"
+if [ "$RC" -ne 0 ]; then pass_case "(h) non-zero exit ($RC)"; else fail_case "(h) expected non-zero exit"; fi
+check "(h) no package listed" "$(grep -c '/packages/' "$STATE/gh.log" || true)" 0
+
+# ---------------------------------------------------------------------------
+# (i) Circuit breaker.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (i) --max-delete 3 trips the breaker ==="
+run_purge --apply --package multi-ubi9 --keep-superseded 0 --max-delete 3 --plan-out "$PLAN"
+check "(i) exit 1" "$RC" 1
+check "(i) multi-ubi9 aborts" "$(plan_field multi-ubi9 .status)" abort
+check "(i) nothing deleted" "$(wc -l < "$STATE/deleted.log" | tr -d ' ')" 0
+check_grep "(i) reason names the breaker" "max-delete|max_delete"
+
+# ---------------------------------------------------------------------------
+# (j) Tag moved between plan and apply: that package is skipped, others still apply.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (j) tag moved between plan and apply ==="
+CRANE_MOVE_TAG="multi-ubi9:latest=$(D 105)" run_purge --apply --package multi-ubi9 --package single-ubi9 \
+  --keep-superseded 0 --plan-out "$PLAN"
+check "(j) exit 1" "$RC" 1
+check "(j) multi-ubi9: nothing deleted" "$(deleted_ids multi-ubi9)" ""
+check "(j) single-ubi9 still applied" "$(deleted_ids single-ubi9)" 202
+check_grep "(j) says the tags changed" "multi-ubi9.*(tag|tags) (changed|moved)"
+
+# ---------------------------------------------------------------------------
+# (k) DELETE failures: recorded, processing continues, exit non-zero; children of a failed
+#     parent are not deleted (the parent stays whole).
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (k) DELETE 403 on a leaf ==="
+GH_FAIL_DELETE_IDS=114 run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(k) exit 1" "$RC" 1
+check "(k) the other six deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "108 109 110 111 118 119"
+check_grep "(k) failure reported with the version id" "114.*(403|Forbidden)"
+
+echo ""
+echo "=== (k2) DELETE 403 on a parent keeps its children ==="
+GH_FAIL_DELETE_IDS=118 run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(k2) exit 1" "$RC" 1
+check "(k2) 119 (child of failed 118) not deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "108 109 110 111 114"
+check "(k2) plan records 118 failed and 119 skipped" \
+  "$(plan_field multi-ubi9 '[(.applied.failed | map(.id)), .applied.skipped] | map(map(tostring) | join(",")) | join(" ")')" "118 119"
+
+# ---------------------------------------------------------------------------
+# (l) Post-apply verify failure prints restore commands and exits non-zero.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (l) post-apply verify failure ==="
+CRANE_VERIFY_FAIL="$(D 103)" run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(l) exit 1" "$RC" 1
+check "(l) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
+check_grep "(l) restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+
+# ---------------------------------------------------------------------------
+# (m) Usage errors exit 2 before any API call.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (m) usage errors ==="
+for args in "--package fhir-jit" "--package docs-only-ubi9" "--min-age-days 0" "--max-delete x" "--bogus"; do
+  # shellcheck disable=SC2086  # word-splitting the case's arguments is intended
+  run_purge $args
+  check "(m) '${args}' exits 2" "$RC" 2
+  check "(m) '${args}' makes no gh call" "$(wc -l < "$STATE/gh.log" | tr -d ' ')" 0
+done
+
+echo ""
+echo "=== (m6) image.yaml name: differing from its directory is a config error ==="
+image_dir legacy-dir other-ubi9
+run_purge --package multi-ubi9
+check "(m6) exits 2" "$RC" 2
+check "(m6) makes no gh call" "$(wc -l < "$STATE/gh.log" | tr -d ' ')" 0
+check_grep "(m6) names the file and both names" "legacy-dir/image.yaml.*other-ubi9.*legacy-dir"
+rm -rf "$REPO/images/legacy-dir"
+
+# ---------------------------------------------------------------------------
+# (n) The real repo's GHCR pins are found: each ghcr.io/nq-rdl/<pkg>:<tag>@sha256 in
+#     images/*/Containerfile, served as an old untagged version, is kept as pinned.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (n) real repo pins ==="
+mapfile -t REAL_PINS < <(grep -hoE 'ghcr\.io/nq-rdl/[a-z0-9._-]+:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}' \
+  "$REPO_ROOT"/images/*/Containerfile | sed -E 's#^ghcr\.io/nq-rdl/##; s#:[^@]*@# #' | sort -u)
+if [ "${#REAL_PINS[@]}" -eq 0 ]; then
+  echo "SKIP: (n) no ghcr.io/nq-rdl pins in images/*/Containerfile"
+else
+  REAL="$SANDBOX/real"; mkdir -p "$REAL"
+  cp -R "$REPO_ROOT/images" "$REAL/images"
+  if [ -f "$REPO_ROOT/docker-bake.hcl" ]; then cp "$REPO_ROOT/docker-bake.hcl" "$REAL/"; fi
+  # Per pinned package: a tagged manifest, each repo-pinned digest and one unpinned orphan,
+  # all old and untagged except the first.
+  declare -A PIN_ID=() ORPHAN_ID=()
+  id=7000; pkgs=()
+  while read -r pkg pin; do
+    if [ -z "${ORPHAN_ID[$pkg]:-}" ]; then
+      rm -rf "${FIX:?}/$pkg"
+      id=$((id + 1)); verd "$pkg" "$id" "$(D "$id")" "$OLD_A" "" latest; imgd "$pkg" "$(D "$id")"
+      tagmap "$pkg" "latest=$(D "$id")"
+      id=$((id + 1)); verd "$pkg" "$id" "$(D "$id")" "$OLD_A"; imgd "$pkg" "$(D "$id")"
+      ORPHAN_ID[$pkg]=$id; pkgs+=(--package "$pkg")
+    fi
+    id=$((id + 1)); verd "$pkg" "$id" "$pin" "$OLD_A"; imgd "$pkg" "$pin"
+    PIN_ID["$pkg $pin"]=$id
+  done < <(printf '%s\n' "${REAL_PINS[@]}")
+  for pkg in "${!ORPHAN_ID[@]}"; do seal "$pkg"; done
+  RUN_REPO="$REAL" GHCR_ORG=nq-rdl run_purge "${pkgs[@]}" --keep-superseded 0 --plan-out "$PLAN"
+  check "(n) exit 0" "$RC" 0
+  for key in "${!PIN_ID[@]}"; do
+    pkg=${key%% *}
+    check "(n) ${pkg}: repo pin ${key##*sha256:} kept" "$(why "$pkg" "${PIN_ID[$key]}")" pinned
+  done
+  for pkg in "${!ORPHAN_ID[@]}"; do
+    check "(n) ${pkg}: unpinned orphan deleted" "$(plan_delete "$pkg")" "${ORPHAN_ID[$pkg]}"
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# (o) Pure selector spot checks (fail-closed paths the fixtures above do not reach).
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (o) selector ==="
+if [ ! -f "$SELECT" ]; then
+  fail_case "(o) selector not found: $SELECT"
+else
+  # sel <versions> <tag_digests> <manifests> -> .status + reason
+  sel() {
+    jq -n --argjson v "$1" --argjson t "$2" --argjson m "$3" --argjson now "$NOW" \
+      '{package: "p", versions: $v, tag_digests: $t, pins: [], manifests: $m, now: $now,
+        min_age_days: 30, keep_superseded: 0, max_delete: 100}' \
+      | jq -c -f "$SELECT" 2>&1 || true
+  }
+  V1="{\"id\":1,\"name\":\"$(D 1)\",\"created_at\":\"$OLD_A\",\"updated_at\":\"$OLD_A\",\"metadata\":{\"container\":{\"tags\":[\"latest\"]}}}"
+  V2="{\"id\":2,\"name\":\"$(D 2)\",\"created_at\":\"not-a-date\",\"updated_at\":null,\"metadata\":{\"container\":{\"tags\":[]}}}"
+  IDX1="{\"manifests\":[{\"digest\":\"$(D 9)\"}]}"
+  out=$(sel "[$V1]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":$IDX1}")
+  check "(o1) kept index referencing an unlisted digest aborts" "$(jq -r .status <<<"$out" 2>/dev/null)" abort
+  out=$(sel "[$V1,$V2]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":{},\"$(D 2)\":{}}")
+  check "(o2) unparseable timestamps are treated as young (kept)" \
+    "$(jq -r '[.status, (.delete | length)] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" "ok 0"
+  out=$(sel "[$V1,$V2]" "{}" "{\"$(D 1)\":{},\"$(D 2)\":null}")
+  check "(o3) an unfetchable manifest aborts the package" "$(jq -r .status <<<"$out" 2>/dev/null)" abort
+  out=$(sel "[$V1,{\"id\":3,\"name\":\"latest\"}]" "{}" "{\"$(D 1)\":{}}")
+  check "(o4) malformed version entry aborts" "$(jq -r .status <<<"$out" 2>/dev/null)" abort
+  out=$(sel "[$V1]" "{}" "{\"$(D 1)\":{}}")
+  check "(o5) API-tagged version kept although the registry lists no tag" \
+    "$(jq -r '[.status, .keep[0].why] | join(" ")' <<<"$out" 2>/dev/null)" "ok tagged"
+fi
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+echo ""
+echo "=================================================================="
+echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+echo "=================================================================="
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  exit 1
+fi
+exit 0
