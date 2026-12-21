@@ -118,9 +118,10 @@
 # Review then mutated read_base with a second generator (976 mutants) that also changes each number
 # inside a regex by +1 or -1 or to 0 (the bounds of digit classes and octal byte ranges), and drops
 # each element of a bracket expression and each ? quantifier. It ran 780 (it left out those that
-# change only a message, and some on the UTF-8 line), and 169 passed the suite. 58 of those made the
-# check pass a file PyYAML rejects, each through a bracket bound in the date (12), 4300-digit (11),
-# control-character (18) or UTF-8 (17) rule; 6 relaxed the fail-closed surrogate rule; and 8
+# change only a message, some on the UTF-8 line and about 24 others), and 169 passed the suite. 58
+# of those made the check pass a file PyYAML rejects, through the date (12), 4300-digit (11),
+# control-character (18) or UTF-8 (17) rule (most move a bracket bound; #277 drops a ? and #222
+# and #390-#396 drop a bracket element); 6 relaxed the fail-closed surrogate rule; and 8
 # hand-written mutants of the same ranges passed too. The (z) cases test those rules at the ends of
 # their ranges: each of the 72 passed the suite before (z) and fails (z1)-(z5) now. All 976 and the
 # 8 were then run against the suite with (z1)-(z6): 2 that review had not run passed it, though each
@@ -1554,8 +1555,8 @@ echo ""
 echo "=== (z) the ends of the ranges in read_base's bracket expressions -> exit 1 ==="
 # A second mutation sweep also changed the bounds inside bracket expressions: the digit classes of
 # the date and 4300-digit rules, and the octal byte ranges of the control-character and UTF-8
-# rules. 60 of its mutants passed the suite, and each made the check pass a file PyYAML rejects
-# (see the header). Each case below tests one rule at the ends of its ranges, and fails against
+# rules. 169 of its mutants passed the suite; 60 of those (58, plus 2 it had not run) made the
+# check pass a file PyYAML rejects (see the header). Each case below tests one rule at the ends of its ranges, and fails against
 # those mutants; (z5) and (z6) pin the surrogate rule's hex forms and the inner end of each range.
 # byte_case <label> <name> <message> <printf escape>...: like value_case, for bytes. Line 8 of each
 # image, a comment after the base: block, holds the bytes one escape stands for; printf makes them
