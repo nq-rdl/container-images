@@ -57,6 +57,9 @@
 #     transport-add-forms, and taking an exec-form source as written fails
 #     transport-add-exec-quoting; not expanding its variables (no helpers.expand_word) fails
 #     transport-add-variables-local;
+#   - accepting any --checksum= value fails transport-add-checksum-values; not expanding its
+#     variables, or taking only sha256 digests (no sha512, no Git commit hash), fails
+#     transport-add-checksum-digests;
 #   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone, or taking any
 #     word after the key as a value (2>/dev/null, a grep path), fails
 #     transport-hardening-commands; matching the keys in kebab-case only, or pip.conf with
@@ -747,6 +750,34 @@ ADD "\${SRC}" /tmp/d.tgz
 ADD ["\${SRC}", "/tmp/e.tgz"]
 ADD files/app-\${UNSET_VERSION}.tgz /tmp/
 ADD --checksum=sha256:${SUM} \${ARCHIVE_URL} /tmp/
+USER 1001
+EOF
+
+# --checksum pins the content only with a full digest (or, for a Git source, a full commit
+# hash) in every value it can take: BuildKit fetches the file unchecked for an empty one.
+run_case transport-add-checksum-values policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_remote_add]
+ADD --checksum= https://example.com/a.tgz /tmp/
+# expect: [no_remote_add]
+ADD --checksum=sha256:abc https://example.com/b.tgz /tmp/
+ARG C
+# expect: [no_remote_add]
+ADD --checksum=\${C} https://example.com/c.tgz /tmp/
+# expect: [no_remote_add]
+ADD --checksum=\${UNSET} ["https://example.com/d.tgz", "/tmp/"]
+# expect: [no_remote_add]
+ADD --checksum=3901bda15063 https://example.com/e.git /src/
+USER 1001
+EOF
+
+run_case transport-add-checksum-digests policy-fixture <<EOF
+FROM ${UBI}
+ADD --checksum="sha256:${SUM}" https://example.com/a.tgz /tmp/
+ARG D=sha256:${SUM}
+ADD --checksum=\${D} https://example.com/b.tgz /tmp/
+ADD --checksum=sha512:${SUM}${SUM} ["https://example.com/c.tgz", "/tmp/"]
+ADD --checksum=3901bda15063e8e8f62a0deace77b5788fa766a6 git@github.com:example/d.git /src/
 USER 1001
 EOF
 

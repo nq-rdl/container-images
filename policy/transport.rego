@@ -8,7 +8,7 @@ import data.helpers
 #                          may turn off TLS certificate or host verification.
 #   [no_signature_bypass]  package signature and digest checks stay on.
 #   [no_plaintext_http]    fetches use https://, not http://.
-#   [no_remote_add]        a remote ADD carries --checksum.
+#   [no_remote_add]        a remote ADD carries a --checksum digest.
 #
 # They apply to EVERY stage: a builder stage that fetches over an unverified channel
 # poisons the final image just as surely. ONBUILD triggers count as well, as they run in
@@ -589,8 +589,8 @@ deny contains msg if {
 }
 
 # A remote ADD bypasses the repo's download idiom (curl + sha256sum -c) unless it pins the
-# content with --checksum. The parser drops ONBUILD flags, so a remote ONBUILD ADD never shows
-# a --checksum and is always denied (fail-closed).
+# content with a --checksum digest (_has_checksum, below). The parser drops ONBUILD flags, so a
+# remote ONBUILD ADD never shows a --checksum and is always denied (fail-closed).
 #
 # A source that starts with a variable (ADD ${ARCHIVE_URL} /tmp/) is read as each value the
 # ARG defaults and ENV values its stage can see give it (helpers.expand_word); a remote value
@@ -613,9 +613,9 @@ deny contains msg if {
 	some [label, instr, i, src] in _add_sources
 	some v in helpers.expand_word(src, i)
 	regex.match(_remote_url, v)
-	not _has_checksum(instr)
+	not _has_checksum(instr, i)
 	not waived("no_remote_add")
-	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, _add_shown(src, v), _remote_add_fix(label)])
+	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, _add_shown(src, v), _remote_add_fix(label, instr)])
 }
 
 deny contains msg if {
@@ -623,20 +623,43 @@ deny contains msg if {
 	some v in helpers.expand_word(src, i)
 	not regex.match(_remote_url, v)
 	_unset_may_be_remote(v)
-	not _has_checksum(instr)
+	not _has_checksum(instr, i)
 	not waived("no_remote_add")
-	msg := sprintf("[no_remote_add] %s %s has no --checksum, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)", [label, src])
+	msg := sprintf("[no_remote_add] %s %s %s, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)", [label, src, _checksum_said(instr)])
 }
 
 _add_shown(src, v) := src if src == v
 
 _add_shown(src, v) := sprintf("%s (%s)", [src, v]) if src != v
 
-_remote_add_fix("ADD") := "has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c"
+_remote_add_fix("ADD", instr) := "has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c" if count(_checksum_flags(instr)) == 0
 
-_remote_add_fix("ONBUILD ADD") := "has no --checksum the policy can see (the parser drops ONBUILD flags); download with curl and verify with sha256sum -c in an ONBUILD RUN"
+_remote_add_fix("ADD", instr) := sprintf("%s; use --checksum=sha256:<64 hex digits> (a full commit hash for a Git source), or download with curl and verify with sha256sum -c", [_checksum_said(instr)]) if count(_checksum_flags(instr)) > 0
 
-_has_checksum(instr) if {
-	some f in instr.Flags
-	startswith(f, "--checksum=")
+_remote_add_fix("ONBUILD ADD", _) := "has no --checksum the policy can see (the parser drops ONBUILD flags); download with curl and verify with sha256sum -c in an ONBUILD RUN"
+
+_checksum_said(instr) := "has no --checksum" if count(_checksum_flags(instr)) == 0
+
+_checksum_said(instr) := sprintf("has %s, which is not a full digest in every value it can take", [concat(" ", _checksum_flags(instr))]) if count(_checksum_flags(instr)) > 0
+
+_checksum_flags(instr) := [f | some f in instr.Flags; startswith(f, "--checksum=")]
+
+# --checksum pins the content only with a full digest. BuildKit takes sha256:<64 hex digits>
+# (sha384:<96> and sha512:<128> parse too, though it compares them with the content's sha256,
+# so they fail the build), and for a Git source a commit hash, which it also accepts cut to a
+# few digits, so only a full 40 or 64 digit one is taken here. Hex digits are lower case, as
+# BuildKit requires. A value that is anything else either fails the build (a short or
+# upper-case digest) or pins nothing: --checksum= with an empty value fetches the file
+# unchecked. BuildKit removes the value's quotes and expands its variables, so it is read as a
+# source is (helpers.shell_words, helpers.expand_word), and every value it can take must be a
+# digest: an ARG with no default, or a variable this stage does not set, can leave it empty.
+_checksum_digest := `^(?:sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128}|[0-9a-f]{40}|[0-9a-f]{64})$`
+
+_has_checksum(instr, i) if {
+	some f in _checksum_flags(instr)
+	values := {v | some w in helpers.shell_words(substring(f, count("--checksum="), -1)); some v in helpers.expand_word(w, i)}
+	count(values) > 0
+	every v in values {
+		regex.match(_checksum_digest, v)
+	}
 }

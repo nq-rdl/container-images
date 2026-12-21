@@ -494,7 +494,7 @@ test_denies_plaintext_http if {
 test_denies_plaintext_http_add if {
 	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as [
 		_ubi_from,
-		{"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["http://example.com/a.tgz", "/tmp/"]},
+		{"Cmd": "add", "Flags": [_checksum], "Value": ["http://example.com/a.tgz", "/tmp/"]},
 	]
 }
 
@@ -807,6 +807,10 @@ test_plaintext_http_message if {
 
 # --- no_remote_add ---------------------------------------------------------------------
 
+_digest := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+_checksum := concat("=", ["--checksum", _digest])
+
 test_denies_remote_add_without_checksum if {
 	every src in ["https://example.com/a.tgz", "git@github.com:x/y.git", "git://example.com/y.git", "HTTPS://example.com/a.tgz"] {
 		count(_tag(deny, "[no_remote_add]")) == 1 with input as [
@@ -819,7 +823,7 @@ test_denies_remote_add_without_checksum if {
 test_allows_add_with_checksum_or_local_source if {
 	count(_tag(deny, "[no_remote_add]")) == 0 with input as [
 		_ubi_from,
-		{"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["https://example.com/a.tgz", "/tmp/"]},
+		{"Cmd": "add", "Flags": [_checksum], "Value": ["https://example.com/a.tgz", "/tmp/"]},
 	]
 	count(_tag(deny, "[no_remote_add]")) == 0 with input as [
 		_ubi_from,
@@ -828,6 +832,48 @@ test_allows_add_with_checksum_or_local_source if {
 }
 
 _add(flags, value) := [_ubi_from, {"Cmd": "add", "Flags": flags, "Value": value}]
+
+# --checksum pins the content only with a full digest: BuildKit (Docker 29.9, buildx 0.39) takes
+# sha256:<64 hex digits> (sha384 and sha512 parse too, but it compares them with the sha256 of
+# the content, so the build fails), or for a Git source a commit hash, which it also accepts
+# cut to a prefix. An empty --checksum= checks nothing and the build fetches the file; a value
+# its variables can leave empty or unresolved is the same. So every value the flag can take,
+# quotes removed and variables expanded as in the source, must be a full digest or a full
+# (40 or 64 digit) commit hash, in lower case as BuildKit requires.
+test_remote_add_checksum_must_be_a_digest if {
+	every fixture in [
+		_add(["--checksum="], ["https://example.com/a.tgz", "/tmp/"]),
+		_add(["--checksum=sha256:abc"], ["https://example.com/a.tgz", "/tmp/"]),
+		_add([concat("", ["--checksum=", substring(_digest, 0, 70)])], ["https://example.com/a.tgz", "/tmp/"]),
+		_add(["--checksum=sha256:5891B5B522D5DF086D0FF0B110FBD9D21BB4FC7163AF34D08286A2E846F6BE03"], ["https://example.com/a.tgz", "/tmp/"]),
+		_add([concat("", ["--checksum=SHA256:", substring(_digest, 7, -1)])], ["https://example.com/a.tgz", "/tmp/"]),
+		_add(["--checksum=md5:d41d8cd98f00b204e9800998ecf8427e"], ["https://example.com/a.tgz", "/tmp/"]),
+		_add(["--checksum=3901bda15063"], ["https://example.com/r.git", "/src/"]),
+		_add(["--checksum=${C}"], ["https://example.com/a.tgz", "/tmp/"]),
+		_exec_add(["--checksum=${C}"], ["https://example.com/a.tgz", "/tmp/"]),
+		[_ubi_from, _argi("C"), {"Cmd": "add", "Flags": ["--checksum=${C}"], "Value": ["https://example.com/a.tgz", "/tmp/"]}],
+		[_ubi_from, _argi("C="), _argi(concat("=", ["C", _digest])), {"Cmd": "add", "Flags": ["--checksum=$C"], "Value": ["https://example.com/a.tgz", "/tmp/"]}],
+		_add(["--checksum="], ["${UNSET_URL}", "/tmp/"]),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+
+	every fixture in [
+		_add([_checksum], ["https://example.com/a.tgz", "/tmp/"]),
+		_add([concat("", ["--checksum=\"", _digest, "\""])], ["https://example.com/a.tgz", "/tmp/"]),
+		_add([concat("", ["--checksum=sha384:", substring(concat("", [substring(_digest, 7, -1), substring(_digest, 7, -1)]), 0, 96)])], ["https://example.com/a.tgz", "/tmp/"]),
+		_add([concat("", ["--checksum=sha512:", substring(_digest, 7, -1), substring(_digest, 7, -1)])], ["https://example.com/a.tgz", "/tmp/"]),
+		[_ubi_from, _argi(concat("=", ["C", _digest])), {"Cmd": "add", "Flags": ["--checksum=${C}"], "Value": ["https://example.com/a.tgz", "/tmp/"]}],
+		[_ubi_from, _argi(concat("=", ["C", _digest])), {"Cmd": "add", "JSON": true, "Flags": ["--checksum=$C"], "Value": ["https://example.com/a.tgz", "/tmp/"]}],
+		_add(["--checksum=3901bda15063e8e8f62a0deace77b5788fa766a6"], ["git@github.com:x/y.git", "/src/"]),
+		_add([concat("", ["--checksum=", substring(_digest, 7, -1)])], ["https://example.com/r.git", "/src/"]),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 0 with input as fixture
+	}
+
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD https://example.com/a.tgz has --checksum=sha256:abc, which is not a full digest in every value it can take; use --checksum=sha256:<64 hex digits> (a full commit hash for a Git source), or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as _add(["--checksum=sha256:abc"], ["https://example.com/a.tgz", "/tmp/"])
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD ${UNSET_URL} has --checksum=, which is not a full digest in every value it can take, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)"} with input as _add(["--checksum="], ["${UNSET_URL}", "/tmp/"])
+}
 
 # BuildKit runs an exec-form (JSON) ADD source through the same shell-word lexer as a shell-form
 # one: quotes come off, escapes apply and variables expand, so each of these is fetched as a URL
@@ -847,9 +893,9 @@ test_remote_add_reads_exec_form_sources_as_shell_words if {
 		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
 	}
 	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD https://example.com/a.tgz has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as _exec_add([], ["'https://example.com/a.tgz'", "/tmp/"])
-	count(_tag(deny, "[no_remote_add]")) == 0 with input as _exec_add(["--checksum=sha256:abc"], ["'https://example.com/a.tgz'", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _exec_add([_checksum], ["'https://example.com/a.tgz'", "/tmp/"])
 	count(_tag(deny, "[no_remote_add]")) == 0 with input as _exec_add([], ["'files/a b.tgz'", "/tmp/"])
-	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _exec_add(["--checksum=sha256:abc"], ["\"http://example.com/a.tgz\"", "/tmp/"])
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _exec_add([_checksum], ["\"http://example.com/a.tgz\"", "/tmp/"])
 }
 
 # A "# escape=`" directive makes the backtick BuildKit's escape character in ADD sources and ENV
@@ -869,7 +915,7 @@ test_reads_backtick_escapes_in_buildkit_words if {
 	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg("CURL_FLAGS=--in`secure")
 	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("X", "GIT_SSL_NO_`VERIFY=1")
 	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _env("MIRROR", "h`ttp://mirror.example.com/x")
-	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _add(["--checksum=sha256:abc"], ["h`ttp://example.com/a.tgz", "/tmp/"])
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _add([_checksum], ["h`ttp://example.com/a.tgz", "/tmp/"])
 	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add([], ["files/`a.tgz", "/tmp/"])
 }
 
@@ -887,9 +933,9 @@ test_remote_add_reads_the_source_as_buildkit_does if {
 	}
 	count(_tag(deny, "[no_remote_add]")) == 1 with input as [_ubi_from, {"Cmd": "add", "JSON": true, "Flags": [], "Value": ["https://example.com/a.tgz", "/tmp/"]}]
 	count(_tag(deny, "[no_remote_add]")) == 1 with input as _onbuild("ADD", ["\"https://example.com/a.tgz\"", "/tmp/"])
-	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add(["--checksum=sha256:abc"], ["\"https://example.com/a.tgz\"", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add([_checksum], ["\"https://example.com/a.tgz\"", "/tmp/"])
 	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add([], ["\"files/a b.tgz\"", "/tmp/"])
-	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _add(["--checksum=sha256:abc"], ["\"http://example.com/a.tgz\"", "/tmp/"])
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _add([_checksum], ["\"http://example.com/a.tgz\"", "/tmp/"])
 }
 
 _argi(v) := {"Cmd": "arg", "Value": [v]}
@@ -936,8 +982,8 @@ test_allows_local_or_pinned_variable_add if {
 		[_ubi_from, _argi("DIR=files"), {"Cmd": "add", "Flags": [], "Value": ["${DIR}/a.tgz", "/tmp/"]}],
 		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["files/${VERSION}.tgz", "/tmp/"]}],
 		[_ubi_from, {"Cmd": "add", "Flags": [], "Value": ["app-${VERSION}.tgz", "/opt/"]}],
-		[_ubi_from, _url_arg, {"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
-		[_ubi_from, {"Cmd": "add", "Flags": ["--checksum=sha256:abc"], "Value": ["${UNSET_URL}", "/tmp/"]}],
+		[_ubi_from, _url_arg, {"Cmd": "add", "Flags": [_checksum], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "add", "Flags": [_checksum], "Value": ["${UNSET_URL}", "/tmp/"]}],
 		[_ubi_from, _url_arg, {"Cmd": "copy", "Flags": [], "Value": ["${ARCHIVE_URL}", "/tmp/"]}],
 	] {
 		count(_tag(deny, "[no_remote_add]")) == 0 with input as fixture
