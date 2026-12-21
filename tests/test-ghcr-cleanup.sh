@@ -1888,8 +1888,8 @@ else
   check "(y9) 10 s calls, a cleanup in progress for two looks: exit 0 after 15s, 30s" "$RC $(sleeps)" "0 15 30"
   check "(y9) ... the bound shrinks by the time spent, calls included: 5400s, 5375s, 5335s" "$(timeouts)" "5400 5375 5335"
   check_grep "(y9) ... the time waited counts the calls" "Next look in 30s \(waited 35s of 5400s\)"
-  # Without timeout on PATH a call is not bounded, but the deadline is still checked after each
-  # look. MINBIN has only what the lock, its stubs and run_lock need (the last rm on PATH: a
+  # Without timeout on PATH a call is not bounded: the deadline is checked after a busy or error
+  # look, and a late "none in progress" still publishes (safe; see the lock's Usage). MINBIN has only what the lock, its stubs and run_lock need (the last rm on PATH: a
   # wrapper earlier on it may run the next one), and no timeout.
   MINBIN="$SANDBOX/minbin" NOTIMEOUT="$SANDBOX/notimeout"
   mkdir -p "$MINBIN" "$NOTIMEOUT"

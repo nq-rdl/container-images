@@ -612,8 +612,8 @@ apply_package() {
        not_applied "$pkg" "not applied: ${STOP}; nothing deleted"
        return ;;
   esac
-  # Then the busy guard. A build that becomes active after it finds this run in progress (it has
-  # been since before this look) and waits (publish lock) until the run has ended.
+  # Then the busy guard. A build that becomes active after this look finds this run in progress
+  # (it has been since before the look), and so waits (publish lock) until the run has ended.
   rc=0
   busy || rc=$?
   case "$rc" in
