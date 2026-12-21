@@ -422,6 +422,17 @@ ARG GIT_SSL_NO_VERIFY
 USER 1001
 EOF
 
+# dnf5's pkg_gpgcheck is gpgcheck by its new name; repo_ and localpkg_gpgcheck stay exempt.
+run_case signature-pkg-gpgcheck policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_signature_bypass]
+RUN dnf5 --setopt=pkg_gpgcheck=0 install -y tar && dnf5 clean all
+# expect: [no_signature_bypass]
+RUN echo pkg_gpgcheck=False >> /etc/dnf/dnf.conf
+RUN printf '[r]\\nrepo_gpgcheck=0\\nlocalpkg_gpgcheck=0\\npkg_gpgcheck=1\\n' > /etc/yum.repos.d/r.repo
+USER 1001
+EOF
+
 # ONBUILD triggers run in every build FROM the image. The parser drops their flags, so even a
 # --checksum on ONBUILD ADD is invisible and the remote ADD is denied (fail-closed).
 run_case onbuild-triggers policy-fixture <<EOF

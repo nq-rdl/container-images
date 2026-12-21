@@ -207,9 +207,14 @@ _pixi_no_verify_pattern := concat("|", [
 # A match that sets the setting to an explicit off value, for the patterns read as booleans.
 _off_value("pixi tls-no-verify", m) if regex.match(`(?i)(?:=|\s)["']*(?:false|0|no|off|n|f)$`, m)
 
+# gpgcheck=0 covers dnf5's name for it, pkg_gpgcheck, in --setopt, dnf.conf, repo files and
+# sed edits alike. The name must stand alone or follow pkg_, so repo_gpgcheck (repository
+# metadata signatures, off by default) and localpkg_gpgcheck (local RPM files, off by default
+# in dnf) are not matched: setting either to 0 leaves the signature check on packages from a
+# repository on. A local RPM's signature is rpm's to check (rpm --nosignature is denied).
 _sig_bypass_patterns := {
 	"dnf/yum --nogpgcheck": `--no-?gpgchecks?\b`,
-	"gpgcheck=0": `(?i)(?:^|[^A-Za-z0-9_]|\\n)gpgcheck\s*=\s*["']?(?:0|false|no|off)\b`,
+	"gpgcheck=0": `(?i)(?:^|[^A-Za-z0-9_]|\\n)(?:pkg_)?gpgcheck\s*=\s*["']?(?:0|false|no|off)\b`,
 	"rpm --nosignature/--nodigest": `--no(?:signature|digest)\b`,
 	"apt unauthenticated": `--allow-unauthenticated|--allow-insecure-repositories|\[trusted=yes\]`,
 	"apk --allow-untrusted": `--allow-untrusted\b`,

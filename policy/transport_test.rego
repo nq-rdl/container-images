@@ -306,6 +306,31 @@ test_allows_signature_near_misses if {
 	}
 }
 
+# dnf5 calls gpgcheck pkg_gpgcheck. repo_gpgcheck (repository metadata) and localpkg_gpgcheck
+# (local RPM files, off by default) remain exempt.
+test_denies_dnf5_pkg_gpgcheck_off if {
+	every c in [
+		"dnf5 --setopt=pkg_gpgcheck=0 install -y foo",
+		"dnf5 --setopt=pkg_gpgcheck=False install -y foo",
+		"dnf --setopt=ubi-9-baseos.pkg_gpgcheck=0 install -y foo",
+		"dnf5 config-manager setopt pkg_gpgcheck=0",
+		"echo pkg_gpgcheck=False >> /etc/dnf/dnf.conf",
+		"printf '[main]\\npkg_gpgcheck=0\\n' > /etc/dnf/dnf.conf",
+		"sed -i 's/^pkg_gpgcheck=.*/pkg_gpgcheck=0/' /etc/dnf/dnf.conf",
+		"sed -i 's/gpgcheck=1/gpgcheck=0/' /etc/yum.repos.d/x.repo",
+	] {
+		count(_tag(deny, "[no_signature_bypass]")) == 1 with input as _run(c)
+	}
+	every c in [
+		"dnf5 --setopt=pkg_gpgcheck=1 install -y foo",
+		"echo pkg_gpgcheck=True >> /etc/dnf/dnf.conf",
+		"printf '[r]\\nrepo_gpgcheck=0\\nlocalpkg_gpgcheck=0\\npkg_gpgcheck=1\\n' > /etc/yum.repos.d/r.repo",
+	] {
+		count(_tag(deny, "[no_signature_bypass]")) == 0 with input as _run(c)
+	}
+	_tag(deny, "[no_signature_bypass]") == {"[no_signature_bypass] RUN `pkg_gpgcheck=0` skips package signature or digest checks (gpgcheck=0); import the signing key instead (supply-chain integrity)"} with input as _run("dnf5 --setopt=pkg_gpgcheck=0 install -y foo")
+}
+
 test_signature_bypass_message if {
 	_tag(deny, "[no_signature_bypass]") == {"[no_signature_bypass] RUN `--nogpgcheck` skips package signature or digest checks (dnf/yum --nogpgcheck); import the signing key instead (supply-chain integrity)"} with input as _run("dnf install -y --nogpgcheck foo")
 }
