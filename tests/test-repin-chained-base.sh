@@ -25,6 +25,19 @@
 # Cases that exercise behavior introduced by the fixed script (meaningless pre-fix):
 #   (j) bespoke comment     — digest repinned, non-matching comment preserved, NOTE emitted
 #   (k) byte-0 comment      — comment rewrite injects no leading blank line at file start
+#
+# Platform-coverage gate (#49), written before the gate existed. Against the script without it,
+# every refusal case below rewrote the file and exited 0, (s) saw no manifest call and (w) ran
+# without jq (39 passed, 47 failed); (r1), (t) and (u) passed before and after:
+#   (l) index misses a declared platform  (m) single-platform manifest  (n) empty index
+#   (o) crane manifest fails              (p) image.yaml missing        (q) flow-sequence platforms
+#   (r) no platforms: key -> linux/amd64  (s) manifest fetched as repo@digest, never repo:tag@digest
+#   (t) two platforms, arm64 as arm64/v8  (u) already pinned -> no manifest call
+#   (v) one image refused, another repinned in the same run (exit 1)
+#   (w) jq missing -> refused before any registry call
+#   (x) linux/arm (= arm/v7) not covered by arm/v6   (y) attestation-only index
+# Mutation evidence (temporary copy, not committed): `if [ -n "$missing" ]` -> `if false` in the
+# script turns (l), (r2), (v) and (x) red.
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/scripts/repin-chained-base.sh"
@@ -112,6 +125,13 @@ make_yaml() {
 #   crane manifest <ref>   -> selected by MANIFEST_MODE (default amd64):
 #     amd64         -> OCI index: linux/amd64 + an unknown/unknown attestation entry (what every
 #                      image this repo publishes to GHCR looks like)
+#     arm64         -> OCI index: linux/arm64 + attestation (no amd64)
+#     amd64_arm64v8 -> OCI index: linux/amd64, linux/arm64/v8 + attestation
+#     amd64_armv6   -> OCI index: linux/amd64, linux/arm/v6 + attestation
+#     attest_only   -> OCI index whose only entry is the unknown/unknown attestation
+#     empty         -> OCI index with "manifests": []
+#     single        -> a single-platform image manifest (not an index)
+#     network_error -> exit 1; prints "connection refused" on stderr
 #   any other subcommand   -> exit 98 (an unexpected call fails its case loudly)
 # ---------------------------------------------------------------------------
 STUB_CRANE="$SANDBOX/bin/crane"
@@ -136,6 +156,17 @@ case "${1:-}" in
   manifest)
     case "${MANIFEST_MODE:-amd64}" in
       amd64) idx linux/amd64 unknown/unknown; exit 0 ;;
+      arm64) idx linux/arm64 unknown/unknown; exit 0 ;;
+      amd64_arm64v8) idx linux/amd64 linux/arm64/v8 unknown/unknown; exit 0 ;;
+      amd64_armv6) idx linux/amd64 linux/arm/v6 unknown/unknown; exit 0 ;;
+      attest_only) idx unknown/unknown; exit 0 ;;
+      empty) idx; exit 0 ;;
+      single)
+        printf '%s\n' '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":7},"layers":[]}'
+        exit 0 ;;
+      network_error)
+        echo "Get \"https://ghcr.io/v2/\": dial tcp 140.82.112.33:443: connect: connection refused" >&2
+        exit 1 ;;
       *) echo "stub crane: unknown MANIFEST_MODE='${MANIFEST_MODE:-}'" >&2; exit 1 ;;
     esac ;;
   digest) ;;
@@ -544,6 +575,229 @@ else
   fail_case "(k) byte-0 comment block: leading blank line injected (first line: '$(head -1 "$SANDBOX/images/test-img-k/Containerfile")')"
   RED_CASES+=("(k) byte-0 comment block -> spurious leading blank line")
 fi
+
+# ---------------------------------------------------------------------------
+# Platform-coverage gate (#49): before rewriting, the script fetches the NEW digest's manifest
+# (by repo@digest) and requires an image index whose runnable platforms cover every platform the
+# sibling image.yaml declares (scripts/lib/platforms.sh: declared_platforms, index_platforms,
+# missing_platforms). Any failure leaves the file untouched and makes the run exit non-zero.
+# ---------------------------------------------------------------------------
+REF_TAG="ghcr.io/nq-rdl/r-base-ubi9:4.5.0"
+NEW_REF="ghcr.io/nq-rdl/r-base-ubi9@${NEW_DIGEST}"
+
+# assert_refused <label> <image> <original content> [<ERE the output must match>]: the run exited
+# non-zero, left the image's Containerfile byte-identical and reported no REPIN for it.
+assert_refused() {
+  local label="$1" img="$2" orig="$3" re="${4:-}"
+  if [ "$SCRIPT_EXIT" -ne 0 ]; then
+    pass_case "$label: non-zero exit ($SCRIPT_EXIT)"
+  else
+    fail_case "$label: expected non-zero exit, got exit 0 (output: $OUTPUT)"
+  fi
+  if [ "$(file_content "$img")" = "$orig" ]; then
+    pass_case "$label: file untouched"
+  else
+    fail_case "$label: file was modified (content: $(file_content "$img"))"
+  fi
+  if grep -qF "REPIN: images/$img/Containerfile " <<<"$OUTPUT"; then
+    fail_case "$label: output reports a REPIN for images/$img (got: $OUTPUT)"
+  else
+    pass_case "$label: no REPIN reported"
+  fi
+  if [ -n "$re" ]; then
+    if grep -qE -- "$re" <<<"$OUTPUT"; then
+      pass_case "$label: output matches /$re/"
+    else
+      fail_case "$label: output lacks /$re/ (got: $OUTPUT)"
+    fi
+  fi
+}
+
+# assert_repinned <label> <image>: the run exited 0, wrote the new digest and reported a REPIN.
+assert_repinned() {
+  local label="$1" img="$2"
+  if [ "$SCRIPT_EXIT" -eq 0 ] && grep -qF "ARG BASE_CONTAINER=${REF_TAG}@${NEW_DIGEST}" "$SANDBOX/images/$img/Containerfile" \
+     && grep -q '^REPIN:' <<<"$OUTPUT"; then
+    pass_case "$label: exit 0, new digest written, REPIN reported"
+  else
+    fail_case "$label: expected exit 0 + new digest + REPIN, got exit $SCRIPT_EXIT (output: $OUTPUT; content: $(file_content "$img"))"
+  fi
+}
+
+# manifest_calls: the `crane manifest` calls of the last run, one per line.
+manifest_calls() { grep '^manifest ' "$CRANE_LOG" || true; }
+
+echo ""
+echo "=== (l) new digest's index lacks a declared platform -> refused ==="
+reset_images
+make_cf "test-img-l" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-l")
+CRANE_MODE=new_digest MANIFEST_MODE=arm64 run_script_rc "images/test-img-l"
+assert_refused "(l) index linux/arm64 only, image.yaml linux/amd64" "test-img-l" "$ORIGINAL_CONTENT" \
+  "^ERROR: images/test-img-l/Containerfile .*${NEW_REF} missing linux/amd64 \(has: linux/arm64\)"
+
+echo ""
+echo "=== (m) new digest is a single-platform manifest, not an index -> refused ==="
+reset_images
+make_cf "test-img-m" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-m")
+CRANE_MODE=new_digest MANIFEST_MODE=single run_script_rc "images/test-img-m"
+assert_refused "(m) single-platform manifest" "test-img-m" "$ORIGINAL_CONTENT" "is not a non-empty image index"
+
+echo ""
+echo "=== (n) new digest is an empty index -> refused ==="
+reset_images
+make_cf "test-img-n" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-n")
+CRANE_MODE=new_digest MANIFEST_MODE=empty run_script_rc "images/test-img-n"
+assert_refused "(n) empty index" "test-img-n" "$ORIGINAL_CONTENT" "is not a non-empty image index"
+
+echo ""
+echo "=== (o) crane manifest fails (network) -> refused, fail-closed ==="
+reset_images
+make_cf "test-img-o" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-o")
+CRANE_MODE=new_digest MANIFEST_MODE=network_error run_script_rc "images/test-img-o"
+assert_refused "(o) crane manifest connection refused" "test-img-o" "$ORIGINAL_CONTENT" \
+  "crane manifest ${NEW_REF} failed: .*connection refused"
+
+echo ""
+echo "=== (p) sibling image.yaml missing -> refused before any manifest call ==="
+reset_images
+make_cf "test-img-p" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+rm "$SANDBOX/images/test-img-p/image.yaml"
+ORIGINAL_CONTENT=$(file_content "test-img-p")
+CRANE_MODE=new_digest run_script_rc "images/test-img-p"
+assert_refused "(p) missing image.yaml" "test-img-p" "$ORIGINAL_CONTENT" "missing sibling image\.yaml"
+if [ -z "$(manifest_calls)" ]; then
+  pass_case "(p) missing image.yaml: no manifest fetched"
+else
+  fail_case "(p) missing image.yaml: manifest fetched anyway: $(manifest_calls)"
+fi
+
+echo ""
+echo "=== (q) image.yaml flow-sequence platforms -> refused (no silent linux/amd64 default) ==="
+reset_images
+make_cf "test-img-q" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+printf 'name: test\nplatforms: [linux/amd64]\n' > "$SANDBOX/images/test-img-q/image.yaml"
+ORIGINAL_CONTENT=$(file_content "test-img-q")
+CRANE_MODE=new_digest run_script_rc "images/test-img-q"
+assert_refused "(q) flow-sequence platforms" "test-img-q" "$ORIGINAL_CONTENT" \
+  "image\.yaml has a 'platforms:' key but none parsed"
+if [ -z "$(manifest_calls)" ]; then
+  pass_case "(q) flow-sequence platforms: no manifest fetched"
+else
+  fail_case "(q) flow-sequence platforms: manifest fetched anyway: $(manifest_calls)"
+fi
+
+echo ""
+echo "=== (r) image.yaml without a platforms: key -> linux/amd64 default is checked ==="
+reset_images
+make_cf "test-img-r" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_yaml "test-img-r"
+CRANE_MODE=new_digest run_script_rc "images/test-img-r"
+assert_repinned "(r1) no platforms: key, index linux/amd64" "test-img-r"
+reset_images
+make_cf "test-img-r" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_yaml "test-img-r"
+ORIGINAL_CONTENT=$(file_content "test-img-r")
+CRANE_MODE=new_digest MANIFEST_MODE=arm64 run_script_rc "images/test-img-r"
+assert_refused "(r2) no platforms: key, index linux/arm64 only" "test-img-r" "$ORIGINAL_CONTENT" "missing linux/amd64"
+
+echo ""
+echo "=== (s) manifest fetched by repo@digest (crane rejects repo:tag@digest) ==="
+reset_images
+make_cf "test-img-s" "${REF_TAG}@${PLACEHOLDER_DIGEST}" "yes"
+CRANE_MODE=new_digest run_script_rc "images/test-img-s"
+assert_repinned "(s) placeholder pin, index linux/amd64" "test-img-s"
+if [ "$(manifest_calls)" = "manifest ${NEW_REF}" ]; then
+  pass_case "(s) exactly one manifest call, by repo@digest: crane manifest ${NEW_REF}"
+else
+  fail_case "(s) expected one 'manifest ${NEW_REF}' call, got: [$(manifest_calls)]"
+fi
+if grep -qF "manifest ${REF_TAG}@" "$CRANE_LOG"; then
+  fail_case "(s) manifest fetched by repo:tag@digest: $(manifest_calls)"
+else
+  pass_case "(s) no repo:tag@digest manifest call"
+fi
+
+echo ""
+echo "=== (t) two declared platforms, index covers both (arm64 as arm64/v8) -> repinned ==="
+reset_images
+make_cf "test-img-t" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_yaml "test-img-t" linux/amd64 linux/arm64
+CRANE_MODE=new_digest MANIFEST_MODE=amd64_arm64v8 run_script_rc "images/test-img-t"
+assert_repinned "(t) linux/amd64 + linux/arm64 vs index amd64 + arm64/v8" "test-img-t"
+
+echo ""
+echo "=== (u) already pinned -> no manifest fetched, file unchanged ==="
+reset_images
+make_cf "test-img-u" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-u")
+CRANE_MODE=old_digest MANIFEST_MODE=network_error run_script_rc "images/test-img-u"
+if [ "$SCRIPT_EXIT" -eq 0 ] && [ "$(file_content test-img-u)" = "$ORIGINAL_CONTENT" ] && [ -z "$(manifest_calls)" ]; then
+  pass_case "(u) already pinned: exit 0, file unchanged, no manifest call"
+else
+  fail_case "(u) already pinned: exit $SCRIPT_EXIT, manifest calls [$(manifest_calls)] (output: $OUTPUT)"
+fi
+
+echo ""
+echo "=== (v) one image refused, another repinned in the same run -> exit 1, only the good one written ==="
+reset_images
+make_cf "test-img-v-ok" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_cf "test-img-v-bad" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_yaml "test-img-v-bad" linux/amd64 linux/s390x
+ORIGINAL_CONTENT=$(file_content "test-img-v-bad")
+CRANE_MODE=new_digest run_script_rc
+assert_refused "(v) image declaring linux/s390x" "test-img-v-bad" "$ORIGINAL_CONTENT" \
+  "^ERROR: images/test-img-v-bad/Containerfile .*missing linux/s390x"
+if grep -qF "ARG BASE_CONTAINER=${REF_TAG}@${NEW_DIGEST}" "$SANDBOX/images/test-img-v-ok/Containerfile" \
+   && grep -qF "Repinned 1, skipped 0, errors 1." <<<"$OUTPUT"; then
+  pass_case "(v) the covered image is still repinned; summary 'Repinned 1, skipped 0, errors 1.'"
+else
+  fail_case "(v) expected test-img-v-ok repinned and 'Repinned 1, skipped 0, errors 1.' (output: $OUTPUT)"
+fi
+
+echo ""
+echo "=== (w) jq not on PATH -> refused before any registry call ==="
+reset_images
+make_cf "test-img-w" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-w")
+# Curated PATH: the stub crane plus the tools the script runs, resolved from /usr/bin:/bin first
+# so no jq (pixi's or the runner's) is visible.
+TOOLBIN="$SANDBOX/toolbin"
+mkdir -p "$TOOLBIN"
+for t in bash grep sed awk tail dirname mktemp rm cat perl tr; do
+  tp=$(PATH=/usr/bin:/bin type -P "$t" || type -P "$t") || { echo "ERROR: '$t' not found"; exit 1; }
+  ln -sf "$tp" "$TOOLBIN/$t"
+done
+rc=0
+OUTPUT=$(cd "$SANDBOX" && PATH="$SANDBOX/bin:$TOOLBIN" CRANE_MODE=new_digest NEW_DIGEST="$NEW_DIGEST" \
+           CRANE_LOG="$CRANE_LOG" "$BASH" "$SCRIPT" "images/test-img-w" 2>&1) || rc=$?
+SCRIPT_EXIT=$rc
+assert_refused "(w) jq missing" "test-img-w" "$ORIGINAL_CONTENT" "^ERROR: jq not on PATH"
+if [ -s "$CRANE_LOG" ]; then
+  fail_case "(w) jq missing: crane was called anyway: $(cat "$CRANE_LOG")"
+else
+  pass_case "(w) jq missing: no crane call"
+fi
+
+echo ""
+echo "=== (x) variant-aware: linux/arm (= arm/v7) is not covered by linux/arm/v6 ==="
+reset_images
+make_cf "test-img-x" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+make_yaml "test-img-x" linux/amd64 linux/arm
+ORIGINAL_CONTENT=$(file_content "test-img-x")
+CRANE_MODE=new_digest MANIFEST_MODE=amd64_armv6 run_script_rc "images/test-img-x"
+assert_refused "(x) linux/arm vs index arm/v6" "test-img-x" "$ORIGINAL_CONTENT" "missing linux/arm/v7"
+
+echo ""
+echo "=== (y) index holding only the attestation entry -> refused ==="
+reset_images
+make_cf "test-img-y" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+ORIGINAL_CONTENT=$(file_content "test-img-y")
+CRANE_MODE=new_digest MANIFEST_MODE=attest_only run_script_rc "images/test-img-y"
+assert_refused "(y) attestation-only index" "test-img-y" "$ORIGINAL_CONTENT" "lists no runnable platforms"
 
 # ---------------------------------------------------------------------------
 # Summary
