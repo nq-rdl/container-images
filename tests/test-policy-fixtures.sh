@@ -358,6 +358,20 @@ RUN curl -fsS http://user@localhost/c http://[::1]:8080/d "http://127.0.0.1:9000
 USER 1001
 EOF
 
+# BuildKit removes a shell-form ADD source's quotes; an exec-form source has none to remove.
+run_case transport-add-forms policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_remote_add]
+ADD "https://example.com/a.tgz" /tmp/
+# expect: [no_remote_add]
+ADD ["https://example.com/b.tgz", "/tmp/"]
+# expect: [no_remote_add]
+ADD 'git@github.com:example/c.git' /tmp/c
+ADD --checksum=sha256:${SUM} "https://example.com/d.tgz" /tmp/
+ADD --checksum=sha256:${SUM} ["https://example.com/e.tgz", "/tmp/"]
+USER 1001
+EOF
+
 # ONBUILD triggers run in every build FROM the image. The parser drops their flags, so even a
 # --checksum on ONBUILD ADD is invisible and the remote ADD is denied (fail-closed).
 run_case onbuild-triggers policy-fixture <<EOF

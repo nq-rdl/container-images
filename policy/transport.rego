@@ -66,11 +66,18 @@ _fetch_items contains [label, [instr, src], [src], src] if {
 }
 
 # ADD sources: every argument but the last (the destination), as [label, instruction, source].
-_add_sources contains [label, instr, src] if {
+# A shell-form source is a shell word, and BuildKit removes its quotes and escapes before it
+# decides whether it is a URL (ADD "https://..." fetches); an exec-form (JSON) source is taken
+# as written.
+_add_sources contains [label, instr, _add_source(instr, src)] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "add"
 	some src in array.slice(instr.Value, 0, count(instr.Value) - 1)
 }
+
+_add_source(instr, src) := src if _is_exec(instr)
+
+_add_source(instr, src) := helpers.shell_word(src) if not _is_exec(instr)
 
 # The parser marks the exec form with "JSON": true and keeps its arguments as an array.
 _is_exec(instr) if instr.JSON == true

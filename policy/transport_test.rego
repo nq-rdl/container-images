@@ -1,5 +1,7 @@
 package main
 
+import data.helpers
+
 # Tests for policy/transport.rego. Each test keeps only the messages carrying the rule id
 # under test ("[no_tls_bypass]", ...), so other rules in package main cannot leak in.
 
@@ -375,6 +377,27 @@ test_allows_add_with_checksum_or_local_source if {
 		_ubi_from,
 		{"Cmd": "add", "Flags": [], "Value": ["files/a.tgz", "/tmp/"]},
 	]
+}
+
+_add(flags, value) := [_ubi_from, {"Cmd": "add", "Flags": flags, "Value": value}]
+
+# A shell-form ADD source is a shell word: BuildKit removes its quotes and escapes before it
+# decides whether the source is a URL. An exec-form (JSON) source is taken as written.
+test_remote_add_reads_the_source_as_buildkit_does if {
+	every src in [
+		"\"https://example.com/a.tgz\"",
+		"'https://example.com/a.tgz'",
+		"\"https\"://example.com/a.tgz",
+		"https\\://example.com/a.tgz",
+		"'git@github.com:x/y.git'",
+	] {
+		_tag(deny, "[no_remote_add]") == {sprintf("[no_remote_add] ADD %s has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)", [helpers.shell_word(src)])} with input as _add([], [src, "/tmp/"])
+	}
+	count(_tag(deny, "[no_remote_add]")) == 1 with input as [_ubi_from, {"Cmd": "add", "JSON": true, "Flags": [], "Value": ["https://example.com/a.tgz", "/tmp/"]}]
+	count(_tag(deny, "[no_remote_add]")) == 1 with input as _onbuild("ADD", ["\"https://example.com/a.tgz\"", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add(["--checksum=sha256:abc"], ["\"https://example.com/a.tgz\"", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add([], ["\"files/a b.tgz\"", "/tmp/"])
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _add(["--checksum=sha256:abc"], ["\"http://example.com/a.tgz\"", "/tmp/"])
 }
 
 test_remote_add_message if {
