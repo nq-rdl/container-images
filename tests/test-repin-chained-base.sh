@@ -2,11 +2,12 @@
 # Offline, hermetic test suite for scripts/repin-chained-base.sh.
 #
 # Design mirrors tests/test-chained-bases-reachable.sh: each case runs the REAL script from a
-# temporary sandbox with a stub `crane` executable on PATH whose behaviour is controlled by a
-# per-case environment variable (CRANE_MODE). A fake repo layout with realistic Containerfile
-# fixtures (ARG BASE_CONTAINER + BOOTSTRAP PLACEHOLDER comment blocks copied from the actual jamovi
-# files) is created in the sandbox so the script sees a plausible images/ tree without any network
-# activity.
+# temporary sandbox with a stub `crane` executable on PATH. The stub logs every call and dispatches
+# on the subcommand; per-case environment variables pick its answers (CRANE_MODE for
+# `crane digest`, MANIFEST_MODE for `crane manifest`). A fake repo layout with realistic
+# Containerfile fixtures (ARG BASE_CONTAINER + BOOTSTRAP PLACEHOLDER comment blocks copied from the
+# actual jamovi files) and a sibling image.yaml is created in the sandbox so the script sees a
+# plausible images/ tree without any network activity.
 #
 # TDD: these cases MUST fail against the original script and pass after the fixes:
 #   (b) crane DENIED error  — original classifies as bootstrap skip instead of auth failure
@@ -55,7 +56,9 @@ PLACEHOLDER_COMMENT_BLOCK='# ARG BASE_CONTAINER default: a BOOTSTRAP PLACEHOLDER
 # is never resolved from the registry.'
 
 # ---------------------------------------------------------------------------
-# Helper: create a minimal fake images/<x>/Containerfile
+# Helper: create a minimal fake images/<x>/Containerfile, plus a sibling image.yaml that declares
+# linux/amd64 (as every chained image does). Cases that need another image.yaml overwrite or
+# delete it with make_yaml / rm.
 # $1 = image dir name under sandbox/images/
 # $2 = ARG BASE_CONTAINER value  (full: "repo:tag@sha256:hex" or placeholder form)
 # $3 = include BOOTSTRAP PLACEHOLDER comment? ("yes" or "no")
@@ -64,6 +67,7 @@ make_cf() {
   local img_name="$1" base_val="$2" with_comment="${3:-yes}"
   local dir="$SANDBOX/images/$img_name"
   mkdir -p "$dir"
+  make_yaml "$img_name" linux/amd64
   {
     printf '# syntax=docker/dockerfile:1.7\n'
     printf '#\n'
@@ -79,21 +83,64 @@ make_cf() {
   } > "$dir/Containerfile"
 }
 
+# make_yaml <image dir name> [<platform>...]: image.yaml with a block-list `platforms:` (no
+# platform given: no `platforms:` key at all).
+make_yaml() {
+  local dir="$SANDBOX/images/$1" p
+  shift
+  mkdir -p "$dir"
+  {
+    printf 'name: test\n'
+    if [ "$#" -gt 0 ]; then
+      printf 'platforms:\n'
+      for p in "$@"; do printf '  - %s\n' "$p"; done
+    fi
+  } > "$dir/image.yaml"
+}
+
 # ---------------------------------------------------------------------------
-# Stub crane: behaviour selected by CRANE_MODE env var.
-#   absent        -> exit 1; prints "MANIFEST_UNKNOWN: manifest unknown" on stderr
-#   denied        -> exit 1; prints "DENIED: denied" on stderr
-#   network_error -> exit 1; prints "read tcp: connection refused" on stderr
-#   new_digest    -> exit 0; prints NEW_DIGEST on stdout
-#   old_digest    -> exit 0; prints REAL_OLD_DIGEST on stdout
-#   empty         -> exit 0; prints nothing on stdout
-#   garbage       -> exit 0; prints "notahex" on stdout
+# Stub crane. Every call is appended to $CRANE_LOG as "<subcommand> <args>", then the subcommand
+# picks the behaviour:
+#   crane digest <ref>     -> selected by CRANE_MODE:
+#     absent        -> exit 1; prints "MANIFEST_UNKNOWN: manifest unknown" on stderr
+#     denied        -> exit 1; prints "DENIED: denied" on stderr
+#     network_error -> exit 1; prints "read tcp: connection refused" on stderr
+#     new_digest    -> exit 0; prints NEW_DIGEST on stdout
+#     old_digest    -> exit 0; prints REAL_OLD_DIGEST on stdout
+#     empty         -> exit 0; prints nothing on stdout
+#     garbage       -> exit 0; prints "notahex" on stdout
+#   crane manifest <ref>   -> selected by MANIFEST_MODE (default amd64):
+#     amd64         -> OCI index: linux/amd64 + an unknown/unknown attestation entry (what every
+#                      image this repo publishes to GHCR looks like)
+#   any other subcommand   -> exit 98 (an unexpected call fails its case loudly)
 # ---------------------------------------------------------------------------
 STUB_CRANE="$SANDBOX/bin/crane"
+CRANE_LOG="$SANDBOX/crane.log"
 mkdir -p "$SANDBOX/bin"
 cat > "$STUB_CRANE" <<'STUB'
 #!/usr/bin/env bash
-# Stub crane controlled by CRANE_MODE env var.
+# Stub crane: logs every call, then dispatches on the subcommand.
+printf '%s\n' "$*" >> "${CRANE_LOG:?CRANE_LOG not set}"
+idx() {  # idx <os/arch[/variant]>...: an OCI image index; unknown/unknown is an attestation entry
+  local p os arch variant sep="" e=""
+  for p in "$@"; do
+    IFS=/ read -r os arch variant <<<"$p"
+    e+="${sep}{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"${NEW_DIGEST}\",\"size\":1"
+    e+=",\"platform\":{\"os\":\"$os\",\"architecture\":\"$arch\"${variant:+,\"variant\":\"$variant\"}}"
+    [ "$os/$arch" != unknown/unknown ] || e+=",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}"
+    e+="}"; sep=","
+  done
+  printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[%s]}\n' "$e"
+}
+case "${1:-}" in
+  manifest)
+    case "${MANIFEST_MODE:-amd64}" in
+      amd64) idx linux/amd64 unknown/unknown; exit 0 ;;
+      *) echo "stub crane: unknown MANIFEST_MODE='${MANIFEST_MODE:-}'" >&2; exit 1 ;;
+    esac ;;
+  digest) ;;
+  *) echo "stub crane: unsupported call: crane $*" >&2; exit 98 ;;
+esac
 case "${CRANE_MODE:-}" in
   absent)
     echo "MANIFEST_UNKNOWN: manifest unknown" >&2
@@ -141,15 +188,17 @@ run_script_rc() {
     PATH="$SANDBOX/bin:$PATH" \
     NEW_DIGEST="$NEW_DIGEST" \
     REAL_OLD_DIGEST="$REAL_OLD_DIGEST" \
+    CRANE_LOG="$CRANE_LOG" \
       bash "$SCRIPT" "$@" 2>&1
   ) || rc=$?
   SCRIPT_EXIT=$rc
 }
 
-# reset_sandbox_images: wipe images/ in the sandbox so each test gets a clean slate.
+# reset_images: wipe images/ and the crane call log so each test gets a clean slate.
 reset_images() {
   rm -rf "$SANDBOX/images"
   mkdir -p "$SANDBOX/images"
+  : > "$CRANE_LOG"
 }
 
 # file_content <image_name>: print the Containerfile for assertions.
@@ -475,6 +524,7 @@ echo ""
 echo "=== (k) placeholder block at byte 0 — no leading blank line injected on repin ==="
 reset_images
 mkdir -p "$SANDBOX/images/test-img-k"
+make_yaml "test-img-k" linux/amd64
 {
   printf '%s\n' "$PLACEHOLDER_COMMENT_BLOCK"
   printf 'ARG BASE_CONTAINER=%s\n' "ghcr.io/nq-rdl/r-base-ubi9:4.5.0@${PLACEHOLDER_DIGEST}"
