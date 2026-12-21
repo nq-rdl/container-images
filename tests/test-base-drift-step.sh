@@ -30,9 +30,10 @@
 #   (10) no digest-pinned FROM and no chained ARG -> changed=0, no registry call
 #   (s1)-(s3) static: packages: read; a GHCR login between setup-crane and the drift step; the
 #        PR step still runs on changed == '1' and commits only the Containerfile.
-# TDD: written before base-drift.yml reconciled chained pins. Against that workflow (1), (2), (4),
-# (5), (9), (10) and (s3) passed; (3) and (8) left the ARG alone, (6) and (7) exited 0 and (s1),
-# (s2) failed.
+# TDD: written before base-drift.yml reconciled chained pins. Against that workflow 16 checks
+# passed and 16 failed: (1), (2), (4), (9), (10) and (s3) passed; (3) and (8) left the ARG alone;
+# (5) passed its exit/changed and file checks but failed its bootstrap-SKIP output check (the
+# repin script never ran); (6) and (7) exited 0; (s1) and (s2) failed.
 #
 # Needs python3 with PyYAML (pixi's env has it; CI: python3 -m pip install --user pyyaml==6.0.3)
 # and jq.
