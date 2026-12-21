@@ -3,6 +3,11 @@ name: OPA Policy Check
 on:
   pull_request:
     paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml']
+  # Re-check main after merge: a PR can be green against a stale base, so main is
+  # only known to pass once the merged result itself has been checked.
+  push:
+    branches: [main]
+    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml']
 
 permissions:
   contents: read
@@ -18,6 +23,11 @@ jobs:
           CONFTEST_VERSION=0.68.0
           curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
             | tar xz -C /usr/local/bin conftest
+
+      # The *_test.rego unit tests for every package under policy/. They run first so
+      # that a broken rule fails here, not as a confusing corpus result below.
+      - name: Run policy unit tests
+        run: conftest verify --policy policy/
 
       - name: Run Containerfile policy checks
         run: |

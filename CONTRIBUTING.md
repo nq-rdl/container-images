@@ -149,7 +149,8 @@ Tags are digest-pinned in git, so rollback is a git revert:
 
 ```bash
 pixi run lint-all                  # hadolint + shellcheck + actionlint + changie length + all policies
-pixi run policy-check              # all OPA/Conftest policies + workflow tag checks
+pixi run policy-check              # all OPA/Conftest policies + rego unit tests + workflow tag checks
+pixi run policy-verify             # rego unit tests for the policies (policy/**/*_test.rego)
 pixi run policy-check-containerfiles # Containerfile policies only
 pixi run policy-check-image-meta   # image.yaml tag convention checks
 pixi run policy-check-workflow-tags # build workflow tag compliance
