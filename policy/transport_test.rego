@@ -632,6 +632,41 @@ test_loopback_allows_config_text_after_the_host if {
 	}
 }
 
+# An http:// with no host after it names the scheme, not a URL: hardening commands write it
+# alone (git's insteadOf, a sed rewrite, a grep for leftovers). It ends the word, or a ? or #
+# follows it, or a character no host name holds and then no host before / ? # or the end. A
+# host still counts: curl reads http:///evil.example.com as evil.example.com, and an @, a "$"
+# expansion or a dotted name after the scheme is not hostless.
+test_plaintext_http_needs_a_host if {
+	every c in [
+		"git config --global url.\"https://\".insteadOf \"http://\"",
+		"sed -i 's|http://|https://|g' /etc/yum.repos.d/x.repo",
+		"sed -i 's#http://#https://#g' /etc/yum.repos.d/x.repo",
+		"sed -i -e 's,HTTP://,https://,' /etc/x.conf",
+		"grep -q 'http://' /etc/x.conf && exit 1 || true",
+		"! grep -rq 'http://' /etc/yum.repos.d/",
+		"sh -c \"grep -q 'http://' /etc/x.conf && exit 1 || true\"",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _exec(["git", "config", "--global", "url.https://.insteadOf", "http://"])
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _env("PLAIN_SCHEME", "http://")
+
+	every c in [
+		"curl http:///evil.example.com/a",
+		"curl \"http:// @evil.example.com/a\"",
+		"curl 'http://|@evil.example.com/a'",
+		"curl http://$HOST/a",
+		"curl http://${HOST}/a",
+		"curl \"http://'evil.example.com'/a\"",
+		"curl \"http:// evil.example.com/a\"",
+		"curl 'http://\\evil.example.com/a'",
+		"sed -i 's|http://|http://mirror.example.com/|' /etc/x.repo",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+}
+
 # The URL in a message is shown without the config text after it.
 test_plaintext_http_message_trims_trailing_text if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com:8080; use https:// (DES: encryption in transit)"} with input as _run("printf 'url=http://example.com:8080\\n' > /etc/x.conf")

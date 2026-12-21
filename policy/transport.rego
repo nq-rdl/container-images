@@ -426,7 +426,7 @@ deny contains msg if {
 # the traffic tunnelled through it is still TLS), set by NAME=URL or a proxy option or config
 # command (_proxy_value, below). Only the proxy value is exempt, so
 # `http_proxy=http://p:3128 curl http://x` and `curl -x http://p:3128 http://x` still report
-# http://x.
+# http://x. An http:// with no host after it is the scheme alone, not a URL (_no_host, below).
 #
 # The exemption is by host. A URL's authority runs from http:// to the first / ? # or the end of
 # the word, whitespace included (wget reads "http://localhost @evil.example.com/" as userinfo
@@ -483,10 +483,14 @@ _short_authority(c) := regex.find_n(`^(?i:http)://(?:[^/?#\s\\]|\\[^ntr/?#\s])*`
 
 _shown_authority(c) := a if {
 	a := _short_authority(c)
-	not regex.match(_loopback, a)
+	not _exempt_authority(a)
 }
 
-_shown_authority(c) := regex.find_n(`^(?i:http)://[^/?#]*`, c, 1)[0] if regex.match(_loopback, _short_authority(c))
+_shown_authority(c) := regex.find_n(`^(?i:http)://[^/?#]*`, c, 1)[0] if _exempt_authority(_short_authority(c))
+
+_exempt_authority(a) if regex.match(_loopback, a)
+
+_exempt_authority(a) if regex.match(_no_host, a)
 
 _shown_path(rest) := regex.find_n(`^[/?#][^\s<>"{}|\\^\x60]*`, rest, 1)[0] if regex.match(`^[/?#]`, rest)
 
@@ -564,7 +568,19 @@ _reading_urls(reading) := {_url_shown(c) |
 	some [before, c] in _url_candidates(w)
 	not _proxy_value(ctx, before)
 	not regex.match(_loopback, c)
+	not regex.match(_no_host, c)
 }
+
+# An http:// with no host after it is the scheme alone, as hardening commands write it (git
+# config url."https://".insteadOf "http://", sed 's|http://|https://|', grep -q 'http://'): the
+# word ends there, a ? or # follows (no tool finds a host in http://?x or http://#x), or a
+# character no host name holds follows and then text as _after_host allows it (no @, "$", %,
+# backslash escape but \n \t \r, backtick, "." or non-ASCII) up to / ? # or the end. A "/" right
+# after the scheme is no end: curl reads http:///evil.example.com/ as host evil.example.com. So
+# http:// @evil.example.com/, http://$HOST/ and http://'evil.example.com'/ still count. Left
+# over, as for loopback hosts: a dotless name after such a character (http://'intranet/) is not
+# denied, though a resolver's search domains could complete it.
+_no_host := sprintf(`^(?i:http)://(?:$|[?#]|%s(?:[/?#]|$))`, [_after_host])
 
 deny contains msg if {
 	some [cmd, url] in _plain_http_urls

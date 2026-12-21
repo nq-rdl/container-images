@@ -42,6 +42,9 @@
 #     with no port, fails transport-loopback-config-lookalikes;
 #   - showing a URL's authority up to whitespace only (not a printf \n or \t) fails
 #     transport-plaintext-message-text;
+#   - reading an http:// with no host after it as a URL, or not taking a ? or # right after it
+#     as no host (sed 's#http://#https://#'), fails transport-no-host-idioms; taking a "/"
+#     right after it as no host fails transport-no-host-lookalikes;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
 #     transport-quoted-options, and letting the curl -k pattern read it too fails
@@ -591,6 +594,33 @@ RUN curl -fsS -o /tmp/a http://example.com:8080
 RUN printf 'url=http://example.com:8080\nfoo=bar\n' > /etc/a.conf
 RUN printf 'url=http://example.com:8080\tfoo\n' > /etc/b.conf
 RUN echo '{"url":"http://example.com:8080"}' > /etc/c.json
+USER 1001
+EOF
+
+# An http:// with no host is the scheme alone, as hardening commands write it. Denied and
+# allowed forms are separate cases, so a miss and a false finding cannot cancel out.
+run_case transport-no-host-idioms policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+RUN git config --global url."https://".insteadOf "http://"
+RUN sed -i 's|http://|https://|g' /etc/yum.repos.d/a.repo
+RUN sed -i 's#http://#https://#g' /etc/yum.repos.d/b.repo
+RUN grep -q 'http://' /etc/x.conf && exit 1 || true
+RUN ! grep -rq 'http://' /etc/yum.repos.d/
+USER 1001
+EOF
+
+run_case transport-no-host-lookalikes policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_plaintext_http]
+RUN curl -fsS -o /tmp/a http:///evil.example.com/a
+# expect: [no_plaintext_http]
+RUN curl -fsS -o /tmp/b "http:// @evil.example.com/b"
+# expect: [no_plaintext_http]
+RUN curl -fsS -o /tmp/c 'http://|@evil.example.com/c'
+# expect: [no_plaintext_http]
+RUN curl -fsS -o /tmp/d http://${HOST}/d
+# expect: [no_plaintext_http]
+RUN curl -fsS -o /tmp/e "http://'evil.example.com'/e"
 USER 1001
 EOF
 
