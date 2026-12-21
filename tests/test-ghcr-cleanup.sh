@@ -549,6 +549,9 @@ for args in "--package fhir-jit" "--package docs-only-ubi9" "--min-age-days 0" "
   check "(m) '${args}' makes no gh call" "$(wc -l < "$STATE/gh.log" | tr -d ' ')" 0
 done
 
+run_purge --package ""
+check "(m) '--package \"\"' exits 2" "$RC" 2
+
 echo ""
 echo "=== (m6) image.yaml name: differing from its directory is a config error ==="
 image_dir legacy-dir other-ubi9

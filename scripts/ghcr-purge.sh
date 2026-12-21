@@ -76,7 +76,7 @@ while [ $# -gt 0 ]; do
     --package|--min-age-days|--keep-superseded|--max-delete|--plan-out)
       [ $# -ge 2 ] || die "$1 needs a value"
       case "$1" in
-        --package) PACKAGES+=("$2") ;;
+        --package) [ -n "$2" ] || die "--package needs a package name"; PACKAGES+=("$2") ;;
         --min-age-days) need_int "$1" "$2"; MIN_AGE_DAYS=$((10#$2)) ;;
         --keep-superseded) need_int "$1" "$2"; KEEP_SUPERSEDED=$((10#$2)) ;;
         --max-delete) need_int "$1" "$2"; MAX_DELETE=$((10#$2)) ;;
