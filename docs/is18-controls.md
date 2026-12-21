@@ -78,6 +78,25 @@ without closing the gap. Other controls cover that threat:
   configuration (`gpgcheck` in repo files, crypto policy, SUID files), whatever the
   Containerfile text says.
 
+### Known false positives
+
+Failing closed means some harmless lines are denied. Reword the line, or add a waiver for it.
+
+- A command that names a bypass setting in order to remove or fix it is denied:
+  `sed -i 's/gpgcheck=0/gpgcheck=1/'`, `sed '/^gpgcheck=0/d'`,
+  `sed 's/sslverify=0/sslverify=1/'`, `grep -v '^sslverify=0'`. Match the key without the
+  value instead: `sed -i 's/^gpgcheck=.*/gpgcheck=1/'`, `sed -i '/^sslverify=/d'`.
+- A URL with a host on the plaintext side of a rewrite is denied:
+  `git config url."https://github.com/".insteadOf "http://github.com/"` and
+  `sed 's|http://mirror...|https://...|'`. The hostless forms (`insteadOf "http://"`,
+  `s|http://|https://|`) pass.
+- A loopback URL whose port is a variable (`http://localhost:${PORT}/`) is denied. Write the
+  port as a number.
+- A variable the file does not set is read both ways, so `USER ${U:-1001}` in an image built
+  FROM a UBI base is denied, and so is `ADD --checksum=${C:-sha256:<digest>}` when nothing
+  sets `C`. Write the value, or set the variable with `ARG` or `ENV` in the file.
+- An option-shaped value (`curl -d -k`) counts as the option.
+
 ### Residual limits
 
 This list collects what the rules do not see. The [rule reference](#rule-reference) gives
