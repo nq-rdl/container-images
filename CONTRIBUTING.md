@@ -48,7 +48,7 @@ builds `FROM ${BASE_CONTAINER}`. Chained images are built in one of two ways:
 
 | Build mode | Images | What the `ARG` default is used for |
 |------------|--------|------------------------------------|
-| In-graph `docker buildx bake` chain (`bake_target` in `image.yaml`) | `datascience` group: `base-notebook-ubi9` → `minimal-notebook-ubi9` → `scipy-notebook-ubi9` (on `docker-stacks-foundation-ubi9`); `jamovi` group: `jamovi-deps-ubi9` → `jamovi-ubi9` (on `r-base-ubi9`) | Standalone builds only (`docker build images/<name>`). `build.yml`'s bake jobs build the whole chain, and the target's `contexts` + `args` point `BASE_CONTAINER` at the parent built in the same run, so the pinned digest is never pulled. |
+| In-graph `docker buildx bake` chain (`bake_target` in `image.yaml`) | `datascience` group: `base-notebook-ubi9` → `minimal-notebook-ubi9` → `scipy-notebook-ubi9` (on `docker-stacks-foundation-ubi9`); `jamovi` group: `jamovi-deps-ubi9` → `jamovi-ubi9` (on `r-base-ubi9`) | Standalone builds only (see *Standalone-build contract*). `build.yml`'s bake jobs build the whole chain, and the target's `contexts` + `args` point `BASE_CONTAINER` at the parent built in the same run, so the pinned digest is never pulled. |
 | Standalone (no `bake_target`; built by `build.yml`'s per-image matrix) | `datascience-notebook-cuda` (on `scipy-notebook-ubi9`) | The real base of the published image: CI builds it from the pinned digest. |
 
 A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
@@ -57,17 +57,23 @@ a block mapping: `base.registry` (`ghcr.io`), `base.repository` (`nq-rdl/<parent
 
 #### Standalone-build contract
 
-`docker build images/<name>` must work from the `ARG BASE_CONTAINER` default alone. So the
-default must be:
+A standalone build must work from the `ARG BASE_CONTAINER` default alone:
+
+```bash
+docker build -f images/<name>/Containerfile images/<name>   # or: podman build images/<name>
+```
+
+So the default must be:
 
 - `ghcr.io/nq-rdl/<parent>:<tag>@sha256:<64 hex>`, with registry, repository and tag equal to
   `image.yaml` `base.registry`, `base.repository` and `base.version`;
 - a digest that exists in GHCR and is an image index covering every platform `image.yaml`
   declares (`platforms:` as a block list; no key means `linux/amd64`).
 
-An old digest stays a valid build input only while GHCR keeps it. `scripts/ghcr-purge.sh`
-deletes untagged versions, and a digest the parent's tag has moved away from is untagged, so
-repin chained images before running a purge.
+An old digest stays a valid build input only while GHCR keeps it. Once the parent's tag moves
+on, the old digest is untagged, and whether it survives a GHCR cleanup depends on the retention
+rules of `scripts/ghcr-purge.sh`. Keep chained pins current (see *Reconciling pins*) rather than
+relying on an old digest.
 
 #### Checking chained pins
 
