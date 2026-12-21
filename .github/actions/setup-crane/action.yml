@@ -42,8 +42,12 @@ runs:
         rm -rf "$tmp"; mkdir -p "$tmp"
         url="https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/${asset}"
         # --retry-all-errors also retries HTTP errors such as a Releases 504. Without --retry-delay
-        # curl backs off exponentially (1, 2, 4, 8, 16 s) between the 5 retries.
+        # curl backs off exponentially (1, 2, 4, 8, 16 s) between the 5 retries. Each attempt is
+        # bounded so a transfer that stalls after connecting fails and is retried instead of
+        # hanging the job: under 10 KiB/s for 30 s aborts it, and so does 300 s in total (the
+        # ~16 MB tarball normally takes seconds).
         if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --connect-timeout 20 \
+               --speed-limit 10240 --speed-time 30 --max-time 300 \
                -o "${tmp}/${asset}" "$url"; then
           echo "::error::setup-crane: download of ${url} failed after retries"; exit 1
         fi

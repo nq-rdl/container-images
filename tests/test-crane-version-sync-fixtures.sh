@@ -223,6 +223,19 @@ run_check
 expect "(m) no \$(crane version) invocation" 1 "not checked with 'crane version'"
 
 echo ""
+echo "=== (n) download not retried / not time-bounded per attempt -> exit 1 ==="
+reset_tree
+sed -i -E 's/[[:space:]]--retry[[:space:]]+[0-9]+//' "$ACTION"
+run_check
+expect "(n1) curl without --retry" 1 "download is not retried (curl --retry N)"
+reset_tree
+# Without a per-attempt cap, a transfer that stalls after connecting hangs the job instead of
+# failing and being retried.
+sed -i -E 's/[[:space:]]--max-time[[:space:]]+[0-9]+//' "$ACTION"
+run_check
+expect "(n2) curl without --max-time" 1 "download attempt is not time-bounded (curl --max-time)"
+
+echo ""
 echo "=================================================================="
 echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
 echo "=================================================================="

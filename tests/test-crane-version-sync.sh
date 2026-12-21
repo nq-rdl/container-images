@@ -6,8 +6,9 @@
 #   2. .github/actions/setup-crane/action.yml defines CRANE_VERSION exactly once, equal to (1).
 #   3. The action pins a SHA-256 for each runner arch it supports (X64, ARM64); every
 #      CRANE_SHA256* value is 64 lowercase hex.
-#   4. The action downloads releases/download/v${CRANE_VERSION}/, verifies the download with
-#      `sha256sum -c` and runs `$(crane version)` after install (non-comment lines only).
+#   4. The action downloads releases/download/v${CRANE_VERSION}/ with curl --retry and a
+#      per-attempt --max-time, verifies the download with `sha256sum -c` and runs
+#      `$(crane version)` after install (non-comment lines only).
 #   5. No workflow uses a third-party *setup-crane action (they install an unpinned crane).
 #   6. Every workflow that runs a crane subcommand uses ./.github/actions/setup-crane.
 #
@@ -86,6 +87,12 @@ else
   # The invocation itself, $(crane version): the words alone also occur in ::error:: messages.
   grep -qE '\$\([[:space:]]*crane[[:space:]]+version[[:space:]]*\)' <<<"$act_body" \
     || fail "${ACTION}: installed crane is not checked with 'crane version' (no \$(crane version) call)"
+  # A transient Releases failure is retried, and each attempt is time-bounded: curl retries a
+  # timed-out attempt, but without a cap a transfer that stalls after connecting never times out.
+  grep -qE -- '--retry[[:space:]]+[1-9]' <<<"$act_body" \
+    || fail "${ACTION}: download is not retried (curl --retry N)"
+  grep -qE -- '--max-time[[:space:]]+[1-9]' <<<"$act_body" \
+    || fail "${ACTION}: download attempt is not time-bounded (curl --max-time)"
 fi
 
 # 5 + 6. Workflows. Comment lines are ignored so prose mentioning crane cannot trip (6).
