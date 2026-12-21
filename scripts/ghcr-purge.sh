@@ -12,8 +12,9 @@
 #   - the newest --keep-superseded superseded builds no other rule keeps (rollback headroom);
 # or from the closure of those: index children (each platform, buildx attestation manifests) and
 # any manifest whose .subject is kept (referrers). A package that cannot be proven safe (a tag
-# racing the listing, an unfetchable manifest, a dangling reference, more than --max-delete
-# deletions) is aborted: nothing in it is deleted.
+# racing the listing, a repo pin missing from the listing that the registry still serves, an
+# unfetchable manifest, a dangling reference, more than --max-delete deletions) is aborted:
+# nothing in it is deleted.
 #
 # Usage (from the repo root):
 #   scripts/ghcr-purge.sh [--apply] [--package NAME]... [--min-age-days N] [--keep-superseded N]
@@ -208,6 +209,26 @@ resolve_tags() {
 
 oneline() { tr '\n' ' ' < "$1" | head -c "${2:-300}"; }
 
+# absent_pins <pkg>: JSON array of the package's repo pins that are missing from its versions
+# listing AND unknown to the registry (MANIFEST_UNKNOWN, or a bare 404 on the manifest URL).
+# A missing pin the registry still serves is left out, so the selector aborts the package: the
+# listing is incomplete, and the pinned image's children could be in it without the pin to keep
+# them. 1 on any other registry error, which cannot prove the pin absent (the pin and the
+# error are in $WORK/<pkg>/absent.err).
+absent_pins() {
+  local pkg=$1 d="$WORK/$1" dig
+  : > "$d/absent.txt"
+  while IFS= read -r dig; do
+    if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > /dev/null 2> "$d/crane.err"; then continue; fi
+    if ! grep -qE "MANIFEST_UNKNOWN|/manifests/${dig}: unexpected status code 404( |$)" "$d/crane.err"; then
+      { printf '%s: ' "$dig"; cat "$d/crane.err"; } > "$d/absent.err"
+      return 1
+    fi
+    echo "$dig" >> "$d/absent.txt"
+  done < <(jq -r --slurpfile v "$d/versions.json" '.[] | select(IN($v[0][].name) | not)' "$d/pins.json")
+  jq -R . "$d/absent.txt" | jq -s .
+}
+
 # result <pkg> <status> <reason>: a plan entry made without the selector (skip / early abort).
 result() {
   jq -n --arg p "$1" --arg s "$2" --arg r "$3" \
@@ -235,6 +256,10 @@ plan_package() {
   if ! pins_of "$pkg" > "$d/pins.json"; then
     result "$pkg" abort "cannot read the repo pins: $(oneline "$WORK/grep.err")"; return
   fi
+  if ! absent_pins "$pkg" > "$d/absent.json"; then
+    result "$pkg" abort "cannot check a repo pin missing from the versions listing: $(oneline "$d/absent.err")"
+    return
+  fi
   : > "$d/manifests.ndjson"
   while IFS= read -r dig; do
     if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/m.json" 2> "$d/crane.err" \
@@ -247,10 +272,12 @@ plan_package() {
   done < <(jq -r '.[].name | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$d/versions.json")
   jq -s from_entries "$d/manifests.ndjson" > "$d/manifests.json"
   jq -n --arg pkg "$pkg" --slurpfile v "$d/versions.json" --slurpfile t "$d/tags.json" \
-        --slurpfile p "$d/pins.json" --slurpfile m "$d/manifests.json" --argjson now "$NOW" \
-        --argjson age "$MIN_AGE_DAYS" --argjson ks "$KEEP_SUPERSEDED" --argjson max "$MAX_DELETE" \
-        '{package: $pkg, versions: $v[0], tag_digests: $t[0], pins: $p[0], manifests: $m[0],
-          now: $now, min_age_days: $age, keep_superseded: $ks, max_delete: $max}' > "$d/input.json"
+        --slurpfile p "$d/pins.json" --slurpfile a "$d/absent.json" --slurpfile m "$d/manifests.json" \
+        --argjson now "$NOW" --argjson age "$MIN_AGE_DAYS" --argjson ks "$KEEP_SUPERSEDED" \
+        --argjson max "$MAX_DELETE" \
+        '{package: $pkg, versions: $v[0], tag_digests: $t[0], pins: $p[0], absent_pins: $a[0],
+          manifests: $m[0], now: $now, min_age_days: $age, keep_superseded: $ks, max_delete: $max}' \
+        > "$d/input.json"
   if ! jq -f "$SELECT" "$d/input.json" > "$d/plan.json" 2> "$d/jq.err"; then
     result "$pkg" abort "selector failed: $(oneline "$d/jq.err")"
   fi

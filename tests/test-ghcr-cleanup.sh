@@ -39,7 +39,9 @@
 # (q) pins the non-404 listing errors (403, 500): treating every listing error as a 404 SKIP
 # (exit 0) passed every other case; it fails 8 checks of (q). Likewise (f) now covers all five
 # busy statuses and (l2) a verify failure on a repo-pinned root and on its child: querying only
-# queued/in_progress, or verifying only tagged roots, used to pass.
+# queued/in_progress, or verifying only tagged roots, used to pass. (r) was added red: a repo
+# pin missing from the versions listing was only a note, even while the registry still served
+# it (or answered UNAUTHORIZED), and the package's unprotected versions were deleted.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -299,6 +301,7 @@ cat > "$BIN/crane" <<'STUB'
 #!/usr/bin/env bash
 # Stub crane: ls / digest / manifest from fixtures; logs every call to $STUB_STATE/crane.log.
 #   fixtures/<pkg>/unauthorized   digests whose manifest fetch fails with UNAUTHORIZED
+#   fixtures/<pkg>/http404        digests whose manifest fetch gets a bare 404 (no error body)
 #   CRANE_MOVE_TAG=<pkg>:<tag>=<digest>  from the 2nd `crane digest` of that tag on, return <digest>
 #   CRANE_VERIFY_FAIL=<digest>    once anything was deleted, fetching <digest> fails
 # Digests the gh stub deleted answer MANIFEST_UNKNOWN, as the registry would.
@@ -329,6 +332,10 @@ case "$cmd" in
     esac
     if [ -f "$FIX/$pkg/unauthorized" ] && grep -qxF "$dig" "$FIX/$pkg/unauthorized"; then
       echo "UNAUTHORIZED: authentication required" >&2; exit 1
+    fi
+    if [ -f "$FIX/$pkg/http404" ] && grep -qxF "$dig" "$FIX/$pkg/http404"; then
+      echo "Error: fetching manifest ${ref}: GET https://ghcr.io/v2/${ORG}/${pkg}/manifests/${dig}: unexpected status code 404 Not Found" >&2
+      exit 1
     fi
     if [ -s "$STATE/deleted.log" ]; then
       if grep -qF " ${dig}" "$STATE/deleted.log"; then unknown; fi
@@ -658,6 +665,58 @@ done
 rm -f "$FIX/single/versions.error"
 
 # ---------------------------------------------------------------------------
+# (r) A repo pin missing from the versions listing. If the registry still serves it, the
+#     listing is incomplete and the pinned image's children could be in it unprotected: the
+#     package aborts, like a registry tag outside the listing. If the registry does not know
+#     the digest either (MANIFEST_UNKNOWN, or a bare 404 on its manifest URL), there is
+#     nothing to keep: a note, and the package is planned as usual. Any other registry error
+#     cannot prove that, so the package aborts.
+# ---------------------------------------------------------------------------
+cp "$REPO/docker-bake.hcl" "$STATE/docker-bake.hcl.orig"
+printf 'target "single-unlisted" {\n  args = { BASE_CONTAINER = "ghcr.io/%s/single-ubi9:0.1@%s" }\n}\n' \
+  "$ORG" "$(D 299)" >> "$REPO/docker-bake.hcl"
+# r_case <label> <expected single-ubi9 status>: --apply on single-ubi9 and its alias.
+r_case() {
+  run_purge --apply --package single-ubi9 --package single --keep-superseded 0 --plan-out "$PLAN"
+  check "(r) $1: crane asked the registry for the unlisted pin" \
+    "$(grep -cxF "manifest ghcr.io/${ORG}/single-ubi9@$(D 299)" "$STATE/crane.log" || true)" 1
+  check "(r) $1: single-ubi9 $2" "$(plan_field single-ubi9 .status)" "$2"
+  check "(r) $1: the alias 'single' still applied" "$(deleted_ids single)" 302
+}
+echo ""
+echo "=== (r1) unlisted repo pin unknown to the registry (MANIFEST_UNKNOWN) ==="
+r_case "MANIFEST_UNKNOWN" ok
+check "(r1) exit 0" "$RC" 0
+check "(r1) single-ubi9 DELETE 202" "$(deleted_ids single-ubi9)" 202
+check "(r1) a note names the pin" \
+  "$(plan_field single-ubi9 "[.notes[] | select(contains(\"$(D 299)\"))] | length")" 1
+
+echo ""
+echo "=== (r2) unlisted repo pin unknown to the registry (bare HTTP 404) ==="
+printf '%s\n' "$(D 299)" > "$FIX/single-ubi9/http404"
+r_case "bare 404" ok
+check "(r2) single-ubi9 DELETE 202" "$(deleted_ids single-ubi9)" 202
+rm -f "$FIX/single-ubi9/http404"
+
+echo ""
+echo "=== (r3) unlisted repo pin the registry still serves ==="
+img single-ubi9 299   # a manifest in the registry, but no version in the listing
+r_case "served by the registry" abort
+check "(r3) exit 1" "$RC" 1
+check "(r3) nothing deleted from single-ubi9" "$(deleted_ids single-ubi9)" ""
+check_grep "(r3) the abort names the pin" "ABORT single-ubi9: .*repo pin.*$(D 299)"
+
+echo ""
+echo "=== (r4) unlisted repo pin, any other registry error ==="
+printf '%s\n' "$(D 299)" > "$FIX/single-ubi9/unauthorized"
+r_case "UNAUTHORIZED" abort
+check "(r4) exit 1" "$RC" 1
+check "(r4) nothing deleted from single-ubi9" "$(deleted_ids single-ubi9)" ""
+check_grep "(r4) the abort names the pin and the error" "ABORT single-ubi9: .*$(D 299).*UNAUTHORIZED"
+rm -f "$FIX/single-ubi9/unauthorized" "$FIX/single-ubi9/manifests/$(hex "$(D 299)").json"
+mv "$STATE/docker-bake.hcl.orig" "$REPO/docker-bake.hcl"
+
+# ---------------------------------------------------------------------------
 # (n) The real repo's GHCR pins are found: each ghcr.io/nq-rdl/<pkg>:<tag>@sha256 in
 #     images/*/Containerfile, served as an old untagged version, is kept as pinned.
 # ---------------------------------------------------------------------------
@@ -728,6 +787,26 @@ else
   out=$(sel "[$V1]" "{}" "{\"$(D 1)\":{}}")
   check "(o5) API-tagged version kept although the registry lists no tag" \
     "$(jq -r '[.status, .keep[0].why] | join(" ")' <<<"$out" 2>/dev/null)" "ok tagged"
+  # selp <absent_pins JSON | null>: tagged 1, old untagged 2, and repo pin 3, which is not listed.
+  V2OLD="{\"id\":2,\"name\":\"$(D 2)\",\"created_at\":\"$OLD_A\",\"updated_at\":\"$OLD_A\",\"metadata\":{\"container\":{\"tags\":[]}}}"
+  selp() {
+    jq -n --argjson v "[$V1,$V2OLD]" --arg p "$(D 3)" --argjson a "$1" --argjson now "$NOW" \
+      --argjson m "{\"$(D 1)\":{},\"$(D 2)\":{}}" \
+      '{package: "p", versions: $v, tag_digests: {}, pins: [$p], manifests: $m, now: $now,
+        min_age_days: 30, keep_superseded: 0, max_delete: 100}
+       + (if $a == null then {} else {absent_pins: $a} end)' \
+      | jq -c -f "$SELECT" 2>&1 || true
+  }
+  out=$(selp null)
+  check "(o6) an unlisted repo pin not shown absent from the registry aborts the package" \
+    "$(jq -r --arg p "$(D 3)" '[.status, (.reason | contains($p))] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+    "abort true"
+  out=$(selp "[\"$(D 4)\"]")
+  check "(o7) ... also when absent_pins lists other digests only" "$(jq -r .status <<<"$out" 2>/dev/null)" abort
+  out=$(selp "[\"$(D 3)\"]")
+  check "(o8) an unlisted repo pin absent from the registry is a note; the rest is planned" \
+    "$(jq -r '[.status, (.notes | length), (.delete | map(.id) | join(","))] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+    "ok 1 2"
 fi
 
 # ---------------------------------------------------------------------------

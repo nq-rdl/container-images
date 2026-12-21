@@ -7,6 +7,8 @@
 #                    [{id, name: "sha256:<64hex>", created_at, updated_at, metadata.container.tags}]
 #   tag_digests      {"<tag>": "sha256:..."} for EVERY registry tag (crane ls + crane digest)
 #   pins             ["sha256:..."] digests of this package pinned in the repo
+#   absent_pins      ["sha256:..."] pins missing from the listing that the registry does not have
+#                    either (the caller asked it: MANIFEST_UNKNOWN / 404); optional, default []
 #   manifests        {"sha256:...": <manifest JSON> | null}, one per listed version (null = fetch failed)
 #   now              epoch seconds
 #   min_age_days     untagged versions active more recently than this are kept
@@ -15,7 +17,7 @@
 #
 # A version is deleted only if nothing can reach it. Retention roots:
 #   tagged                 tagged in the API listing, or the digest of any registry tag
-#   pinned                 a repo pin present in the listing
+#   pinned                 a repo pin present in the listing (a pin in absent_pins is only a note)
 #   younger-than-min-age   untagged, newest of created_at/updated_at within min_age_days (an
 #                          unparseable timestamp counts as young)
 #   superseded             the newest keep_superseded orphan roots left over: untagged versions
@@ -26,6 +28,9 @@
 # Fail-closed: status "abort" (delete nothing in this package) when
 #   - the input is malformed (bad version entry, duplicate digest, bad number);
 #   - a registry tag points at a digest missing from the listing (a push raced the listing);
+#   - a repo pin is missing from the listing and not in absent_pins: the registry may still
+#     serve it, so the listing is incomplete and the pinned image's children could be in it
+#     without the pin to keep them;
 #   - any listed manifest could not be fetched (its references are unknown, so nothing can be
 #     proven unreachable, and keeping it while deleting its possible children could break it);
 #   - a kept manifest references a digest missing from the listing;
@@ -92,13 +97,17 @@ def nonneg_int: type == "number" and . >= 0 and . == floor;
   | ($vs | map({key: .name, value: .}) | from_entries) as $byd
   | ([ $td | to_entries[] | select($listed[.value] == null) | "\(.key)=\(.value)" ]) as $unlisted
   | ([ $names[] | select(($m[.] | type) != "object") ]) as $unfetched
+  | ([ ($in.pins // [])[] | select(is_digest) ] | unique) as $pins
+  | ([ ($in.absent_pins // [])[]? | select(is_digest) ] | set) as $absent
+  | ([ $pins[] | select($listed[.] == null) | select($absent[.] == null) ]) as $unlisted_pins
   | if ($unlisted | length) > 0 then
       $in | abort("registry tag digest(s) not in the versions listing (race?): \($unlisted | join(", "))")
+    elif ($unlisted_pins | length) > 0 then
+      $in | abort("repo pin(s) not in the versions listing and not shown absent from the registry (an incomplete listing?): \($unlisted_pins | join(", "))")
     elif ($unfetched | length) > 0 then
       $in | abort("cannot fetch manifest(s): \($unfetched | join(", "))")
     else
       ([ $vs[] | select((api_tags | length) > 0) | .name ] + [ $td[] ] | unique) as $tagged
-    | ([ ($in.pins // [])[] | select(is_digest) ] | unique) as $pins
     | ($in.now - $in.min_age_days * 86400) as $cutoff
     | ([ $vs[] | select((api_tags | length) == 0)
          | select(last_active as $t | $t == null or $t > $cutoff) | .name ]) as $young
@@ -134,7 +143,8 @@ def nonneg_int: type == "number" and . >= 0 and . == floor;
           { package: $in.package,
             status: "ok",
             reason: null,
-            notes: [ $pins[] | select($listed[.] == null) | "repo pin \(.) is not in the versions listing" ],
+            notes: [ $pins[] | select($listed[.] == null)
+                     | "repo pin \(.) is not in the versions listing or the registry (nothing to keep)" ],
             keep: [ $vs[] | select($keep[.name] != null)
                     | .name as $n
                     | {id, digest: $n, why: $keep[$n],

@@ -165,11 +165,13 @@ Reachable means the version itself plus everything it leads to. That includes
 every platform child of a multi-arch index, buildx attestation manifests, and any
 manifest whose `subject` is kept. If anything is uncertain the package is skipped
 and the run fails. That happens when a tag points outside the version listing, a
-manifest cannot be fetched, a kept manifest references a missing digest, the repo
-pins cannot be read, or more than 100 versions would go. The run is also skipped
-while a **Build Images** (`build.yml`) run is queued or in progress, and this is
-checked again before deleting. Each package's tags are re-checked just before its
-versions are deleted.
+repo pin is missing from the version listing while the registry still serves it
+(or cannot say that it does not), a manifest cannot be fetched, a kept manifest
+references a missing digest, the repo pins cannot be read, or more than 100
+versions would go. A repo pin the registry does not have at all only gets a note
+in the plan. The run is also skipped while a **Build Images** (`build.yml`) run
+is queued or in progress, and this is checked again before deleting. Each
+package's tags are re-checked just before its versions are deleted.
 
 A digest pinned **outside this repo** (for example in a production manifest) is
 only guaranteed to survive while a tag points at it, for 30 days after it was
