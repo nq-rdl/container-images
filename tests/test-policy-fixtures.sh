@@ -233,6 +233,31 @@ HEALTHCHECK CMD curl -fsS http://example.com/ || exit 1
 USER 1001
 EOF
 
+echo "=== no_secret_env_arg ==="
+
+run_case secrets-violations policy-fixture <<EOF
+FROM ${UBI} AS build
+# expect: [no_secret_env_arg]
+ARG GITHUB_TOKEN
+# expect: [no_secret_env_arg] [no_secret_env_arg]
+ARG NPM_TOKEN DB_PASSWORD=x
+FROM ${UBI}
+# expect: [no_secret_env_arg] [no_secret_env_arg]
+ENV API_KEY=x LANG=C.UTF-8 AWS_SECRET_ACCESS_KEY=x
+# expect: [no_secret_env_arg]
+ENV CLIENT_SECRET x
+USER 1001
+EOF
+
+# Real names from the catalog (public GPG keys, tokenizer settings) and secret references.
+run_case secrets-near-misses policy-fixture <<EOF
+FROM ${UBI}
+ARG SPARK_GPG_KEY=0FE4 ALMA_GPG_KEY=https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux-9
+ENV TOKENIZERS_PARALLELISM=false KEYCLOAK_URL=https://keycloak.example.com
+ENV GOOGLE_APPLICATION_CREDENTIALS=/var/secrets/google/key.json GITHUB_TOKEN_FILE=/run/secrets/gh
+USER 1001
+EOF
+
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
