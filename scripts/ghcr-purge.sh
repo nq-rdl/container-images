@@ -33,11 +33,14 @@
 # for is skipped (exit 0) with a ::warning:: annotation: build.yml publishes every allowlisted
 # package, so a 404 means it is not published yet or this token cannot see it.
 #
-# Race safety (build.yml publishes without a concurrency group, so a build can overlap a run):
+# Race safety (a build can start while a cleanup runs):
 #   - min-age >= 1 day: a child pushed just before its index is never a candidate;
-#   - busy guard: with GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml (comma/space list) and
-#     GITHUB_REPOSITORY=owner/repo, any queued/in-progress/waiting/requested/pending run of those
-#     workflows ends the run (exit 0) before listing, and again before the first DELETE;
+#   - busy guard (the cleanup side of the GHCR publish lock, scripts/ghcr-publish-lock.sh; every
+#     GHCR-publishing job waits on the other side): with GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml
+#     (comma/space list) and GITHUB_REPOSITORY=owner/repo, an active (requested, pending,
+#     waiting, queued or in-progress) run of those workflows ends the run (exit 0) before
+#     listing, and stops it before each package's first DELETE: that package and the rest are
+#     not applied (`not_applied` in the plan; exit 0 unless something else failed);
 #   - with --apply, each package's tags are re-resolved right before its DELETEs, and the package
 #     is skipped if any tag was added, removed or moved since planning;
 #   - DELETEs go parents first; a version whose parent's DELETE failed is not deleted;
@@ -49,21 +52,26 @@
 #   gh api -X POST /orgs/<org>/packages/container/<pkg>/versions/<id>/restore
 #
 # Environment: GHCR_ORG (default nq-rdl); gh credentials (GH_TOKEN or `gh auth login`) that can
-# list, and with --apply delete, the org's package versions; crane logged in to ghcr.io for
-# private packages; NOW_EPOCH overrides the clock (tests); GITHUB_STEP_SUMMARY, when set,
-# receives the per-package table.
+# list, and with --apply delete, the org's package versions (and, for the busy guard, read
+# Actions runs); crane logged in to ghcr.io for private packages; GHCR_CLEANUP_BUSY_WORKFLOWS
+# and GITHUB_REPOSITORY for the busy guard; NOW_EPOCH overrides the clock (tests);
+# GITHUB_STEP_SUMMARY, when set, receives the per-package table.
 #
-# Exit: 0 every package planned (and applied) cleanly, or a build was running when the run
-# started; 1 a package aborted, a DELETE failed, or post-apply verify failed (the packages after
-# a failed verify are not applied: `not_applied` in the plan); 2 usage or setup error.
+# Exit: 0 every package planned (and applied) cleanly, or a build was running (the run stopped);
+# 1 a package aborted, a DELETE failed, post-apply verify failed (the packages after a failed
+# verify are not applied: `not_applied` in the plan), or the busy guard could not query the
+# Actions API; 2 usage or setup error.
 # Tests: tests/test-ghcr-cleanup.sh (`pixi run test-ghcr-cleanup`).
 set -euo pipefail
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 usage() { sed -n '/^# Usage/,/^#     --plan-out/p' "$0" | sed 's/^# \{0,1\}//'; }
 
-SELECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ghcr-cleanup-select.jq"
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELECT="${SCRIPTS}/ghcr-cleanup-select.jq"
+LOCK="${SCRIPTS}/ghcr-publish-lock.sh"
 [ -f "$SELECT" ] || die "selector not found: ${SELECT}"
+[ -f "$LOCK" ] || die "publish lock not found: ${LOCK}"
 
 ORG="${GHCR_ORG:-nq-rdl}"
 ORG="${ORG,,}"
@@ -141,38 +149,41 @@ PLAN_TMP=""
 trap 'rm -rf "$WORK"; if [ -n "$PLAN_TMP" ]; then rm -f "$PLAN_TMP"; fi' EXIT
 
 summary() { if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$@" >> "$GITHUB_STEP_SUMMARY"; fi; }
+oneline() { tr '\n' ' ' < "$1" | head -c "${2:-300}"; }
 
 # ---------------------------------------------------------------------------------------------
-# Busy guard: returns 0 (and sets BUSY) while a listed workflow has a pending or running run.
-# A failed query exits 1: nothing else proves that no build is publishing.
+# Busy guard: the cleanup side of the GHCR publish lock (scripts/ghcr-publish-lock.sh, which
+# also explains why it excludes a DELETE overlapping a push; every GHCR-publishing job waits on
+# it from the other side). busy returns 0 (and sets BUSY) while a GHCR_CLEANUP_BUSY_WORKFLOWS
+# workflow has an active run, 1 when none has, and 2 when the Actions API cannot tell (the
+# reason is on stderr): the callers then fail closed, as nothing else proves that no build is
+# publishing.
 # ---------------------------------------------------------------------------------------------
 BUSY=""
 busy() {
   [ -n "${GHCR_CLEANUP_BUSY_WORKFLOWS:-}" ] || return 1
-  local repo="${GITHUB_REPOSITORY:-}" wf st n
-  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+  local rc=0
+  [[ "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
     || die "GHCR_CLEANUP_BUSY_WORKFLOWS needs GITHUB_REPOSITORY=owner/repo"
-  for wf in ${GHCR_CLEANUP_BUSY_WORKFLOWS//,/ }; do
-    for st in queued in_progress waiting requested pending; do
-      if ! n=$(gh api "repos/${repo}/actions/workflows/${wf}/runs?status=${st}&per_page=1" 2> "$WORK/busy.err" \
-               | jq -er '.total_count | numbers'); then
-        echo "ERROR: busy guard: cannot list ${wf} runs (status ${st}): $(tr '\n' ' ' < "$WORK/busy.err" | head -c 300)" >&2
-        echo "Nothing deleted: cannot prove that no ${wf} run is publishing."
-        exit 1
-      fi
-      if [ "$n" -gt 0 ]; then BUSY="${wf}: ${n} run(s) ${st}"; return 0; fi
-    done
-  done
-  return 1
-}
-# busy_exit <message> <exit code>
-busy_exit() {
-  echo "::notice::GHCR cleanup skipped: ${BUSY}. $1"
-  summary "GHCR cleanup skipped: ${BUSY}. $1"
-  exit "$2"
+  # shellcheck disable=SC2086  # a comma- or space-separated list of workflow files
+  BUSY=$(bash "$LOCK" check ${GHCR_CLEANUP_BUSY_WORKFLOWS//,/ } 2> "$WORK/busy.err") || rc=$?
+  case "$rc" in
+    3) return 0 ;;
+    0) return 1 ;;
+  esac
+  echo "ERROR: busy guard (${GHCR_CLEANUP_BUSY_WORKFLOWS}): $(oneline "$WORK/busy.err")" >&2
+  return 2
 }
 
-if busy; then busy_exit "Nothing listed or deleted; the next run retries." 0; fi
+rc=0
+busy || rc=$?
+case "$rc" in
+  0) echo "::notice::GHCR cleanup skipped: ${BUSY}. Nothing listed or deleted; the next run retries."
+     summary "GHCR cleanup skipped: ${BUSY}. Nothing listed or deleted; the next run retries."
+     exit 0 ;;
+  2) echo "Nothing listed or deleted: cannot prove that no ${GHCR_CLEANUP_BUSY_WORKFLOWS} run is publishing."
+     exit 1 ;;
+esac
 
 # ---------------------------------------------------------------------------------------------
 # Plan
@@ -210,8 +221,6 @@ resolve_tags() {
   done < "$WORK/tags.txt"
   jq -s from_entries "$WORK/tags.ndjson" > "$out"
 }
-
-oneline() { tr '\n' ' ' < "$1" | head -c "${2:-300}"; }
 
 # absent_pins <pkg>: JSON array of the package's repo pins that are missing from its versions
 # listing AND unknown to the registry (MANIFEST_UNKNOWN, or a bare 404 on the manifest URL).
@@ -385,7 +394,7 @@ mark_abort() {
 }
 
 apply_package() {
-  local pkg=$1 d="$WORK/$1" id dig parents p verify_status=skipped
+  local pkg=$1 d="$WORK/$1" id dig parents p rc verify_status=skipped
   local -A failed=()
   : > "$d/deleted.ndjson"; : > "$d/failed.ndjson"; : > "$d/skipped.ndjson"
   if ! resolve_tags "$pkg" "$d/tags.now.json"; then
@@ -394,6 +403,21 @@ apply_package() {
   if [ "$(jq -cS . "$d/tags.json")" != "$(jq -cS . "$d/tags.now.json")" ]; then
     mark_abort "$pkg" "tags changed since planning"; return
   fi
+  # The busy guard's last look before this package's DELETEs, after everything else: a build
+  # that starts after it sees this run active and waits (publish lock) until the run has ended.
+  rc=0
+  busy || rc=$?
+  case "$rc" in
+    0) echo "::notice::GHCR cleanup stopped before deleting from ${pkg}: ${BUSY}. The next run retries."
+       summary "GHCR cleanup stopped before deleting from ${pkg}: ${BUSY}. The next run retries."
+       STOP="a build is running (${BUSY})"
+       not_applied "$pkg" "not applied: ${STOP}; nothing deleted, the next run re-plans"
+       return ;;
+    2) STOP="the busy guard could not tell whether a build is publishing"
+       RC=1
+       not_applied "$pkg" "not applied: ${STOP}; nothing deleted"
+       return ;;
+  esac
   while IFS=$'\t' read -r id dig parents; do
     for p in $parents; do
       if [ -n "${failed[$p]:-}" ]; then
@@ -435,9 +459,8 @@ apply_package() {
 
 if [ "$APPLY" = 1 ]; then
   echo ""
-  # Planning aborts (RC=1) still fail the run.
-  if busy; then busy_exit "Nothing deleted (the plan above was not applied); the next run retries." "$RC"; fi
-  # STOP, once set (a failed post-delete verify), leaves every later package unapplied.
+  # STOP, once set (a failed post-delete verify, or the busy guard before a package's DELETEs),
+  # leaves every later package unapplied. Planning aborts (RC=1) still fail the run.
   STOP=""
   for pkg in "${TARGETS[@]}"; do
     [ "$(jq -r '.status == "ok" and (.delete | length) > 0' "$WORK/$pkg/plan.json")" = true ] || continue

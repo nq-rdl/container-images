@@ -34,13 +34,20 @@ on:
 permissions: {}
 
 # One cleanup at a time: a second trigger waits for the running one instead of cancelling it
-# mid-delete. build.yml deliberately has NO concurrency group, shared or its own: GitHub keeps
-# only one pending run per group and cancels the older pending one, and build.yml builds only
-# the images changed since the previous push, so a cancelled pending build would never publish
-# its images. Overlap with a build is handled by the script instead: a min-age far longer than a
-# build, a busy guard that skips the run while any build.yml run is queued or in progress
-# (checked again before deleting), a re-check of every tag right before a package's deletions,
-# parents-first deletion and a post-delete verify.
+# mid-delete. Cleanup and publishing exclude each other through the GHCR publish lock
+# (scripts/ghcr-publish-lock.sh, one list of active run statuses for both sides):
+#   - this run deletes nothing more once any build.yml run is active (requested, pending,
+#     waiting, queued or in_progress): checked before listing and again right before each
+#     package's first DELETE (GHCR_CLEANUP_BUSY_WORKFLOWS below);
+#   - every build.yml job that pushes to GHCR first waits while any run of this workflow is
+#     active, report-only runs included (at most 90 minutes, then that job fails: it never
+#     pushes while a cleanup may be deleting).
+# Each run is active before it checks the other side, so a DELETE and a push cannot overlap:
+# a build that becomes active after this run's last check finds this run active and waits for
+# it to end, and a build active at that check stops the deletions. The residual assumption is
+# that the Actions API reports a run's status promptly. Behind the lock: a min-age far longer
+# than a build, a re-check of every tag right before a package's deletions, parents-first
+# deletion and a post-delete verify against the tags as they are then.
 concurrency:
   group: ghcr-cleanup
   cancel-in-progress: false
@@ -51,7 +58,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read    # checkout
-      actions: read     # busy guard: list queued / in-progress build.yml runs
+      actions: read     # busy guard: see active build.yml runs (GHCR publish lock)
       packages: write   # list and delete package versions (the only write scope)
     steps:
       # The default branch, whatever ref a manual run was started from: a digest pinned only on

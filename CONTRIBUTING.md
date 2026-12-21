@@ -172,13 +172,43 @@ repo pin is missing from the version listing while the registry still serves it
 (or cannot say that it does not), a manifest cannot be fetched, a kept manifest
 references a missing digest, the repo pins cannot be read, or more than 100
 versions would go. A repo pin the registry does not have at all only gets a note
-in the plan. The run is also skipped while a **Build Images** (`build.yml`) run
-is queued or in progress, and this is checked again before deleting. Each
-package's tags are re-checked just before its versions are deleted. After the
+in the plan. Each package's tags are re-checked just before its versions are
+deleted. After the
 deletions, a post-delete verify lists the package's tags again: every tag the
 plan saw must still exist, and everything that a tag (where it points now), a
 kept tagged version or a repo pin reaches must still resolve. Otherwise the run
 fails and prints the restore commands.
+
+### Cleanup and builds never overlap
+
+A cleanup must not delete a version while a build pushes an index that reuses
+it. The two sides exclude each other through the GHCR publish lock
+(`scripts/ghcr-publish-lock.sh`), using the run statuses the Actions API reports.
+A run counts as active while it is requested, pending, waiting, queued or in
+progress.
+
+- The cleanup stops while any **Build Images** (`build.yml`) run is active. It
+  checks before it lists anything, and again right before each package's first
+  deletion. If a build has started by then, that package and the ones after it
+  are not applied (`not_applied` in the plan), and the next run retries.
+- Every `build.yml` job that pushes to GHCR (`build`, `publish-aliases`, `bake`,
+  `bake-jamovi`) starts with a **Wait for GHCR cleanup runs to finish** step.
+  That step waits while any GHCR Cleanup run is active, report-only runs
+  included. If a cleanup is still active after 90 minutes, the job fails rather
+  than push. Re-run it once the cleanup has finished.
+
+Each run is active before it checks the other side, so a deletion and a push
+cannot overlap. A build that starts after the cleanup's last check waits for the
+cleanup to end. A build that started earlier stops the deletions. This relies on
+the Actions API reporting a run's status promptly. `build.yml` has no
+`concurrency:` group, because GitHub would cancel older pending builds, and
+`build.yml` builds only the images changed by its push.
+
+A job that pushes to GHCR needs the same wait step, and its token needs
+`actions: read`. If the job is in a workflow other than `build.yml`, add that
+workflow to `GHCR_CLEANUP_BUSY_WORKFLOWS` in `ghcr-cleanup.yml`.
+`tests/test-ghcr-cleanup.sh` fails until all of these are in place. A push from
+outside GitHub Actions, for example from a laptop, is not covered by the lock.
 
 A digest pinned **outside this repo** (for example in a production manifest) is
 only guaranteed to survive while a tag points at it, for 30 days after it was

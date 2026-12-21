@@ -56,6 +56,20 @@
 # applied (302 and 202 deleted); 6 checks failed.
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
+# GHCR publish lock (scripts/ghcr-publish-lock.sh, review 4999468658). (y) tests the lock
+# script with the stub gh and a stub sleep: idle -> proceeds, a cleanup active for some polls ->
+# backs off 15s/30s then proceeds, an API error or an answer without total_count -> fails, the
+# timeout -> fails (default 90 min), plus `check` and usage errors. (g2) was added red: the
+# busy guard looked once, before the first package's tag re-check, not right before each
+# package's first DELETE; (g3) was added red: a build starting after multi-ubi9's DELETEs did
+# not stop single and single-ubi9 (7 checks failed between them). (x) checks every workflow
+# statically: each job with a GHCR-publishing step waits for ghcr-cleanup.yml runs in a step
+# of its own before that step, with actions: read; it was added red (8 checks failed on
+# build.yml's four publishing jobs, and 2 on ghcr-purge.sh's own status list). Mutation
+# evidence (temp copies): dropping the wait step or actions: read from one job, adding
+# continue-on-error: or `|| true` to the wait step, renaming the busy workflow, dropping
+# in_progress from the lock's status list, treating an API error as free, dropping the
+# per-package busy check, and dropping the selector's subject rule each fail a check.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -251,13 +265,19 @@ cat > "$BIN/gh" <<'STUB'
 # Stub gh. Serves fixtures for `gh api`; logs every call to $STUB_STATE/gh.log.
 #   GH_BUSY_STATUS=<status>  workflow-runs queries for that status report total_count 1
 #   GH_BUSY_AFTER_PLAN=1     ...but only once a package versions listing has been requested
+#   GH_BUSY_AFTER_DELETE=1   ...but only once a version has been deleted
+#   GH_BUSY_POLLS=<n>        ...but only for the first <n> queries for that status
+#   GH_BUSY_WORKFLOW=<file>  ...but only for runs of that workflow file
 #   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
+#   GH_RUNS_BAD=1            workflow-runs queries succeed with a body that has no total_count
+# Every call is also appended to $STUB_STATE/calls.log ("gh ..."), interleaved with crane's.
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
 #   GH_SNAPSHOT_PLAN=<file>  each DELETE first copies <file> to $STUB_STATE/plan-at-delete.<pkg>.<id>.json
 #   fixtures/<pkg>/versions.error  the versions listing fails: this file is gh's stderr, exit 1
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
 printf '%s\n' "$*" >> "$STATE/gh.log"
+printf 'gh %s\n' "$*" >> "$STATE/calls.log"
 if [ "${1:-}" = auth ] && [ "${2:-}" = token ]; then echo stub-token; exit 0; fi
 [ "${1:-}" = api ] || { echo "stub gh: unsupported: $*" >&2; exit 2; }
 shift
@@ -279,9 +299,15 @@ case "$method $path" in
   "GET user") echo stub-user ;;
   "GET repos/"*"/actions/workflows/"*"/runs?"*)
     if [ -n "${GH_RUNS_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    if [ -n "${GH_RUNS_BAD:-}" ]; then echo '{"message":"stub: no total_count"}'; exit 0; fi
     st="${path##*status=}"; st="${st%%&*}"; n=0
-    if [ "$st" = "${GH_BUSY_STATUS:-}" ]; then
-      if [ -z "${GH_BUSY_AFTER_PLAN:-}" ] || grep -q '/versions' "$STATE/gh.log"; then n=1; fi
+    wf="${path#*/actions/workflows/}"; wf="${wf%%/*}"
+    if [ "$st" = "${GH_BUSY_STATUS:-}" ] && [ "${GH_BUSY_WORKFLOW:-$wf}" = "$wf" ]; then
+      f="$STATE/count.busy.${wf}.${st}"; c=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$c" > "$f"
+      n=1
+      if [ -n "${GH_BUSY_AFTER_PLAN:-}" ] && ! grep -q '/versions' "$STATE/gh.log"; then n=0; fi
+      if [ -n "${GH_BUSY_AFTER_DELETE:-}" ] && ! [ -s "$STATE/deleted.log" ]; then n=0; fi
+      if [ -n "${GH_BUSY_POLLS:-}" ] && [ "$c" -gt "$GH_BUSY_POLLS" ]; then n=0; fi
     fi
     printf '{"total_count": %s, "workflow_runs": []}\n' "$n" ;;
   "GET orgs/"*"/packages/container/"*"/versions"*)
@@ -325,6 +351,7 @@ cat > "$BIN/crane" <<'STUB'
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
 printf '%s\n' "$*" >> "$STATE/crane.log"
+printf 'crane %s\n' "$*" >> "$STATE/calls.log"
 cmd="${1:-}"; ref="${2:-}"
 case "$ref" in "ghcr.io/${ORG}/"*) ;; *) echo "DENIED: stub crane: unexpected ref '$ref'" >&2; exit 1 ;; esac
 rest="${ref#ghcr.io/"${ORG}"/}"
@@ -390,7 +417,7 @@ check_grep_in() { if grep -qE -- "$2" <<<"$3"; then pass_case "$1"; else fail_ca
 PLAN="$STATE/plan.json"
 run_purge() {
   local rc=0 org="${GHCR_ORG:-$ORG}"
-  : > "$STATE/gh.log"; : > "$STATE/crane.log"; : > "$STATE/deleted.log"
+  : > "$STATE/gh.log"; : > "$STATE/crane.log"; : > "$STATE/calls.log"; : > "$STATE/deleted.log"
   rm -f "$STATE"/count.* "$STATE"/plan-at-delete.* "$PLAN"
   OUTPUT=$(cd "${RUN_REPO:-$REPO}" && \
     PATH="$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$org" \
@@ -553,6 +580,47 @@ check "(g) exit 0" "$RC" 0
 check "(g) planned" "$(sorted "$(plan_delete multi-ubi9)")" "$MULTI_DEL"
 check "(g) nothing deleted" "$(wc -l < "$STATE/deleted.log" | tr -d ' ')" 0
 check_grep "(g) says nothing was deleted because a build started" "[Nn]othing (was )?deleted"
+
+# (g2) The busy guard's LAST look comes right before each package's first DELETE: the five
+#      status queries (requested, pending, waiting, queued, in_progress: the lifecycle order,
+#      so a run that advances during the look is still seen by a later query) are the last
+#      calls before it, after the tag re-check, and are repeated for every package.
+echo ""
+echo "=== (g2) busy guard queried right before each package's DELETEs ==="
+GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+  run_purge --apply --package multi-ubi9 --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(g2) exit 0" "$RC" 0
+check "(g2) both packages applied" "$(sorted "$(deleted_ids multi-ubi9)")|$(deleted_ids single-ubi9)" "${MULTI_DEL}|202"
+LOOK=$(for st in requested pending waiting queued in_progress; do
+         printf 'gh api repos/test-org/test-repo/actions/workflows/build.yml/runs?status=%s&per_page=1\n' "$st"
+       done)
+for p in multi-ubi9 single-ubi9; do
+  n=$(grep -nE "^gh api --method DELETE /orgs/test-org/packages/container/${p}/versions/" "$STATE/calls.log" | head -n 1 | cut -d: -f1)
+  before=""
+  if [ -n "$n" ] && [ "$n" -gt 5 ]; then before=$(sed -n "$((n - 5)),$((n - 1))p" "$STATE/calls.log"); fi
+  check "(g2) ${p}: the five status queries are the last calls before its first DELETE" "$before" "$LOOK"
+done
+
+# (g3) A build that starts after a package's DELETEs stops the run before the next package's:
+#      that package and the rest are recorded as not applied; exit 0 (the next run retries).
+echo ""
+echo "=== (g3) a build starting mid-apply stops the remaining packages ==="
+rm -f "$STATE/summary.md"
+GITHUB_STEP_SUMMARY="$STATE/summary.md" GH_BUSY_STATUS=queued GH_BUSY_AFTER_DELETE=1 \
+  GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+  run_purge --apply --package multi-ubi9 --package single --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(g3) exit 0" "$RC" 0
+check "(g3) multi-ubi9 applied" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(g3) nothing deleted from the packages after it" "$(deleted_ids single)|$(deleted_ids single-ubi9)" "|"
+for p in single single-ubi9; do
+  check "(g3) ${p}: not applied, naming the queued build.yml run" \
+    "$(plan_field "$p" '[(.applied == null), (.not_applied // "" | test("build\\.yml: 1 run\\(s\\) queued"))] | map(tostring) | join(" ")')" \
+    "true true"
+done
+check_grep "(g3) a ::notice:: says the cleanup stopped because a build started" "^::notice::.*build\.yml: 1 run\(s\) queued"
+if grep -qE '^\| single-ubi9 \| ok \|.*\| 0 \(not applied\) \|' "$STATE/summary.md" 2>/dev/null; then
+  pass_case "(g3) summary written, single-ubi9 row says not applied"
+else fail_case "(g3) summary written, single-ubi9 row says not applied"; fi
 
 echo ""
 echo "=== (h) busy-guard query failure fails closed ==="
@@ -1013,6 +1081,150 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# (y) scripts/ghcr-publish-lock.sh, the GHCR publish lock both sides share: `check` for the
+#     cleanup's busy guard, `wait` before every GHCR push. Run with the stub gh and a stub
+#     sleep that only logs its argument.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (y) ghcr-publish-lock.sh ==="
+LOCK="$REPO_ROOT/scripts/ghcr-publish-lock.sh"
+SLEEPBIN="$SANDBOX/sleepbin"; mkdir -p "$SLEEPBIN"
+cat > "$SLEEPBIN/sleep" <<'STUB'
+#!/usr/bin/env bash
+# Stub sleep: logs its argument to $STUB_STATE/sleep.log; never sleeps.
+printf '%s\n' "$*" >> "$STUB_STATE/sleep.log"
+STUB
+chmod +x "$SLEEPBIN/sleep"
+# run_lock <args...>: run the lock script (GITHUB_REPOSITORY from $LOCK_REPO, default
+# test-org/test-repo). Sets $OUTPUT and $RC.
+run_lock() {
+  local rc=0
+  : > "$STATE/gh.log"; : > "$STATE/calls.log"; : > "$STATE/sleep.log"; : > "$STATE/deleted.log"
+  rm -f "$STATE"/count.*
+  OUTPUT=$(PATH="$SLEEPBIN:$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$ORG" \
+    GITHUB_REPOSITORY="${LOCK_REPO-test-org/test-repo}" bash "$LOCK" "$@" 2>&1) || rc=$?
+  RC=$rc
+}
+sleeps() { paste -sd' ' - < "$STATE/sleep.log"; }
+# runs_queried: "<workflow>:<status> ..." in query order.
+runs_queried() {
+  sed -nE 's#^api repos/test-org/test-repo/actions/workflows/([^/]+)/runs\?status=([a-z_]+)&per_page=1$#\1:\2#p' \
+    "$STATE/gh.log" | paste -sd' ' -
+}
+ALL_ST="requested pending waiting queued in_progress"
+if [ ! -f "$LOCK" ]; then
+  fail_case "(y) scripts/ghcr-publish-lock.sh missing"
+else
+  run_lock wait ghcr-cleanup.yml
+  check "(y1) wait, no cleanup run active: exit 0 at once" "$RC $(sleeps)" "0 "
+  check "(y1) all five active statuses queried, in lifecycle order" "$(runs_queried)" \
+    "$(for st in $ALL_ST; do printf 'ghcr-cleanup.yml:%s ' "$st"; done | sed 's/ $//')"
+
+  GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=2 run_lock wait ghcr-cleanup.yml
+  check "(y2) wait, a cleanup in progress for two polls: exit 0 after backing off 15s, 30s" "$RC $(sleeps)" "0 15 30"
+  check_grep "(y2) says what it waits for" "ghcr-cleanup\.yml: 1 run\(s\) in_progress"
+  for st in requested pending waiting queued; do
+    GH_BUSY_STATUS=$st GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
+    check "(y3) wait, a cleanup run ${st} for one poll: waits once, then exit 0" "$RC $(sleeps)" "0 15"
+  done
+
+  GH_RUNS_FAIL=1 run_lock wait ghcr-cleanup.yml
+  check "(y4) wait, the runs query fails: exit 1 at once (an API error is not 'free')" "$RC $(sleeps)" "1 "
+  check_grep "(y4) ::error:: with gh's error" "^::error::.*HTTP 500"
+  GH_RUNS_BAD=1 run_lock wait ghcr-cleanup.yml
+  check "(y4) wait, a runs answer without total_count: exit 1" "$RC $(sleeps)" "1 "
+  GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 GH_RUNS_FAIL='' run_lock wait ghcr-cleanup.yml
+  check "(y4) control: the same wait without the error proceeds" "$RC" 0
+
+  GH_BUSY_STATUS=queued run_lock wait --timeout-minutes 1 ghcr-cleanup.yml
+  check "(y5) wait, --timeout-minutes 1, the cleanup never ends: exit 1 after 60s of backoff" "$RC $(sleeps)" "1 15 30 15"
+  check_grep "(y5) ::error:: says it timed out and did not publish" "^::error::.*1 min"
+  GH_BUSY_STATUS=requested run_lock wait ghcr-cleanup.yml
+  check "(y5) the default timeout is 90 minutes" \
+    "$RC $(awk '{ s += $1 } END { print s }' "$STATE/sleep.log")" "1 5400"
+
+  run_lock check build.yml
+  check "(y6) check, nothing active: exit 0, no output" "$RC|$OUTPUT" "0|"
+  GH_BUSY_STATUS=waiting run_lock check build.yml
+  check "(y6) check, a run waiting: exit 3, names it" "$RC|$OUTPUT" "3|build.yml: 1 run(s) waiting"
+  GH_BUSY_STATUS=queued GH_BUSY_WORKFLOW=release.yml run_lock check build.yml release.yml
+  check "(y6) check, two workflows, the second one busy: exit 3, names it" "$RC|$OUTPUT" "3|release.yml: 1 run(s) queued"
+  GH_RUNS_FAIL=1 run_lock check build.yml
+  check "(y6) check, the runs query fails: exit 1" "$RC" 1
+  check "(y6) check never sleeps" "$(sleeps)" ""
+
+  for args in "" "wait" "check" "bogus build.yml" "wait --timeout-minutes x ghcr-cleanup.yml" \
+              "check --timeout-minutes 5 build.yml" "wait ../evil.yml" "wait --bogus ghcr-cleanup.yml"; do
+    # shellcheck disable=SC2086  # word-splitting the case's arguments is intended
+    run_lock $args
+    check "(y7) usage '${args}': exit 2, no API call" "$RC $(wc -l < "$STATE/gh.log" | tr -d ' ')" "2 0"
+  done
+  LOCK_REPO="" run_lock wait ghcr-cleanup.yml
+  check "(y7) no GITHUB_REPOSITORY: exit 2, no API call" "$RC $(wc -l < "$STATE/gh.log" | tr -d ' ')" "2 0"
+  LOCK_REPO="a/b/c" run_lock check build.yml
+  check "(y7) a malformed GITHUB_REPOSITORY: exit 2" "$RC" 2
+fi
+
+# ---------------------------------------------------------------------------
+# Workflow parsing helpers for the static checks (w) and (x). They read a workflow with its
+# comment lines already removed.
+# ---------------------------------------------------------------------------
+# block <ERE for the opening line> [<text>]: that line and the more-indented lines under it,
+# in <text> (default: $WF_BODY, the cleanup workflow).
+block() {
+  awk -v re="$1" '
+    { match($0, /^ */); ind = RLENGTH }
+    on && $0 !~ /^ *$/ && ind <= bind { on = 0 }
+    !on && $0 ~ re { on = 1; bind = ind; print; next }
+    on { print }' <<<"${2-$WF_BODY}"
+}
+# norm: drop indentation, trailing blanks and blank lines; squeeze inner blanks.
+norm() { sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g; /^$/d'; }
+# load_steps <text>: STEP[i] = the i-th item of the first `steps:` list in <text> (one job, or
+# a one-job workflow), de-indented so its keys start in column 0. Split with awk, whatever the
+# key order or run: style (inline, quoted or a block scalar). Fail-closed: a line the splitter
+# cannot read becomes the key `?`, which no check accepts, so an unusual layout can fail the
+# checks but never pass them.
+load_steps() {
+  local steps line i=-1
+  steps=$(awk '
+    { match($0, /^ */); ind = RLENGTH }
+    /^ *$/ { next }
+    st == 2 && (ind < iind || (ind == iind && $0 !~ /^ *- /)) { st = 3 }
+    st == 1 { if ($0 ~ /^ *- / && ind >= sind) { st = 2; iind = ind } else st = 3 }
+    st == 0 && /^ +steps:[ ]*$/ { st = 1; sind = ind; next }
+    st != 2 { next }
+    ind == iind { print "%%"; print substr($0, iind + 3); next }
+    ind >= iind + 2 { print substr($0, iind + 3); next }
+    { print "?" $0 }' <<<"$1")
+  STEP=()
+  while IFS= read -r line; do
+    if [ "$line" = "%%" ]; then i=$((i + 1)); STEP[i]=""
+    elif [ "$i" -ge 0 ]; then STEP[i]+="${line}"$'\n'; fi
+  done <<<"$steps"
+}
+# step_keys <step>: its keys, sorted, space-separated.
+step_keys() {
+  awk '/^[^ \t]/ {
+    if (match($0, /^[\047"]?[A-Za-z0-9_-]+[\047"]?[ \t]*:([ \t]|$)/)) {
+      k = substr($0, 1, RLENGTH); gsub(/[\047" \t:]/, "", k); print k
+    } else print "?" }' <<<"$1" | sort | paste -sd' ' -
+}
+# step_run <step>: its run: script, one command line per line, without indentation.
+step_run() {
+  awk '
+    /^[^ \t]/ { inrun = 0 }
+    inrun { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 != "") print; next }
+    /^run[ \t]*:/ {
+      v = $0; sub(/^run[ \t]*:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); inrun = 1
+      if (v ~ /^[|>][-+0-9]*$/) next
+      if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+      else sub(/[ \t]+#.*$/, "", v)
+      print v
+    }' <<<"$1"
+}
+
+# ---------------------------------------------------------------------------
 # (w) Static checks on .github/workflows/ghcr-cleanup.yml (comment lines ignored, so prose
 #     cannot satisfy a check).
 # ---------------------------------------------------------------------------
@@ -1024,17 +1236,6 @@ if [ ! -f "$WF" ]; then
 else
   WF_BODY=$(grep -vE '^[[:space:]]*#' "$WF")
   w_has() { if grep -qE -- "$2" <<<"$WF_BODY"; then pass_case "(w) $1"; else fail_case "(w) $1 (no /$2/)"; fi; }
-  # block <ERE for the opening line> [<text>]: that line and the more-indented lines under it,
-  # in <text> (default: the whole workflow).
-  block() {
-    awk -v re="$1" '
-      { match($0, /^ */); ind = RLENGTH }
-      on && $0 !~ /^ *$/ && ind <= bind { on = 0 }
-      !on && $0 ~ re { on = 1; bind = ind; print; next }
-      on { print }' <<<"${2-$WF_BODY}"
-  }
-  # norm: drop indentation, trailing blanks and blank lines; squeeze inner blanks.
-  norm() { sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g; /^$/d'; }
   # Bodies of every run: step (block scalars and one-liners).
   RUN_BODIES=$(awk '
     { match($0, /^ */); ind = RLENGTH }
@@ -1075,44 +1276,8 @@ else
   # step: so the pre-flight step has nothing but name: and run: (no continue-on-error:, if:,
   # shell: ...), its run: is exactly the test command (no `|| true`, `|| :`, second line ...),
   # and the cleanup step has no if: (`if: always()` would run it after a failed pre-flight).
-  # The steps are split with awk, whatever the key order or run: style (inline, quoted or a
-  # block scalar). Fail-closed: a line the splitter cannot read becomes the key `?`, which no
-  # check accepts, so an unusual layout can fail these checks but never pass them.
-  STEPS=$(awk '
-    { match($0, /^ */); ind = RLENGTH }
-    /^ *$/ { next }
-    st == 2 && (ind < iind || (ind == iind && $0 !~ /^ *- /)) { st = 3 }
-    st == 1 { if ($0 ~ /^ *- / && ind >= sind) { st = 2; iind = ind } else st = 3 }
-    st == 0 && /^ +steps:[ ]*$/ { st = 1; sind = ind; next }
-    st != 2 { next }
-    ind == iind { print "%%"; print substr($0, iind + 3); next }
-    ind >= iind + 2 { print substr($0, iind + 3); next }
-    { print "?" $0 }' <<<"$WF_BODY")
-  # step_keys <step>: its keys, sorted, space-separated.
-  step_keys() {
-    awk '/^[^ \t]/ {
-      if (match($0, /^[\047"]?[A-Za-z0-9_-]+[\047"]?[ \t]*:([ \t]|$)/)) {
-        k = substr($0, 1, RLENGTH); gsub(/[\047" \t:]/, "", k); print k
-      } else print "?" }' <<<"$1" | sort | paste -sd' ' -
-  }
-  # step_run <step>: its run: script, one command line per line, without indentation.
-  step_run() {
-    awk '
-      /^[^ \t]/ { inrun = 0 }
-      inrun { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 != "") print; next }
-      /^run[ \t]*:/ {
-        v = $0; sub(/^run[ \t]*:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); inrun = 1
-        if (v ~ /^[|>][-+0-9]*$/) next
-        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
-        else sub(/[ \t]+#.*$/, "", v)
-        print v
-      }' <<<"$1"
-  }
-  STEP=(); i=-1
-  while IFS= read -r line; do
-    if [ "$line" = "%%" ]; then i=$((i + 1)); STEP[i]=""
-    elif [ "$i" -ge 0 ]; then STEP[i]+="${line}"$'\n'; fi
-  done <<<"$STEPS"
+  # The steps are split by load_steps (see the workflow parsing helpers above).
+  load_steps "$WF_BODY"
   pre=() purge=()
   for i in "${!STEP[@]}"; do
     if grep -q 'tests/test-ghcr-cleanup\.sh' <<<"${STEP[i]}"; then pre+=("$i"); fi
@@ -1197,6 +1362,84 @@ else
   w_has "plan uploaded as an artifact" 'uses: actions/upload-artifact@'
   w_has "artifact kept 30 days (the restore window)" '^ +retention-days: 30[[:space:]]*$'
 fi
+
+# ---------------------------------------------------------------------------
+# (x) The publisher side of the GHCR publish lock, checked statically over EVERY workflow
+#     (comment lines ignored): each job with a step that publishes to GHCR runs
+#     `bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml` in a step of its own (name, env
+#     with the job token, run; no if: or continue-on-error:) before its first publishing step,
+#     and its token has actions: read. The cleanup's busy guard names every workflow that has
+#     such a job, and ghcr-purge.sh asks the same lock script (one status list for both sides).
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (x) GHCR publishers wait for the cleanup ==="
+# A step publishes to GHCR when it pushes an image, index, tag, signature or artifact.
+PUBLISH_RE='(^|[[:space:]])push:[[:space:]]*(true|\$\{\{)|--push([[:space:]=]|$)|imagetools[[:space:]]+create'
+PUBLISH_RE+='|(docker|podman|buildah|nerdctl)([[:space:]]+image)?[[:space:]]+push'
+PUBLISH_RE+='|crane[[:space:]]+(copy|cp|push|tag|append|mutate|rebase|flatten|delete|index)'
+PUBLISH_RE+='|oras[[:space:]]+(push|copy|cp|tag|attach|manifest)|skopeo[[:space:]]+(copy|sync|delete)'
+PUBLISH_RE+='|cosign[[:space:]]+(sign|attest|copy|attach|upload)|push-to-registry:[[:space:]]*(true|\$\{\{)'
+PUBLISH_RE+='|regctl[[:space:]]+(image|manifest|tag|artifact|index)'
+WAIT_RUN='bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml'
+publishers=() publisher_files=()
+for wf in "$REPO_ROOT"/.github/workflows/*.yml; do
+  base=$(basename "$wf")
+  [ "$base" != ghcr-cleanup.yml ] || continue   # the cleanup itself (it checks, never waits)
+  body=$(grep -vE '^[[:space:]]*#' "$wf")
+  wf_perms=$(block '^permissions:' "$body")
+  # One "%%JOB <name>" line before each job's lines.
+  jobs_split=$(awk '
+    /^jobs:[[:space:]]*$/ { injobs = 1; next }
+    injobs && /^[^ ]/ { injobs = 0 }
+    !injobs { next }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { n = $0; sub(/^  /, "", n); sub(/:.*/, "", n); print "%%JOB " n; next }
+    { print }' <<<"$body")
+  JN=(); JT=(); j=-1
+  while IFS= read -r line; do
+    case "$line" in
+      "%%JOB "*) j=$((j + 1)); JN[j]=${line#%%JOB }; JT[j]="" ;;
+      *) if [ "$j" -ge 0 ]; then JT[j]+="${line}"$'\n'; fi ;;
+    esac
+  done <<<"$jobs_split"
+  for j in "${!JN[@]}"; do
+    load_steps "${JT[j]}"
+    first_pub=-1 wait_i=-1
+    for i in "${!STEP[@]}"; do
+      if [ "$first_pub" -lt 0 ] && grep -qE -- "$PUBLISH_RE" <<<"${STEP[i]}"; then first_pub=$i; fi
+      if [ "$wait_i" -lt 0 ] && [ "$(step_run "${STEP[i]}")" = "$WAIT_RUN" ]; then wait_i=$i; fi
+    done
+    [ "$first_pub" -ge 0 ] || continue
+    job="${base}:${JN[j]}"
+    publishers+=("$job")
+    case " ${publisher_files[*]-} " in *" ${base} "*) ;; *) publisher_files+=("$base") ;; esac
+    if [ "$wait_i" -ge 0 ] && [ "$wait_i" -lt "$first_pub" ]; then
+      pass_case "(x) ${job}: waits for ghcr-cleanup.yml before its first publishing step"
+      check "(x) ${job}: the wait step has only name:, env: and run: (no if:, continue-on-error:)" \
+        "$(step_keys "${STEP[wait_i]}")" "env name run"
+      check "(x) ${job}: the wait step gets the job token as GH_TOKEN" \
+        "$(block '^env:' "${STEP[wait_i]}" | tail -n +2 | norm | grep -cxE 'GH_TOKEN: \$\{\{ (secrets\.GITHUB_TOKEN|github\.token) \}\}' || true)" 1
+    else
+      fail_case "(x) ${job}: waits for ghcr-cleanup.yml before its first publishing step (wait step: ${wait_i}, first publishing step: ${first_pub} of ${#STEP[@]})"
+    fi
+    # The job's permissions: its own block, else the workflow's (GitHub uses one or the other).
+    perms=$(block '^    permissions:' "${JT[j]}")
+    [ -n "$perms" ] || perms=$wf_perms
+    if grep -qE '^ +actions: (read|write)([[:space:]]+#.*)?[[:space:]]*$|permissions: (read-all|write-all)([[:space:]]+#.*)?[[:space:]]*$' <<<"$perms"; then
+      pass_case "(x) ${job}: its token has actions: read (to see cleanup runs)"
+    else fail_case "(x) ${job}: its token has actions: read (to see cleanup runs) (permissions: $(norm <<<"$perms" | tr '\n' '|'))"; fi
+  done
+done
+check "(x) the GHCR publishing jobs found (the detection is not vacuous)" \
+  "$(printf '%s\n' "${publishers[@]-}" | sort | paste -sd' ' -)" \
+  "build.yml:bake build.yml:bake-jamovi build.yml:build build.yml:publish-aliases"
+BUSY_LIST=$(grep -vE '^[[:space:]]*#' "$REPO_ROOT/.github/workflows/ghcr-cleanup.yml" \
+  | sed -nE 's/^[[:space:]]+GHCR_CLEANUP_BUSY_WORKFLOWS:[[:space:]]*//p' | tr ',' ' ' | tr -s ' ' '\n' | sed '/^$/d' | sort | paste -sd' ' -)
+check "(x) the cleanup's busy guard names every workflow with a GHCR publishing job" \
+  "$BUSY_LIST" "$(printf '%s\n' "${publisher_files[@]-}" | sort | paste -sd' ' -)"
+check "(x) ghcr-purge.sh asks scripts/ghcr-publish-lock.sh (check) for its busy guard" \
+  "$(grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -cE 'ghcr-publish-lock\.sh' || true)" 1
+check "(x) ghcr-purge.sh has no run-status list of its own (one list, in the lock script)" \
+  "$(grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -cE 'in_progress|[?&]status=' || true)" 0
 
 # ---------------------------------------------------------------------------
 # Summary
