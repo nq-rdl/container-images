@@ -25,6 +25,8 @@
 #     a block scalar, a multi-line quoted or flow value)             -> FAIL, before any registry call
 #   * a second top-level platforms key, or a top-level line that is
 #     not a plain `name:` key (quoted, anchored or merge key, ...)   -> FAIL, before any registry call
+#   * a line break YAML reads but awk does not split on (a lone CR,
+#     U+0085, U+2028 or U+2029), anywhere in image.yaml              -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -91,6 +93,10 @@ is_absent_error() {
 # before the newline included), a comment ("#" after a space or tab) and one pair of matching
 # quotes. Everything else is kept as written for canonical_platforms to judge: "linux/amd 64" and
 # "" fail there instead of reading as linux/amd64 or vanishing.
+# Lines are awk's, split at LF only. YAML (yq, PyYAML) also ends a line at a lone CR, U+0085,
+# U+2028 and U+2029, so a platforms key after one would share an awk line with the text before
+# it (a key, a comment, an item). A line holding one (a CR just before the LF aside) is refused
+# first, comment lines included, the same way as below; the rules below apply to the rest.
 # Fail-closed on a value this reader cannot see whole. Inside the block every line must be blank,
 # a comment, or a "- " item at the first item's indentation, and no item may start a block scalar
 # (| or >) or a flow collection ([ or {). YAML folds a more-indented line into the value above
@@ -107,14 +113,18 @@ is_absent_error() {
 # LC_ALL=C: bytes, so only ASCII padding goes (a U+00A0 stays in the value and fails).
 read_platforms() {
   LC_ALL=C awk -v sq="'" '
-    # show: the line in double quotes, with \, " and tab escaped (no gsub: its replacement
-    # escapes differ between awks).
+    # show: the line in double quotes, with \, " and tab escaped, and a CR, U+0085, U+2028 and
+    # U+2029 written as \r and \uXXXX (no gsub: its replacement escapes differ between awks).
     function show(s,   i, c, out) {
       out = ""
       for (i = 1; i <= length(s); i++) {
         c = substr(s, i, 1)
         if (c == "\\" || c == "\"") out = out "\\" c
         else if (c == "\t") out = out "\\t"
+        else if (c == "\r") out = out "\\r"
+        else if (substr(s, i, 2) == nel) { out = out "\\u0085"; i += 1 }
+        else if (substr(s, i, 3) == ls) { out = out "\\u2028"; i += 2 }
+        else if (substr(s, i, 3) == ps) { out = out "\\u2029"; i += 2 }
         else out = out c
       }
       return "\"" out "\""
@@ -130,8 +140,15 @@ read_platforms() {
       refuse(why, "write each top-level key as a plain \"name:\" line at column 0, with one" \
                   " \"platforms:\" key")
     }
+    BEGIN { nel = "\302\205"; ls = "\342\200\250"; ps = "\342\200\251" }  # UTF-8 bytes
     {
       line = $0; sub(/\r$/, "", line)
+      # YAML also ends a line at a lone CR, U+0085, U+2028 or U+2029; awk splits only at LF, so a
+      # key after one would hide on this line. Checked first: comment lines included.
+      if (index(line, "\r") || index(line, nel) || index(line, ls) || index(line, ps))
+        refuse("holds a line break that YAML reads and awk does not split on (a CR before the" \
+               " end of the line, U+0085, U+2028 or U+2029)",
+               "end each line with LF or CRLF only, and leave U+0085, U+2028 and U+2029 out")
       if (line ~ /^[[:space:]]*(#.*)?$/) next          # blank or comment-only line
     }
     line !~ /^[ \t]/ {                                 # column 0: a top-level line
@@ -205,8 +222,9 @@ for cf in images/*/Containerfile; do
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
   # A platforms block read_platforms cannot see whole (a continuation line, a block scalar, a
-  # multi-line quoted or flow value), a second platforms key, or a top-level line that is not a
-  # plain `name:` key fails here, before any registry call, naming the line.
+  # multi-line quoted or flow value), a second platforms key, a top-level line that is not a
+  # plain `name:` key, or a line break awk does not split on fails here, before any registry
+  # call, naming the line.
   if ! plat=$(read_platforms "$yaml"); then
     fail "$cf: platforms in ${yaml}: ${plat:-cannot be read (awk failed)}"; continue
   fi

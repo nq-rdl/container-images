@@ -37,7 +37,8 @@
 #      taken as an item                              -> (y10) / (y3)-(y5) / (y8), (y9) / (y12)
 #   M8 comment lines not skipped (in the block or at the top level)
 #                                                           -> (v1), (z1), (z20)
-#   M9 the guard ignores read_platforms' refusal (`|| true`) -> (y1)-(y13), (z2)-(z16)
+#   M9 the guard ignores read_platforms' refusal (`|| true`)
+#                                       -> (u6), (y1)-(y13), (z2)-(z16), (z24)-(z35)
 #   M10 no second-platforms-key refusal                     -> (z2), (z3)
 #   M11 a second `---` accepted                             -> (z4)
 #   M12 no plain `name:` check on a top-level line          -> (z5)-(z12), (z14)-(z16)
@@ -48,6 +49,13 @@
 #   M17 any top-level key starting "platforms" taken as the key -> (z21)
 #   M18 a nested `platforms:` opens the block               -> (z22)
 #   M19 a value after `platforms:` opens the block too      -> (z18), (z19)
+#   M20 no line-break check (lone CR, U+0085, U+2028, U+2029) -> (u6), (z24)-(z35)
+#   M21 the line-break check after the comment-line skip    -> (z31), (z32)
+#   M22 only a CR checked / no U+0085 / no U+2028 / no U+2029 check
+#       -> (u6), (z26)-(z28), (z30), (z32), (z34) / (u6), (z26), (z30), (z34) / (z27), (z32) / (z28)
+#   M23 the CR of a CRLF refused too                        -> (v2)
+#   M24 the refusal shows a CR / U+0085, U+2028 and U+2029 unescaped
+#       -> (z24), (z25), (z29), (z31), (z33), (z35) / (u6), (z26)-(z28), (z30), (z32), (z34)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
@@ -72,7 +80,8 @@
 # (u4) to (u7) an image.yaml value outside containerd's platform specifier alphabet ('$', U+00A0,
 # U+0085, an os with '.') with the parent tag unpublished got the bootstrap SKIP, and (r11) an
 # index entry whose os has a U+00A0 PASSED, until component_problem checked that alphabet; they
-# FAILED first.
+# FAILED first. (u6) now fails earlier, in read_platforms, which refuses the line: YAML ends a line
+# at U+0085.
 # (u8) to (u16) and (v1) FAILED against the read_platforms that deleted every double quote and
 # whitespace character and dropped empty items: "linux/amd 64", a tab inside, a '#' glued to the
 # value and an unmatched quote read as valid platforms (bootstrap SKIP), and "", a bare '-' and a
@@ -94,6 +103,12 @@
 # (z16) checked the default linux/amd64 where yq reads linux/arm64; (z15) checked linux/arm64 from
 # a file yq cannot read. (z17)-(z19) already FAILED as "none parsed", and the controls (z20)-(z23)
 # passed, before and after.
+#
+# (z24) to (z35) PASSED, registry called, against the reader that split lines only at LF, as awk
+# does: a platforms key after a lone CR, U+0085, U+2028 or U+2029 (after a key, a comment or an
+# item's comment) shared an awk line with the text before it, so the guard checked the default
+# linux/amd64, or the first key's, where yq and PyYAML read linux/arm64. (u6) already failed, later
+# (as an invalid wanted platform), and (v2) CRLF passed, before and after.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -696,7 +711,6 @@ done <<'TABLE'
 (u3) value '--'|  - --|"--"
 (u4) value 'linux/amd64$' (outside containerd's specifier alphabet)|  - linux/amd64$|"linux/amd64$"
 (u5) value with U+00A0 (no-break space) inside|  - linux/amd\0302\024064|"linux/amd\u00a064"
-(u6) value with U+0085 (NEL) inside|  - linux/arm\0302\020564|"linux/arm\u008564"
 (u7) os 'lin.ux' (containerd's os part has no '.')|  - lin.ux/amd64|"lin.ux/amd64"
 (u8) quoted value with a space inside (read as linux/amd64)|  - "linux/amd 64"|"linux/amd 64"
 (u9) unquoted value with a space inside (read as linux/amd64)|  - linux/amd 64   # comment|"linux/amd 64"
@@ -708,6 +722,22 @@ done <<'TABLE'
 (u15) '#' without a space before it is part of the value (cut off)|  - linux/amd64#x|"linux/amd64#x"
 (u16) unmatched quote (dropped)|  - "linux/amd64|"\"linux/amd64"
 TABLE
+
+# (u6) a value with U+0085 (NEL) inside: YAML ends the line at the NEL, so read_platforms refuses
+# the line (see the line-break cases at the end) before canonical_platforms sees the value.
+reset_case
+make_cf child "$R:1.0@$PH"
+printf 'name: test\nplatforms:\n  - linux/amd64\n  - linux/arm\302\20564\n' > "$REPO/images/child/image.yaml"
+stub "$R:1.0" 1 "" "$ABSENT_TAG"
+for strict in "" strict; do
+  run_guard "$strict"
+  expect "(u6) value with U+0085 (NEL) inside${strict:+, strict}: FAIL, exit 1" 1 \
+    "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+  contains "(u6) value with U+0085 (NEL) inside${strict:+, strict}: the line is named, NEL shown escaped" \
+    "FAIL: images/child/Containerfile: platforms in images/child/image.yaml: line 4 \"  - linux/arm\\u008564\" holds a line break"
+  refute "(u6) value with U+0085 (NEL) inside${strict:+, strict}: no bootstrap SKIP" '^SKIP: '
+  no_calls "(u6) value with U+0085 (NEL) inside${strict:+, strict}: no registry call"
+done
 
 echo ""
 echo "=== (v) image.yaml syntax around a value: quotes, comments, padding, CRLF -> PASS ==="
@@ -867,6 +897,44 @@ done <<'TABLE'
 (z21) keys and a value that only contain the word, around the key~name: test\nplatforms_note: x\nplatforms:\n  - linux/arm64\nx_platforms: [linux/s390x]\ndescription: "platforms: [linux/s390x]"\n~linux/arm64
 (z22) a platforms key nested under another key (YAML: base.platforms)~name: test\nbase:\n  platforms:\n    - linux/arm64\n~linux/amd64
 (z23) a '---' document start before the mapping~---\nname: test\nplatforms:\n  - linux/arm64\n~linux/arm64
+TABLE
+
+echo ""
+echo "=== (z) a line break YAML reads but awk does not split on -> FAIL naming the line, no registry call ==="
+# yq's go-yaml and PyYAML also end a line at a lone CR, U+0085 (NEL), U+2028 (LS) and U+2029 (PS);
+# awk and grep split only at LF. A platforms key after such a break shared an awk line with the
+# key or comment before it, so the reader saw no platforms key (and checked the default
+# linux/amd64) or only the first one, while yq reads linux/arm64. The parent's index has every
+# platform named, so a reader that misses the key PASSes; it must FAIL instead, naming the line,
+# with the break shown escaped.
+# <label>~<image.yaml; printf %b: \r is a CR, \0302\0205 U+0085, \0342\0200\0250 U+2028 and
+# \0342\0200\0251 U+2029 in UTF-8>~<the reason after "platforms in images/child/image.yaml: ">
+while IFS='~' read -r label body want; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: the line is named" \
+      "FAIL: images/child/Containerfile: platforms in images/child/image.yaml: $want holds a line break that YAML reads and awk does not split on"
+    refute "$label${strict:+, strict}: no PASS" '^PASS: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(z24) a lone CR before a flow platforms key~name: test\rplatforms: [linux/arm64]\n~line 1 "name: test\rplatforms: [linux/arm64]"
+(z25) lone CRs before a block platforms key and its item~name: test\rplatforms:\r  - linux/arm64\n~line 1 "name: test\rplatforms:\r  - linux/arm64"
+(z26) U+0085 (NEL) before the key~name: test\0302\0205platforms: [linux/arm64]\n~line 1 "name: test\u0085platforms: [linux/arm64]"
+(z27) U+2028 (LS) before the key~name: test\0342\0200\0250platforms: [linux/arm64]\n~line 1 "name: test\u2028platforms: [linux/arm64]"
+(z28) U+2029 (PS) before the key~name: test\0342\0200\0251platforms: [linux/arm64]\n~line 1 "name: test\u2029platforms: [linux/arm64]"
+(z29) a lone CR after a comment on a key line~name: test # c\rplatforms: [linux/arm64]\n~line 1 "name: test # c\rplatforms: [linux/arm64]"
+(z30) U+0085 after a comment on a key line~name: test # c\0302\0205platforms: [linux/arm64]\n~line 1 "name: test # c\u0085platforms: [linux/arm64]"
+(z31) a lone CR inside a comment-only line~name: test\n# c\rplatforms: [linux/arm64]\n~line 2 "# c\rplatforms: [linux/arm64]"
+(z32) U+2028 inside a comment line in the block~name: test\nplatforms:\n  - linux/amd64\n  # c\0342\0200\0250platforms: [linux/arm64]\n~line 4 "  # c\u2028platforms: [linux/arm64]"
+(z33) a second key behind a lone CR after the block (yq: the last, linux/arm64)~name: test\nplatforms:\n  - linux/amd64\nx: y\rplatforms: [linux/arm64]\n~line 4 "x: y\rplatforms: [linux/arm64]"
+(z34) a second key behind U+0085 in an item's comment~name: test\nplatforms:\n  - linux/amd64 #\0302\0205platforms: [linux/arm64]\n~line 3 "  - linux/amd64 #\u0085platforms: [linux/arm64]"
+(z35) a second key behind a lone CR in an item's comment~name: test\nplatforms:\n  - linux/amd64 #\rplatforms: [linux/arm64]\n~line 3 "  - linux/amd64 #\rplatforms: [linux/arm64]"
 TABLE
 
 # ---------------------------------------------------------------------------
