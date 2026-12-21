@@ -663,7 +663,11 @@ deny contains msg if {
 
 # A remote ADD bypasses the repo's download idiom (curl + sha256sum -c) unless it pins the
 # content with a --checksum digest (_has_checksum, below). The parser drops ONBUILD flags, so a
-# remote ONBUILD ADD never shows a --checksum and is always denied (fail-closed).
+# remote ONBUILD ADD never shows a --checksum and is always denied (fail-closed). A trigger
+# runs in the child build, where this file's ARGs do not exist and the parent's final ENV
+# applies, so a variable in an ONBUILD ADD source takes no value from this file
+# (helpers._visible) and is read both ways: after ARG S=x, ONBUILD ADD ${S:-https://...} is the
+# URL, and ONBUILD ADD ${S} may be remote.
 #
 # A source that starts with a variable (ADD ${ARCHIVE_URL} /tmp/) is read as each value the
 # ARG defaults and ENV values its stage can see give it (helpers.expand_word); a remote value
@@ -708,8 +712,12 @@ deny contains msg if {
 	_unset_may_be_remote(v)
 	not _has_checksum(instr, i)
 	not waived("no_remote_add")
-	msg := sprintf("[no_remote_add] %s %s %s, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)", [label, src, _checksum_said(instr)])
+	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, src, _unresolved_add_fix(label, instr)])
 }
+
+_unresolved_add_fix("ADD", instr) := sprintf("%s, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file", [_checksum_said(instr)])
+
+_unresolved_add_fix("ONBUILD ADD", _) := "has no --checksum the policy can see, and a trigger's variables take their values in the child build, not from this file, so it may be a remote URL; write the source out in the trigger, download with curl and verify with sha256sum -c in an ONBUILD RUN, or COPY the file"
 
 _some_value_remote(src, i) if {
 	some v in helpers.expand_word(src, i)

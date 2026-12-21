@@ -1239,6 +1239,40 @@ test_onbuild_remote_add_is_denied if {
 	count(_tag(deny, "[no_remote_add]")) == 0 with input as _onbuild("COPY", ["https://example.com/a.tgz", "/tmp/"])
 }
 
+_onbuild_add(src) := {"Cmd": "onbuild", "SubCmd": "ADD", "Flags": [], "Value": [src, "/tmp/"]}
+
+# A trigger runs in the child build, right after its FROM: this file's ARGs do not exist there,
+# and the ENV is the parent image's final one, not the one in scope at the ONBUILD line. So a
+# reference in an ONBUILD ADD source takes no value from this file and is read both ways, as for
+# a variable the file does not set (fail-closed). After ARG S=x, a child built FROM the image
+# fetches ONBUILD ADD ${S:-https://...} (Docker 29.9, buildx 0.39).
+test_onbuild_add_reads_references_without_file_values if {
+	every fixture in [
+		[_ubi_from, _argi("S=x"), _onbuild_add("${S:-https://example.com/a.tgz}")],
+		[_ubi_from, _argi("S=x"), _onbuild_add("${S-https://example.com/a.tgz}")],
+		[_ubi_from, _argi("S="), _onbuild_add("${S-https://example.com/a.tgz}")],
+		[_ubi_from, {"Cmd": "env", "Value": ["S", "x", "="]}, _onbuild_add("${S:-https://example.com/a.tgz}"), {"Cmd": "env", "Value": ["S", "", "="]}],
+		[_ubi_from, _argi("S=x"), _onbuild_add("${S:+files/}https://example.com/a.tgz")],
+		[_ubi_from, _argi("S="), _onbuild_add("${S:+https://example.com/}a.tgz")],
+		[_ubi_from, _argi("S=files/a.tgz"), _onbuild_add("${S}")],
+		[_ubi_from, {"Cmd": "env", "Value": ["S", "files/a.tgz", "="]}, _onbuild_add("$S")],
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+
+	# The same steps as plain ADDs still read the stage's values.
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as [_ubi_from, _argi("S=x"), {"Cmd": "add", "Flags": [], "Value": ["${S:-https://example.com/a.tgz}", "/tmp/"]}]
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as [_ubi_from, _argi("S="), {"Cmd": "add", "Flags": [], "Value": ["${S:+https://example.com/}a.tgz", "/tmp/"]}]
+
+	# A local source with a variable later in it is still local.
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as [_ubi_from, _argi("V=1"), _onbuild_add("files/app-${V}.tgz")]
+}
+
+test_onbuild_add_unresolved_message if {
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ONBUILD ADD ${S} has no --checksum the policy can see, and a trigger's variables take their values in the child build, not from this file, so it may be a remote URL; write the source out in the trigger, download with curl and verify with sha256sum -c in an ONBUILD RUN, or COPY the file (supply-chain integrity)"} with input as [_ubi_from, _argi("S=files/a.tgz"), _onbuild_add("${S}")]
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ONBUILD ADD ${S:-https://example.com/a.tgz} (https://example.com/a.tgz) has no --checksum the policy can see (the parser drops ONBUILD flags); download with curl and verify with sha256sum -c in an ONBUILD RUN (supply-chain integrity)"} with input as [_ubi_from, _argi("S=x"), _onbuild_add("${S:-https://example.com/a.tgz}")]
+}
+
 # --- waivers ---------------------------------------------------------------------------
 
 # Every transport rule honours policy_waivers (none are registered today).

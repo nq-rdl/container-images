@@ -100,12 +100,21 @@ _declarations contains [i, kind, name, w, has_value] if {
 # towards yes. A --build-arg override is not seen.
 _values_at(n, i) := {[j, v] | some [j, _, m, v, true] in _declarations; m == n; _visible(n, j, i)}
 
+# An ONBUILD trigger sees none of them: it runs in a child build, right after that build's
+# FROM, where this file's ARGs do not exist and the ENV is the parent image's final one (the
+# stage's last ENV, a base image's, or an earlier ONBUILD ENV trigger's), not the one in scope
+# at the ONBUILD line. After ARG S=x (or ENV S=x then, later, ENV S=), a child's ONBUILD ENV
+# R=${S:-unset} reads unset and ONBUILD ADD ${S:-https://...} fetches the URL (Docker 29.9,
+# buildx 0.39). So a reference in a trigger is read as for a variable this file does not set,
+# both ways (fail-closed).
 _visible(_, j, i) if {
+	_in_this_build(i)
 	j < i
 	_stage_of(j) == _stage_of(i)
 }
 
 _visible(n, j, i) if {
+	_in_this_build(i)
 	_stage_of(j) == -1
 	_stage_of(i) != -1
 	some [k, "arg", m, _, false] in _declarations
@@ -113,6 +122,8 @@ _visible(n, j, i) if {
 	k < i
 	_stage_of(k) == _stage_of(i)
 }
+
+_in_this_build(i) if input[i].Cmd != "onbuild"
 
 # Whether variable n has any ARG or ENV declaration, with or without a value, that instruction
 # i can see.
@@ -264,7 +275,8 @@ _value_can_be_nonempty(c) if [c[0], c[1], "n"] in _kinds
 # reading shows up too. A reference with another nested in it is not expanded (_nested_ref).
 #
 # A variable this file gives no value at i may still have one: the base image's ENV (every UBI
-# image sets container and PATH) or a parent stage's (FROM a stage inherits its ENV). So, for
+# image sets container and PATH), a parent stage's (FROM a stage inherits its ENV), or, in an
+# ONBUILD trigger, which sees no value from this file (_visible), this image's final ENV. So, for
 # such a variable, ${N:+w} and ${N+w} give "" or w, and ${N:-w} and ${N-w} give w or N's own
 # value, left as the bare reference ${N}, which this file does not resolve (fail-closed: each
 # rule decides what an unresolved reference means; in a chained image a bare ${NB_UID} is the

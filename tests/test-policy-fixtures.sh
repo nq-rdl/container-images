@@ -99,7 +99,8 @@
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
 #   - reading plain instructions only (no ONBUILD unwrapping in helpers.build_steps) fails
-#     onbuild-triggers.
+#     onbuild-triggers; letting a trigger read the file's ARG defaults and ENV values (no
+#     helpers._in_this_build in helpers._visible) fails transport-onbuild-add-expansions.
 #
 # Usage: bash tests/test-policy-fixtures.sh   (needs conftest and jq on PATH; pixi provides both)
 set -euo pipefail
@@ -1086,6 +1087,51 @@ ONBUILD ENV MIRROR=http://mirror.example.com/pub
 ONBUILD ARG NPM_TOKEN
 ONBUILD ENV https_proxy=http://proxy.example.com:3128
 ONBUILD COPY files /tmp/files
+USER 1001
+EOF
+
+# A trigger runs in the child build, where this file's ARGs do not exist and the parent's final
+# ENV applies, so a reference in an ONBUILD ADD source takes no value from this file and is read
+# both ways: after ARG S=x, a child FROM the image fetches ${S:-https://...} and ${S-https://...}
+# (Docker 29.9, buildx 0.39), and after ENV S=x ... ENV S= it fetches ${S:-https://...} too.
+run_case transport-onbuild-add-expansions policy-fixture <<EOF
+FROM ${UBI}
+ARG S=x
+# expect: [no_remote_add]
+ONBUILD ADD \${S:-https://example.com/a.tgz} /tmp/
+# expect: [no_remote_add]
+ONBUILD ADD \${S-https://example.com/b.tgz} /tmp/
+# expect: [no_remote_add]
+ONBUILD ADD \${S:+files/}https://example.com/c.tgz /tmp/
+ARG E=
+# expect: [no_remote_add]
+ONBUILD ADD \${E-https://example.com/d.tgz} /tmp/
+# expect: [no_remote_add]
+ONBUILD ADD \${E:+https://example.com/}e.tgz /tmp/
+ENV T=x
+# expect: [no_remote_add]
+ONBUILD ADD \${T:-https://example.com/f.tgz} /tmp/
+# expect: [no_remote_add]
+ONBUILD ADD ["\${T-https://example.com/g.tgz}", "/tmp/"]
+ENV T=
+ARG L=files/h.tgz
+# expect: [no_remote_add]
+ONBUILD ADD \${L} /tmp/
+USER 1001
+EOF
+
+# The same sources as plain ADDs read the stage's values, and a local trigger source with a
+# variable later in it stays local.
+run_case transport-onbuild-add-local policy-fixture <<EOF
+FROM ${UBI}
+ARG S=x
+ADD \${S:-https://example.com/a.tgz} /tmp/
+ADD \${S-https://example.com/b.tgz} /tmp/
+ARG E=
+ADD \${E:+https://example.com/}e.tgz /tmp/
+ARG V=1
+ONBUILD ADD files/app-\${V}.tgz /tmp/
+ONBUILD ADD ["files/app-\${V}.zip", "/tmp/"]
 USER 1001
 EOF
 
