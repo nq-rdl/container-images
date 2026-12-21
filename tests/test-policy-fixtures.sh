@@ -22,6 +22,9 @@
 #   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
 #   - reading USER without helpers.shell_word fails the nonroot-quoted-root-* cases, and
 #     without helpers.expand_word fails nonroot-variable-user and nonroot-variable-chain;
+#   - accepting any unresolved USER in a chained image, not only a bare reference to a variable
+#     the stage does not declare, fails nonroot-chained-USER___NB_UID_0 and
+#     nonroot-chained-ARG_NB_UID_USER___NB_UID_;
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
@@ -183,6 +186,15 @@ ENV NB_UID=\${NB_UID}
 USER \${NB_UID}
 EOF
 
+# Each reference is resolved where it was written: U keeps the A it had at the ENV.
+run_case nonroot-variable-resolved-where-written policy-fixture <<EOF
+FROM ${UBI}
+ARG A=1001
+ENV U=\${A}
+ARG A=root
+USER \${U}
+EOF
+
 # A UBI final stage inherits no such variable: unset in the file means empty or a --build-arg.
 run_case nonroot-variable-unset policy-fixture <<EOF
 ARG U=1001
@@ -197,6 +209,24 @@ ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:a50731d3397a4e
 FROM ${BASE_CONTAINER}
 USER ${NB_UID}
 EOF
+
+# But only a bare reference to a variable the stage does not declare. Every reference is
+# expanded, wherever it sits and however deep (BuildKit gives Config.User=root for each of
+# these); what is left over beyond that one bare reference is this build's to set. One case
+# per form: only the final USER counts. (The ${...} below are Containerfile text, not shell.)
+# shellcheck disable=SC2016
+CHAINED='ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+FROM ${BASE_CONTAINER}'
+# shellcheck disable=SC2016
+for form in 'ARG X=oot|USER r${X}' 'ARG A=ro|ARG B=ot|USER ${A}${B}' \
+    'ARG A=root|ARG B=${A}|ARG C=${B}|ARG D=${C}|USER ${D}' 'ARG Z=0|USER 0${Z}' \
+    'USER ${NB_UID}0' 'ARG NB_UID|USER ${NB_UID}'; do
+  run_case "nonroot-chained-$(printf '%s' "$form" | tr -c 'A-Za-z0-9' '_')" policy-fixture <<EOF
+${CHAINED}
+$(printf '%s\n' "$form" | tr '|' '\n')
+# expect: [nonroot_user]
+EOF
+done
 
 echo "=== waivers ==="
 

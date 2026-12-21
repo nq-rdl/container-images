@@ -92,12 +92,20 @@ _visible(n, j, i) if {
 	_stage_of(k) == _stage_of(i)
 }
 
-# What a leading reference r at instruction i can expand to, as [index, value]. A value that
-# only refers back to the same variable (ENV NB_UID=${NB_UID} reads the earlier value, which is
-# already a choice) is skipped.
-_ref_choices(r, i) := {[j, v] | some [j, v] in _values_at(r[0], i); not _refers_to(v, r[0])} if r[1] in {"", "?", ":?"}
+# Whether variable n has any ARG or ENV declaration, with or without a value, that instruction
+# i can see.
+declared_at(n, i) if {
+	some [j, _, m, _, _] in _declarations
+	m == n
+	_visible(n, j, i)
+}
 
-_ref_choices(r, i) := {[j, v] | some [j, v] in _values_at(r[0], i); not _refers_to(v, r[0])} | {[i, r[2]]} if r[1] in {"-", ":-", "=", ":="}
+# What a reference r (from lead_ref) written at instruction i can expand to, as [index, value]:
+# the index is where the value was written, and its own references are resolved there. ENV
+# NB_UID=${NB_UID} reads the NB_UID declared before it, never itself, so a chain always ends.
+_ref_choices(r, i) := _values_at(r[0], i) if r[1] in {"", "?", ":?"}
+
+_ref_choices(r, i) := _values_at(r[0], i) | {[i, r[2]]} if r[1] in {"-", ":-", "=", ":="}
 
 _ref_choices(r, i) := {[i, r[2]]} if {
 	r[1] in {"+", ":+"}
@@ -109,27 +117,46 @@ _ref_choices(r, i) := {[i, ""]} if {
 	count(_values_at(r[0], i)) == 0
 }
 
-# (A helper, not `not lead_ref(v)[0] == n`: OPA evaluates the call outside the negation, so
-# an undefined lead_ref would make that expression fail rather than succeed.)
-_refers_to(v, n) if lead_ref(v)[0] == n
+# A word cut into references ($NAME, ${...}) and the text between them; a "$" that starts no
+# reference stands alone.
+_word_tokens(s) := regex.find_n(`\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\})|[^$]+|\$`, s, -1)
 
-# One step: the reference word s (at instruction i) starts with, replaced by each choice. A word
-# that starts with no reference, or with one this file gives no value, is returned as it is.
-_expand_step(i, s) := {[j, concat("", [v, substring(s, count(r[3]), -1)])] | some [j, v] in _ref_choices(r, i)} if {
-	r := lead_ref(s)
-	count(_ref_choices(r, i)) > 0
+# What one token written at instruction i can expand to; empty for text, and for a reference
+# this file gives no value or that is in a form lead_ref does not read.
+_token_choices(t, i) := _ref_choices(r, i) if {
+	r := lead_ref(t)
+	r[3] == t
 }
 
-_expand_step(i, s) := {[i, s]} if not _expandable(i, s)
+_token_choices(t, i) := set() if not _is_ref_token(t)
 
-_expandable(i, s) if count(_ref_choices(lead_ref(s), i)) > 0
+_is_ref_token(t) if lead_ref(t)[3] == t
 
-# Every value word s, read at instruction i, can start with: its leading reference followed
-# three references deep (USER ${U} with ENV U=${A} and ARG A=0 gives "0"). A result that still
-# starts with, or contains, "$" has a part this file does not set; each rule decides whether
-# that fails closed.
-expand_word(s, i) := {w |
-	some [j1, w1] in _expand_step(i, s)
-	some [j2, w2] in _expand_step(j1, w1)
-	some [_, w] in _expand_step(j2, w2)
+# A partly expanded word is a list of [index, text] segments, each to be read at the
+# instruction its text was written in. One step expands the first reference, in any segment,
+# that has values, into one word per value; a word with none left is returned as it is.
+_expandable(segs) := {[p, k] |
+	some p, [j, text] in segs
+	some k, t in _word_tokens(text)
+	count(_token_choices(t, j)) > 0
+}
+
+_step(segs) := {array.concat(array.concat(array.slice(segs, 0, p), [[j, concat("", array.slice(toks, 0, k))], c, [j, concat("", array.slice(toks, k + 1, count(toks)))]]), array.slice(segs, p + 1, count(segs))) |
+	[p, k] := min(_expandable(segs))
+	[j, text] := segs[p]
+	toks := _word_tokens(text)
+	some c in _token_choices(toks[k], j)
+} if count(_expandable(segs)) > 0
+
+_step(segs) := {segs} if count(_expandable(segs)) == 0
+
+_steps(words) := {w | some segs in words; some w in _step(segs)}
+
+# Every value word s, read at instruction i, can take: each reference expanded, wherever it
+# sits in the word, into every ARG default and ENV value its instruction can see, and so on
+# through their own references, up to eight in all (USER r${X} with ARG X=oot gives "root";
+# ENV U=${A} with ARG A=0 gives "0"). A result that still contains "$" has a part this file
+# does not set (or a chain longer than eight); each rule decides whether that fails closed.
+expand_word(s, i) := {concat("", [text | some [_, text] in segs]) |
+	some segs in _steps(_steps(_steps(_steps(_steps(_steps(_steps(_steps({[[i, s]]}))))))))
 }

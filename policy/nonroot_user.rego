@@ -12,10 +12,15 @@ import data.helpers
 #   (USER "0":"0" and USER 'root' are root), and a variable is resolved from the ARG defaults
 #   and ENV values the final stage can see (helpers.expand_word). If any value it can take is
 #   root, it is denied.
+# - Every reference is expanded, wherever it sits (USER r${X} with ARG X=oot is root) and
+#   through chains of ARG and ENV values, each read where it was written.
 # - A variable this file does not set: in a final stage built FROM a UBI image it is empty or a
 #   --build-arg, either of which can be root, so it is denied (fail-closed). In a chained image
-#   (FROM ${BASE_CONTAINER} or ghcr.io/nq-rdl/...) it can come from the parent's ENV (NB_UID in
-#   the notebook chain), which conftest cannot see, so it is accepted.
+#   (FROM ${BASE_CONTAINER} or ghcr.io/nq-rdl/...) the parent's ENV, which conftest cannot see,
+#   can set it (NB_UID in the notebook chain). That is accepted only when the user part is
+#   exactly one bare reference ($NAME or ${NAME}) to a variable the final stage does not declare
+#   at all, so that only the parent can set it. Text around it (r${NB_UID}), a second
+#   reference, or an ARG without a default (a --build-arg sets it) is denied (fail-closed).
 # - Limitation: a --build-arg that overrides a non-root ARG default is not seen.
 # - Waivers: policy_waivers["nonroot_user"] in waivers.rego. A waived image that already
 #   ends on a non-root USER gets a stale-waiver warning.
@@ -47,12 +52,6 @@ _final_user_root if {
 	_is_root_part(p)
 }
 
-# A value whose user part still holds a reference this file does not set.
-_final_user_unset if {
-	some w in _final_user_values
-	contains(_user_part(w), "$")
-}
-
 _final_from := input[helpers.final_stage_start].Value[0]
 
 # The chained forms base_image.rego accepts: the parent is one of this repository's images.
@@ -60,10 +59,22 @@ _inherits_parent_env if startswith(_final_from, "ghcr.io/nq-rdl/")
 
 _inherits_parent_env if _final_from == "${BASE_CONTAINER}"
 
+# A value whose user part only the parent image's ENV can set: one bare reference to a variable
+# the final stage does not declare.
+_parent_sets(w) if {
+	_inherits_parent_env
+	p := _user_part(w)
+	r := helpers.lead_ref(p)
+	r[3] == p
+	r[1] == ""
+	not helpers.declared_at(r[0], _final_user_at[0])
+}
+
 _final_user_unresolved if {
-	_final_user_unset
 	not _final_user_root
-	not _inherits_parent_env
+	some w in _final_user_values
+	contains(_user_part(w), "$")
+	not _parent_sets(w)
 }
 
 deny contains msg if {

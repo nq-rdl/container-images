@@ -96,7 +96,7 @@ test_denies_variable_unset_in_the_stage if {
 		[_nr_arg("U=1001"), _from_ubi, _user("${U}")],
 		[_from_ubi, _user("${U}"), _nr_arg("U=1001")],
 		[{"Cmd": "from", "Value": ["registry.access.redhat.com/ubi9/ubi:9.8@sha256:abc", "AS", "build"]}, _nr_arg("U=1001"), _from_ubi, _user("${U}")],
-		[_from_ubi, _nr_arg("U=1001"), _user("x${U}")],
+		[_from_ubi, _nr_arg("U=1001"), _user("${U}${V}")],
 		[_from_ubi, _nr_arg("A=${B}"), _nr_arg("B=${A}"), _user("${A}")],
 	] {
 		count(_nr(deny)) == 1 with input as fixture
@@ -111,6 +111,7 @@ test_allows_variable_that_resolves_to_nonroot if {
 		[_nr_arg("U=1001"), _from_ubi, _nr_arg("U"), _user("${U}")],
 		[_from_ubi, _user("${U:-1001}")],
 		[_from_ubi, _nr_arg("U=1001"), _user("${U}:0")],
+		[_from_ubi, _nr_arg("U=1001"), _user("x${U}")],
 	] {
 		count(_nr(deny)) == 0 with input as fixture
 	}
@@ -122,6 +123,71 @@ test_allows_parent_variable_in_chained_image if {
 	every from in ["${BASE_CONTAINER}", "ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:abc"] {
 		count(_nr(deny)) == 0 with input as [_base_arg, {"Cmd": "from", "Value": [from]}, _user("${NB_UID}")]
 	}
+}
+
+# Every reference in USER is expanded, wherever it sits in the word and however long the chain
+# of ARG and ENV values behind it: a real BuildKit build gives Config.User=root for USER r${X}
+# with ARG X=oot, and for a four-deep ARG chain. That holds in a chained image too.
+test_denies_root_built_from_any_reference if {
+	every pre in [[_from_ubi], [_base_arg, _from_chained]] {
+		every tail in [
+			[_nr_arg("X=oot"), _user("r${X}")],
+			[_nr_arg("A=ro"), _nr_arg("B=ot"), _user("${A}${B}")],
+			[_nr_arg("A=root"), _nr_arg("B=${A}"), _nr_arg("C=${B}"), _nr_arg("D=${C}"), _user("${D}")],
+			[_nr_arg("A=0"), _nr_arg("B=${A}"), _nr_arg("C=${B}"), _nr_arg("D=${C}"), _nr_arg("E=${D}"), _nr_env("F", "${E}"), _user("${F}:${F}")],
+			[_nr_arg("Z=0"), _user("0${Z}")],
+			[_nr_arg("Z=0"), _user("+${Z}")],
+			[_nr_arg("R=r"), _nr_env("U", "${R}oo${T}"), _nr_arg("T=t"), _user("${U}t")],
+			[_nr_env("P", "0"), _user("${NB_UID:-$P}")],
+		] {
+			count(_nr(deny)) == 1 with input as array.concat(pre, tail)
+		}
+	}
+	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: r${X}, which this file sets to root (E8: restrict administrative privileges)"} with input as [_base_arg, _from_chained, _nr_arg("X=oot"), _user("r${X}")]
+}
+
+# Each reference is resolved where it was written: ENV U=${A} reads A as it was at that ENV, not
+# at the USER, so a later ARG A=root does not change it.
+test_resolves_each_reference_where_it_was_written if {
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("A=1001"), _nr_env("U", "${A}"), _nr_arg("A=root"), _user("${U}")]
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("A=1001"), _nr_env("U", "${A}"), _nr_arg("B=${U}"), _user("${B}")]
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("A=10"), _nr_arg("B=01"), _user("${A}${B}")]
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("X=park"), _user("s${X}")]
+}
+
+# In a chained image, only a USER that is exactly one reference to a variable the final stage
+# does not declare can come from the parent's ENV. Text around it, a second reference, or an
+# ARG with no default (a --build-arg sets it) leaves the user to this build: fail-closed.
+test_chained_image_accepts_only_a_bare_parent_variable if {
+	every tail in [
+		[_user("r${NB_UID}")],
+		[_user("${NB_UID}0")],
+		[_user("${NB_UID}${NB_GID}")],
+		[_nr_arg("NB_UID"), _user("${NB_UID}")],
+		[_nr_arg("X"), _nr_env("U", "${X}"), _user("${U}")],
+		[_user("${NB_UID#x}")],
+	] {
+		count(_nr(deny)) == 1 with input as array.concat([_base_arg, _from_chained], tail)
+	}
+	every tail in [
+		[_user("${NB_UID}")],
+		[_user("$NB_UID")],
+		[_user("\"${NB_UID}\"")],
+		[_user("${NB_UID}:${NB_GID}")],
+		[_user("${NB_UID}:0")],
+		[_nr_env("U", "${NB_UID}"), _user("${U}")],
+	] {
+		count(_nr(deny)) == 0 with input as array.concat([_base_arg, _from_chained], tail)
+	}
+
+	# A builder stage's ARG is not visible in the final stage, so it does not count.
+	count(_nr(deny)) == 0 with input as [
+		_base_arg,
+		{"Cmd": "from", "Value": ["${BASE_CONTAINER}", "AS", "build"]},
+		_nr_arg("NB_UID=0"),
+		_from_chained,
+		_user("${NB_UID}"),
+	]
 }
 
 test_variable_user_messages if {
