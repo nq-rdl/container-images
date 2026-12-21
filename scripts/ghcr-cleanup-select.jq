@@ -1,5 +1,7 @@
 # Pure GHCR cleanup selector for ONE package: no I/O, same input -> same plan.
-# Called by scripts/ghcr-purge.sh; tested by tests/test-ghcr-cleanup.sh.
+# Called by scripts/ghcr-purge.sh; tested by tests/test-ghcr-cleanup.sh. Reads every manifest
+# with scripts/ghcr-cleanup-manifest.jq (included from this file's directory), the same strict
+# reading as the caller's planning and post-delete verify.
 #
 # Input (one JSON object):
 #   package          package name (messages only)
@@ -35,6 +37,9 @@
 #     without the pin to keep them;
 #   - any listed manifest could not be fetched (its references are unknown, so nothing can be
 #     proven unreachable, and keeping it while deleting its possible children could break it);
+#   - any listed manifest cannot be read (ghcr-cleanup-manifest.jq: a manifests that is not a
+#     list of descriptors, a subject that is not a descriptor, a child or subject without a
+#     sha256 digest): a reference skipped there could be a kept index's child;
 #   - a kept manifest references a digest missing from the listing (an index child, or a kept
 #     referrer's subject);
 #   - the delete set would contain a tagged or pinned version (cannot happen; asserted anyway);
@@ -49,6 +54,8 @@
 # failed.
 # Works on jq 1.7 (CI) and 1.8 (pixi).
 
+include "ghcr-cleanup-manifest" {search: "./"};
+
 def epoch_or_null: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
 # Newest of created_at / updated_at, in epoch seconds; null (counted as young, so kept) if
 # EITHER is missing or unparseable. Falling back to the readable one could call a version old
@@ -59,9 +66,11 @@ def last_active:
 def api_tags: (.metadata.container.tags // []) | map(select(type == "string"));
 def is_digest: type == "string" and test("^sha256:[0-9a-f]{64}$");
 def set: map({key: ., value: true}) | from_entries;
-# Child digests of the manifest of digest `.` (an index's .manifests[].digest).
-def children($m): ($m[.] // {}) | [ (.manifests // [])[]? | .digest? | select(type == "string") ];
-def subject_of($m): ($m[.] // {}) | (.subject.digest? // null);
+# Child digests of the manifest of digest `.` (an index's .manifests[].digest), and its
+# .subject.digest or null. Strict (ghcr-cleanup-manifest.jq): the input is checked first (the
+# "cannot read manifest(s)" abort), so these never meet a manifest they cannot read.
+def children($m): [ ($m[.] // {}) | manifest_children ];
+def subject_of($m): [ ($m[.] // {}) | manifest_subject ] | .[0];
 
 # Fixpoint closure of a keep map {digest: why}: forward over index children and the .subject of
 # every kept manifest (a kept referrer is useless without its subject), backward over referrers
@@ -108,6 +117,8 @@ def nonneg_int: type == "number" and . >= 0 and . == floor;
   | ($vs | map({key: .name, value: .}) | from_entries) as $byd
   | ([ $td | to_entries[] | select($listed[.value] == null) | "\(.key)=\(.value)" ]) as $unlisted
   | ([ $names[] | select(($m[.] | type) != "object") ]) as $unfetched
+  | ([ $names[] | . as $d | $m[$d] | select(type == "object")
+       | try ([manifest_refs] | empty) catch "\($d) (\(.))" ]) as $unreadable
   | ([ ($in.pins // [])[] | select(is_digest) ] | unique) as $pins
   | ([ ($in.absent_pins // [])[]? | select(is_digest) ] | set) as $absent
   | ([ $pins[] | select($listed[.] == null) | select($absent[.] == null) ]) as $unlisted_pins
@@ -117,6 +128,8 @@ def nonneg_int: type == "number" and . >= 0 and . == floor;
       $in | abort("repo pin(s) not in the versions listing and not shown absent from the registry (an incomplete listing?): \($unlisted_pins | join(", "))")
     elif ($unfetched | length) > 0 then
       $in | abort("cannot fetch manifest(s): \($unfetched | join(", "))")
+    elif ($unreadable | length) > 0 then
+      $in | abort("cannot read manifest(s): \($unreadable | join(", "))")
     else
       ([ $vs[] | select((api_tags | length) > 0) | .name ] + [ $td[] ] | unique) as $tagged
     | ($in.now - $in.min_age_days * 86400) as $cutoff

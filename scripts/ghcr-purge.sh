@@ -14,8 +14,11 @@
 # or from the closure of those: index children (each platform, buildx attestation manifests), any
 # manifest whose .subject is kept (referrers) and the .subject of any kept manifest (with its
 # children). A package that cannot be proven safe (a tag racing the listing, a repo pin missing
-# from the listing that the registry still serves, an unfetchable manifest, a dangling reference,
-# more than --max-delete deletions) is aborted: nothing in it is deleted.
+# from the listing that the registry still serves, an unfetchable or unreadable manifest, a
+# dangling reference, more than --max-delete deletions) is aborted: nothing in it is deleted.
+# Planning, the selector and the post-delete verify read every manifest the same strict way
+# (scripts/ghcr-cleanup-manifest.jq): exactly one JSON object, its manifests (if any) a list of
+# descriptors and its subject (if any) a descriptor, each with a sha256 digest.
 #
 # Usage (from the repo root):
 #   scripts/ghcr-purge.sh [--apply] [--package NAME]... [--min-age-days N] [--keep-superseded N]
@@ -99,8 +102,10 @@ usage() { sed -n '/^# Usage/,/^#     --plan-out/p' "$0" | sed 's/^# \{0,1\}//'; 
 
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELECT="${SCRIPTS}/ghcr-cleanup-select.jq"
+MANIFEST_LIB="${SCRIPTS}/ghcr-cleanup-manifest.jq"
 LOCK="${SCRIPTS}/ghcr-publish-lock.sh"
 [ -f "$SELECT" ] || die "selector not found: ${SELECT}"
+[ -f "$MANIFEST_LIB" ] || die "manifest reader not found: ${MANIFEST_LIB}"
 [ -f "$LOCK" ] || die "publish lock not found: ${LOCK}"
 
 ORG="${GHCR_ORG:-nq-rdl}"
@@ -413,24 +418,33 @@ plan_package() {
     result "$pkg" abort "cannot check a repo pin missing from the versions listing: $(oneline "$d/absent.err")"
     return
   fi
+  # The manifest map: each listed version's manifest, read strictly (read_manifest). A manifest
+  # the registry does not serve is null, which the selector aborts on; one it serves that cannot
+  # be read aborts the package here. Reading it laxly (any body jq could see as an object, one
+  # map entry per JSON document, references skipped when not descriptors) could drop a kept
+  # index's children from the map, and plan them for deletion.
   : > "$d/manifests.ndjson"
   while IFS= read -r dig; do
-    if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/m.json" 2> "$d/crane.err" \
-         && jq -e 'type == "object"' "$d/m.json" > /dev/null 2>&1; then
-      jq -c --arg k "$dig" '{key: $k, value: .}' "$d/m.json" >> "$d/manifests.ndjson"
-    else
+    if ! crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/m.json" 2> "$d/crane.err"; then
       echo "  WARN   ${pkg}: cannot fetch ${dig}: $(oneline "$d/crane.err" 200)"
       jq -nc --arg k "$dig" '{key: $k, value: null}' >> "$d/manifests.ndjson"
+    elif ! jq -cn -L "$SCRIPTS" --arg k "$dig" 'include "ghcr-cleanup-manifest"; read_manifest | {key: $k, value: .}' \
+           "$d/m.json" >> "$d/manifests.ndjson" 2> "$d/jq.err"; then
+      result "$pkg" abort "cannot read manifest ${dig}: $(oneline "$d/jq.err" 200)"
+      return
     fi
   done < <(jq -r '.[].name | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$d/versions.json")
-  jq -s from_entries "$d/manifests.ndjson" > "$d/manifests.json"
-  jq -n --arg pkg "$pkg" --slurpfile v "$d/versions.json" --slurpfile t "$d/tags.json" \
+  if ! jq -s from_entries "$d/manifests.ndjson" > "$d/manifests.json" 2> "$d/jq.err" \
+     || ! jq -n --arg pkg "$pkg" --slurpfile v "$d/versions.json" --slurpfile t "$d/tags.json" \
         --slurpfile p "$d/pins.json" --slurpfile a "$d/absent.json" --slurpfile m "$d/manifests.json" \
         --argjson now "$NOW" --argjson age "$MIN_AGE_DAYS" --argjson ks "$KEEP_SUPERSEDED" \
         --argjson max "$MAX_DELETE" \
         '{package: $pkg, versions: $v[0], tag_digests: $t[0], pins: $p[0], absent_pins: $a[0],
           manifests: $m[0], now: $now, min_age_days: $age, keep_superseded: $ks, max_delete: $max}' \
-        > "$d/input.json"
+        > "$d/input.json" 2> "$d/jq.err"; then
+    result "$pkg" abort "cannot build the selector's input: $(oneline "$d/jq.err" 200)"
+    return
+  fi
   if ! jq -f "$SELECT" "$d/input.json" > "$d/plan.json" 2> "$d/jq.err"; then
     result "$pkg" abort "selector failed: $(oneline "$d/jq.err")"
   fi
@@ -487,20 +501,10 @@ done
 # tag's CURRENT target. Fails (1) if the tags cannot be listed or resolved, if a tag from the
 # plan is gone, or if any digest it reaches does not resolve; prints each problem.
 # Fail-closed reads: every jq exit status is checked, so a tag map, plan or manifest that jq
-# cannot read fails the verify instead of shortening the walk. A manifest must be one JSON
-# object; its manifests, if present, a list of descriptors and its subject, if present, a
-# descriptor; and every child or subject digest a sha256 digest (VERIFY_REFS).
-VERIFY_REFS='[inputs] | if length != 1 then error("not one JSON document (\(length))") else .[0] end
-  | if type != "object" then error("a JSON \(type), not a manifest") else . end
-  | (if .manifests == null then empty
-     elif (.manifests | type) != "array" then error("manifests is a JSON \(.manifests | type), not a list")
-     else .manifests[] | if type == "object" then .digest else error("child \(tojson) is not a descriptor") end
-     end),
-    (if .subject == null then empty
-     elif (.subject | type) != "object" then error("subject is a JSON \(.subject | type), not a descriptor")
-     else .subject.digest
-     end)
-  | if type == "string" and test("^sha256:[0-9a-f]{64}$") then . else error("reference \(tojson) is not a digest") end'
+# cannot read fails the verify instead of shortening the walk. Each manifest is read as
+# planning read it (read_manifest, scripts/ghcr-cleanup-manifest.jq): one JSON object; its
+# manifests, if present, a list of descriptors and its subject, if present, a descriptor; and
+# every child or subject digest a sha256 digest.
 verify() {
   local pkg=$1 d="$WORK/$1" dig bad=0 queue=() line
   local -A seen=()
@@ -545,7 +549,8 @@ verify() {
     if ! crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/v.json" 2> "$d/crane.err"; then
       echo "  VERIFY FAILED ${pkg}: ${dig}: $(oneline "$d/crane.err" 200)"
       bad=1
-    elif jq -rn "$VERIFY_REFS" "$d/v.json" > "$d/refs.txt" 2> "$d/jq.err"; then
+    elif jq -rn -L "$SCRIPTS" 'include "ghcr-cleanup-manifest"; read_manifest | manifest_refs' "$d/v.json" \
+           > "$d/refs.txt" 2> "$d/jq.err"; then
       mapfile -t -O "${#queue[@]}" queue < "$d/refs.txt"
     else
       echo "  VERIFY FAILED ${pkg}: ${dig}: unreadable manifest: $(oneline "$d/jq.err" 200)"

@@ -170,17 +170,19 @@ that subject's own children), repeated until nothing new is reached. If anything
 is uncertain the package is skipped and the run fails. That happens when a tag
 points outside the version listing, a repo pin is missing from the version
 listing while the registry still serves it (or cannot say that it does not), a
-manifest cannot be fetched, a kept manifest references a missing digest (a
-child, or a kept referrer's subject), the repo pins cannot be read, or more than
-100 versions would go. A repo pin the registry does not have at all only gets a
-note in the plan. Each package's tags are re-checked just before its versions
-are deleted. After the deletions, a post-delete verify lists the package's tags
-again: every tag the plan saw must still exist, and everything that a tag (where
-it points now), a kept tagged version or a repo pin reaches must still resolve.
-A manifest that cannot be read as one JSON object, whose `manifests` is not a
-list of descriptors or whose `subject` is not a descriptor, or whose child or
-subject digest is not a sha256 digest, counts as not resolving. Otherwise the run fails
-and prints the restore commands.
+manifest cannot be fetched or read, a kept manifest references a missing digest
+(a child, or a kept referrer's subject), the repo pins cannot be read, or more
+than 100 versions would go. Planning and the post-delete verify read every
+manifest the same strict way (`scripts/ghcr-cleanup-manifest.jq`): it must be
+one JSON object whose `manifests`, if any, is a list of descriptors and whose
+`subject`, if any, is a descriptor, each with a sha256 digest. A repo pin the
+registry does not have at all only gets a note in the plan. Each package's tags
+are re-checked just before its versions are deleted. After the deletions, a
+post-delete verify lists the package's tags again: every tag the plan saw must
+still exist, and everything that a tag (where it points now), a kept tagged
+version or a repo pin reaches must still resolve. A manifest that cannot be
+read counts as not resolving. Otherwise the run fails and prints the restore
+commands.
 
 ### Cleanup and builds never overlap
 

@@ -1,3 +1,3 @@
 kind: Fixed
-body: GHCR cleanup fails closed on an unreadable manifest at verify and stops deleting if the default branch changes a repo pin mid-run; the publish lock retries Actions API errors 3 times
+body: GHCR cleanup fails closed on an unreadable manifest at planning and verify and stops deleting if the default branch changes a repo pin mid-run; the publish lock retries Actions API errors 3 times
 time: 2026-12-21T10:00:00.000000000Z

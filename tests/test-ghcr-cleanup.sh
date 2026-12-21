@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Offline, hermetic test suite for the GHCR cleanup: scripts/ghcr-purge.sh (I/O orchestrator)
-# and scripts/ghcr-cleanup-select.jq (pure reachability selector).
+# Offline, hermetic test suite for the GHCR cleanup: scripts/ghcr-purge.sh (I/O orchestrator),
+# scripts/ghcr-cleanup-select.jq (pure reachability selector) and the strict manifest reader
+# both use, scripts/ghcr-cleanup-manifest.jq.
 #
 # Each case runs the REAL script from a temporary sandbox repo (its own images/ tree and
 # docker-bake.hcl) with a stub `gh` and a stub `crane` first on PATH. The stubs serve fixture
@@ -70,6 +71,15 @@
 # local to the failing package, 5 of their checks fail (202 deleted after the one-off error).
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
+# (t) and (o11) were added red (review 5003343089): planning accepted any manifest body jq
+# could see as an object, with one map entry per JSON document (the last one won), and the
+# selector skipped references it could not read as descriptors. A tagged index 101 whose body
+# is two JSON objects (the second listing fewer children), whose manifests is a string or
+# whose child has no digest was planned ok and applied: 103 and its referrer 120 (or 102-104
+# and 120) were deleted, and only the post-delete verify noticed (exit 1). A referrer 120
+# whose subject is a string was deleted as an orphan, exit 0. 16 of (t)'s 20 checks and all 5
+# of (o11)'s abort checks failed. Planning and the selector now read manifests as verify does
+# (scripts/ghcr-cleanup-manifest.jq) and abort the package before any DELETE.
 # (u) was added red (review 5002048819): the repo pins were read once, from the checkout, and
 # nothing looked at the default branch again, so a merge that changed a pin file during the run
 # did not stop the deletions: with the head moved and a pin file changed, renamed away or
@@ -474,6 +484,7 @@ cat > "$BIN/crane" <<'STUB'
 #   CRANE_LS_FAIL_AT=<N>          the Nth and later `crane ls` of a package fail (HTTP 500)
 #   CRANE_VERIFY_FAIL=<digest>    once anything was deleted, fetching <digest> fails
 #   CRANE_VERIFY_BODY=<digest>=<file>  once anything was deleted, fetching <digest> prints <file> (exit 0)
+#   CRANE_BODY=<digest>=<file>    fetching <digest> prints <file> (exit 0), planning included
 # Digests the gh stub deleted answer MANIFEST_UNKNOWN, as the registry would.
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
@@ -523,6 +534,7 @@ case "$cmd" in
         cat "${CRANE_VERIFY_BODY#*=}"; exit 0
       fi
     fi
+    if [ -n "${CRANE_BODY:-}" ] && [ "${CRANE_BODY%%=*}" = "$dig" ]; then cat "${CRANE_BODY#*=}"; exit 0; fi
     [ -f "$FIX/$pkg/manifests/${dig#sha256:}.json" ] || unknown
     cat "$FIX/$pkg/manifests/${dig#sha256:}.json" ;;
   *) echo "stub crane: unsupported: $*" >&2; exit 2 ;;
@@ -1186,6 +1198,39 @@ for jc in 'compare its tags with the plan@@--slurpfile now ' \
 done
 
 # ---------------------------------------------------------------------------
+# (t) Planning reads every manifest as strictly as the post-delete verify (review 5003343089):
+#     exactly one JSON object, its manifests absent/null or a list of descriptors, its subject
+#     absent/null or a descriptor, every child and subject digest a sha256 digest. A manifest
+#     the registry serves that cannot be read so aborts its package (nothing deleted, exit 1);
+#     the other packages are still applied. Planning used to keep the last of several JSON
+#     documents and the selector skipped references it could not read: 101's dropped children
+#     (and 120, the referrer of dropped 103) were planned for deletion and deleted.
+# ---------------------------------------------------------------------------
+KIDS101="{\"digest\": \"$(D 102)\"}, {\"digest\": \"$(D 103)\"}, {\"digest\": \"$(D 104)\"}"
+printf '{%s, "manifests": [%s]}\n{%s, "manifests": [{"digest": "%s"}]}\n' "$OCI_INDEX" "$KIDS101" "$OCI_INDEX" "$(D 102)" \
+  > "$STATE/plan.two"
+printf '{%s, "manifests": "%s"}\n' "$OCI_INDEX" "$(D 102)" > "$STATE/plan.mstring"
+printf '{%s, "manifests": [{"digest": "%s"}, {"mediaType": "application/vnd.oci.image.manifest.v1+json"}, {"digest": "%s"}]}\n' \
+  "$OCI_INDEX" "$(D 102)" "$(D 104)" > "$STATE/plan.nodigest"
+printf '{%s, "subject": "%s"}\n' "$OCI_MANIFEST" "$(D 103)" > "$STATE/plan.substring"
+for vc in "101:two:a tagged index whose body is two JSON objects, the second listing fewer children" \
+          "101:mstring:a tagged index whose manifests is a string" \
+          "101:nodigest:a tagged index whose child has no digest" \
+          "120:substring:a referrer whose subject is a string"; do
+  v=${vc%%:*}; body=${vc#*:}; body=${body%%:*}; what=${vc#*:*:}
+  echo ""
+  echo "=== (t) planning: crane manifest $(D "$v") returns ${what} ==="
+  CRANE_BODY="$(D "$v")=$STATE/plan.${body}" run_purge --apply --package multi-ubi9 --package single-ubi9 \
+    --keep-superseded 0 --plan-out "$PLAN"
+  check "(t) ${what}: exit 1" "$RC" 1
+  check "(t) ${what}: multi-ubi9 aborts, naming the manifest it cannot read" \
+    "$(plan_field multi-ubi9 '"\(.status) \(.reason // "" | startswith("cannot read manifest '"$(D "$v")"'"))"')" "abort true"
+  check "(t) ${what}: nothing deleted from multi-ubi9" "$(deleted_ids multi-ubi9)" ""
+  check "(t) ${what}: single-ubi9 still applied" "$(deleted_ids single-ubi9)" 202
+  check_grep "(t) ${what}: ABORT line says nothing was deleted" "^ABORT multi-ubi9: cannot read manifest $(D "$v"): .*nothing deleted"
+done
+
+# ---------------------------------------------------------------------------
 # (m) Usage errors exit 2 before any API call.
 # ---------------------------------------------------------------------------
 echo ""
@@ -1570,6 +1615,25 @@ else
   check "(o10) a kept referrer whose subject is not in the listing aborts the package" \
     "$(cut -d'|' -f1 <<<"$out")" abort
   check_grep_in "(o10) ... naming the missing subject" "not in the versions listing: $(D 99)" "$out"
+
+  # (o11) The selector reads manifests strictly too (scripts/ghcr-cleanup-manifest.jq): a listed
+  # manifest whose manifests is not a list of descriptors, whose child or subject has no sha256
+  # digest, or whose subject is not a descriptor aborts the package, naming it. It used to skip
+  # such a reference: tagged index 1 then kept nothing of its old child 2, which was deleted.
+  for mc in 'manifests is a string@@{"manifests": "D2"}' 'a child that is a bare string@@{"manifests": ["D2"]}' \
+            'a child without a digest@@{"manifests": [{"digest": "D2"}, {"size": 1}]}' \
+            'a subject that is a string@@{"manifests": [{"digest": "D2"}], "subject": "D2"}' \
+            'a subject with a short digest@@{"manifests": [{"digest": "D2"}], "subject": {"digest": "sha256:2"}}'; do
+    what=${mc%%@@*}; m1=${mc#*@@}; m1=${m1//D2/$(D 2)}
+    out=$(sel "[$V1,$V2OLD]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":$m1,\"$(D 2)\":{}}")
+    check "(o11) ${what}: the package aborts, naming the manifest it cannot read" \
+      "$(jq -r --arg p "cannot read manifest(s): $(D 1) (" '[.status, (.reason // "" | startswith($p)), (.delete | length)] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+      "abort true 0"
+  done
+  out=$(sel "[$V1,$V2OLD]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":{\"manifests\":[{\"digest\":\"$(D 2)\"}],\"subject\":null},\"$(D 2)\":{\"manifests\":null}}")
+  check "(o11) control: a readable index (a null subject, a null manifests) keeps its old child" \
+    "$(jq -r '[.status, (.delete | length), ([.keep[] | "\(.id)=\(.why)"] | join(","))] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+    "ok 0 1=tagged,2=child-of-kept"
 fi
 
 # ---------------------------------------------------------------------------
