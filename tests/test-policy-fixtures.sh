@@ -34,6 +34,7 @@
 #     transport-quoted-options; removing RUN words' quotes with helpers.shell_word (no $'...'
 #     or $"...") instead of _run_word fails transport-bash-quoting;
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
+#     ending a flag without "$" fails transport-flag-end-expansions;
 #   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
 #     transport-add-forms; not expanding its variables (no helpers.expand_word) fails
 #     transport-add-variables-local;
@@ -412,10 +413,27 @@ ENV CURL_FLAGS="--insecure"
 USER 1001
 EOF
 
+# An expansion that comes out empty (${EMPTY}, $EMPTY, $(true)) ends a flag too.
+run_case transport-flag-end-expansions policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_tls_bypass]
+RUN curl -fsS -o /tmp/a https://example.com/a --insecure${EMPTY}
+# expect: [no_tls_bypass]
+RUN curl -fsS -x https://proxy.example.com:3128 -o /tmp/b https://example.com/b --proxy-insecure$EMPTY
+# expect: [no_tls_bypass]
+RUN kubectl apply -f /tmp/x.yaml --insecure-skip-tls-verify$(true)
+# expect: [no_tls_bypass]
+ONBUILD RUN curl --insecure$(true) -o /tmp/c https://example.com/c
+# expect: [no_tls_bypass]
+RUN helm upgrade --install x /tmp/chart --kube-insecure-skip-tls-verify
+USER 1001
+EOF
+
 run_case transport-delimiters-off-values policy-fixture <<EOF
 FROM ${UBI}
 RUN kubectl apply -f /tmp/y.yaml --insecure-skip-tls-verify=false; true
 RUN sh -c 'helm repo add x https://example.com/charts --insecure-skip-tls-verify=false'
+RUN helm upgrade --install x /tmp/chart --kube-insecure-skip-tls-verify=false
 USER 1001
 EOF
 

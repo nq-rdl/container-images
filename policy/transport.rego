@@ -194,7 +194,7 @@ _first_hit(name, pattern, views) := hits[0] if {
 	count(hits) > 0
 }
 
-_excerpt(m) := trim_space(regex.replace(regex.replace(m, `^(?:[\s;&|(./='"\x60]|\\n)+`, ""), `[\s;&|)<>'"\x60]+$`, ""))
+_excerpt(m) := trim_space(regex.replace(regex.replace(m, `^(?:[\s;&|(./='"\x60]|\\n)+`, ""), `[\s;&|)<>'"\x60$]+$`, ""))
 
 # Short curl options that take no argument. In a cluster such as -fsSLk, a "k" is the
 # insecure flag only if every letter before it is one of these; after an argument-taking
@@ -209,11 +209,13 @@ _curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
 _curl_command := `(?:^|[\s;&|(/'"\x60])curl\s(?:(?:[^;&|\n'"\x60\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s)?`
 
 # A flag starts after whitespace, a shell operator, = (FLAGS=--insecure), a quote or a backtick,
-# and ends at whitespace, a shell operator or redirection, a closing quote or backtick, or the
-# end of the text: `--insecure; true` and `sh -c '... --insecure'` end the flag as a space does.
+# and ends at whitespace, a shell operator or redirection, a closing quote or backtick, a "$"
+# (an expansion that may come out empty: --insecure${EMPTY}, --insecure$(true)), or the end of
+# the text: `--insecure; true` and `sh -c '... --insecure'` end the flag as a space does. No
+# option name goes on with a "$", so the last is fail-closed at no cost.
 _flag_start := `(?:^|[\s;&|(=\x60'"])`
 
-_flag_end := `(?:[\s;&|)<>\x60'"]|$)`
+_flag_end := `(?:[\s;&|)<>\x60'"$]|$)`
 
 _tls_bypass_patterns := {
 	"curl -k": sprintf(`%s-[%s]*k`, [_curl_command, _curl_noarg_short]),
@@ -228,7 +230,7 @@ _tls_bypass_patterns := {
 	"conda ssl_verify off": `(?i)ssl_verify(?:\s*[=:]\s*|\s+)["']?(?:false|0|no)\b`,
 	"pixi tls-no-verify": _pixi_no_verify_pattern,
 	"aws --no-verify-ssl": `--no-verify-ssl\b`,
-	"kubectl/helm --insecure-skip-tls-verify": sprintf(`--insecure-skip-tls-verify(?:=(?i:true|t|1))?%s`, [_flag_end]),
+	"kubectl/helm --insecure-skip-tls-verify": sprintf(`--(?:kube-)?insecure-skip-tls-verify(?:=(?i:true|t|1))?%s`, [_flag_end]),
 	"podman/skopeo/buildah tls-verify off": `--(?:src-|dest-)?tls-verify(?:=|\s+)(?:false|0)\b`,
 	"ssh StrictHostKeyChecking=no": `(?i)StrictHostKeyChecking(?:\s*=\s*|\s+)["']?no\b`,
 }

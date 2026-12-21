@@ -238,13 +238,27 @@ test_flag_ends_at_shell_delimiters if {
 		"kubectl apply -f x.yaml --insecure-skip-tls-verify; true",
 		"kubectl apply -f x.yaml --insecure-skip-tls-verify=TRUE&& true",
 		"sh -c 'helm repo add x https://x --insecure-skip-tls-verify'",
+
+		# An expansion that comes out empty ends the flag as well.
+		"curl https://x --insecure${EMPTY}",
+		"curl https://x --insecure$EMPTY",
+		"curl https://x --insecure$(true)",
+		"curl https://x --proxy-insecure\"$EMPTY\"",
+		"kubectl apply -f x.yaml --insecure-skip-tls-verify${EMPTY}",
+		"kubectl apply -f x.yaml --insecure-skip-tls-verify$(true)",
+
+		# helm's own name for the kube-apiserver connection.
+		"helm upgrade --install x ./chart --kube-insecure-skip-tls-verify",
+		"helm upgrade --install x ./chart --kube-insecure-skip-tls-verify=true; true",
 	] {
 		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
 	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as [_ubi_from, {"Cmd": "onbuild", "SubCmd": "RUN", "Value": ["curl --insecure$(true) https://x"]}]
 	every c in [
 		"kubectl apply -f x.yaml --insecure-skip-tls-verify=false; true",
 		"kubectl --insecure-skip-tls-verify=false&& true",
 		"sh -c 'helm repo add x https://x --insecure-skip-tls-verify=false'",
+		"helm upgrade --install x ./chart --kube-insecure-skip-tls-verify=false",
 	] {
 		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
 	}
@@ -253,15 +267,16 @@ test_flag_ends_at_shell_delimiters if {
 	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("CURL_FLAGS", "\"--insecure\"")
 	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg("CURL_FLAGS=--insecure")
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x --insecure; true")
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x --insecure${EMPTY}")
 }
 
 # The word-by-word RUN view sets operators apart, which hides the flag patterns' own end
 # anchors; they are checked here on text no view rebuilds (a RUN as written, an ENV value).
 test_flag_patterns_end_at_delimiters if {
-	every t in ["--insecure; true", "--insecure&& true", "--insecure|x", "--insecure'", "--insecure\"", "--insecure)", "--insecure`", "--insecure>/dev/null", "--insecure=t;"] {
+	every t in ["--insecure; true", "--insecure&& true", "--insecure|x", "--insecure'", "--insecure\"", "--insecure)", "--insecure`", "--insecure>/dev/null", "--insecure=t;", "--insecure${X}", "--insecure$X", "--insecure$(true)"] {
 		regex.match(_tls_bypass_patterns["--insecure"], sprintf("curl x %s", [t]))
 	}
-	every t in ["--insecure-skip-tls-verify; true", "--insecure-skip-tls-verify&&", "--insecure-skip-tls-verify'", "--insecure-skip-tls-verify=1)"] {
+	every t in ["--insecure-skip-tls-verify; true", "--insecure-skip-tls-verify&&", "--insecure-skip-tls-verify'", "--insecure-skip-tls-verify=1)", "--insecure-skip-tls-verify${X}", "--insecure-skip-tls-verify=true$X"] {
 		regex.match(_tls_bypass_patterns["kubectl/helm --insecure-skip-tls-verify"], sprintf("kubectl %s", [t]))
 	}
 	every t in ["--insecure-skip-tls-verify=false; true", "--insecure-skip-tls-verify=false'", "--insecure-skip-tls-verify-x"] {
