@@ -455,6 +455,18 @@ run_canonical linux/amd64 linux/aarch64 linux/arm64/v8 Linux/ARM linux/i386
 ok_is "canonical form, one per line, once, in the given order" "$(printf 'linux/amd64\nlinux/arm64\nlinux/arm/v7\nlinux/386')"
 run_canonical
 ok_is "no platforms: nothing printed" ""
+# The library takes values as given: it never trims, unquotes or drops one, so a reader that
+# hands it image.yaml's scalars as written gets every one judged (the guard's read_platforms).
+run_canonical linux/amd64 "" linux/arm64
+err_has "empty value between valid ones -> error, not dropped" 'invalid wanted platform "": want os/arch[/variant]'
+run_canonical linux/amd64 " linux/arm64"
+err_has "leading space -> error, not trimmed" 'invalid wanted platform " linux/arm64": os " linux" contains whitespace or a control character'
+run_canonical "linux/arm64 " linux/amd64
+err_has "trailing space -> error, not trimmed" 'invalid wanted platform "linux/arm64 ": architecture "arm64 " contains whitespace or a control character'
+run_canonical '"linux/arm64"'
+err_has "quoted value -> error, not unquoted" 'invalid wanted platform "\"linux/arm64\"": os "\"linux" contains a character outside [A-Za-z0-9_-]'
+run_canonical "linux/amd 64"
+err_has "space inside -> error, not removed" 'invalid wanted platform "linux/amd 64": architecture "amd 64" contains whitespace or a control character'
 for bad in linux "" linux/ linux/arm/v7/x "linux/amd64 linux/arm64"; do
   run_canonical linux/amd64 "$bad"
   err_has "'$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""

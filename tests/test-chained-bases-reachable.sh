@@ -82,13 +82,23 @@ is_absent_error() {
 # Only block-sequence syntax is supported (a `platforms:` line followed by `- value` items);
 # inline flow-sequence (`platforms: [a, b]`) is NOT parsed. The caller fails loudly when a
 # `platforms:` key is present but nothing parses, rather than silently under-checking.
+# Prints one value per item, empty ones included. Only YAML syntax is dropped: the "-", the
+# padding around the value (a CR before the newline included), a comment ("#" after a space or
+# tab) and one pair of matching quotes. Everything else is kept as written for canonical_platforms
+# to judge: "linux/amd 64" and "" fail there instead of reading as linux/amd64 or vanishing.
+# LC_ALL=C: bytes, so only ASCII padding goes (a U+00A0 stays in the value and fails).
 read_platforms() {
-  awk '
+  LC_ALL=C awk -v sq="'" '
     /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
     inblk && /^[^[:space:]#]/  { inblk=0 }
-    inblk && /^[[:space:]]*-[[:space:]]*/ {
-      sub(/^[[:space:]]*-[[:space:]]*/, ""); sub(/#.*$/, ""); gsub(/["[:space:]]/, "")
-      if ($0 != "") print
+    inblk && /^[[:space:]]*-/ {
+      v = $0
+      sub(/^[[:space:]]*-/, "", v); sub(/[ \t]#.*$/, "", v)
+      sub(/^[ \t]+/, "", v); sub(/[ \t\r]+$/, "", v)
+      q = substr(v, 1, 1)
+      if (length(v) >= 2 && (q == "\"" || q == sq) && substr(v, length(v)) == q)
+        v = substr(v, 2, length(v) - 2)
+      print v
     }
   ' "$1"
 }
@@ -114,8 +124,9 @@ for cf in images/*/Containerfile; do
   if [ ! -f "$yaml" ]; then
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
+  # A read loop, not mapfile: bash 3.2 (macOS /bin/bash) has no mapfile.
   WANT=()
-  mapfile -t WANT < <(read_platforms "$yaml")
+  while IFS= read -r p; do WANT+=("$p"); done < <(read_platforms "$yaml")
   # Fail loudly if image.yaml declares platforms we could not parse (e.g. flow-sequence syntax)
   # instead of silently defaulting to linux/amd64 and under-checking coverage.
   if [ "${#WANT[@]}" -eq 0 ] && grep -qE '^platforms:' "$yaml"; then

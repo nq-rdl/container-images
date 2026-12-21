@@ -56,6 +56,13 @@
 # U+0085, an os with '.') with the parent tag unpublished got the bootstrap SKIP, and (r11) an
 # index entry whose os has a U+00A0 PASSED, until component_problem checked that alphabet; they
 # FAILED first.
+# (u8) to (u16) and (v1) FAILED against the read_platforms that deleted every double quote and
+# whitespace character and dropped empty items: "linux/amd 64", a tab inside, a '#' glued to the
+# value and an unmatched quote read as valid platforms (bootstrap SKIP), and "", a bare '-' and a
+# comment-only item vanished beside a valid entry (SKIP; PASS with a published parent). Single
+# quotes were kept, so (u12) '' failed as the value '' and (v1) failed on 'linux/arm64'. (v2)
+# CRLF passed before and after. Under bash 3.2 (macOS /bin/bash) every case failed with
+# "mapfile: command not found" until the guard filled WANT with a read loop.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -660,7 +667,33 @@ done <<'TABLE'
 (u5) value with U+00A0 (no-break space) inside|  - linux/amd\0302\024064|"linux/amd\u00a064"
 (u6) value with U+0085 (NEL) inside|  - linux/arm\0302\020564|"linux/arm\u008564"
 (u7) os 'lin.ux' (containerd's os part has no '.')|  - lin.ux/amd64|"lin.ux/amd64"
+(u8) quoted value with a space inside (read as linux/amd64)|  - "linux/amd 64"|"linux/amd 64"
+(u9) unquoted value with a space inside (read as linux/amd64)|  - linux/amd 64   # comment|"linux/amd 64"
+(u10) value with a tab inside (read as linux/amd64)|  - linux/amd\t64|"linux/amd\t64"
+(u11) empty quoted value (dropped)|  - ""|""
+(u12) empty single-quoted value (dropped)|  - ''|""
+(u13) empty item (dropped)|  -|""
+(u14) comment-only item (dropped)|  - # TODO|""
+(u15) '#' without a space before it is part of the value (cut off)|  - linux/amd64#x|"linux/amd64#x"
+(u16) unmatched quote (dropped)|  - "linux/amd64|"\"linux/amd64"
 TABLE
+
+echo ""
+echo "=== (v) image.yaml syntax around a value: quotes, comments, padding, CRLF -> PASS ==="
+# Only YAML syntax is dropped (the '-', padding, a ' #' comment, one pair of matching quotes, a
+# CR before the newline); the PASS line lists the values as the guard read them.
+reset_case
+make_cf child "$R:1.0@$DG"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 linux/arm/v7 unknown/unknown
+printf 'name: test\nplatforms:   # where it runs\n  # amd64 first\n  - "linux/amd64"   # quoted\n  -   '"'"'linux/arm64'"'"'\n  - linux/arm/v7 # unquoted\n\nother: x\n' \
+  > "$REPO/images/child/image.yaml"
+run_guard strict
+expect "(v1) double- and single-quoted, commented, padded values: PASS" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64 linux/arm/v7$"
+printf 'name: test\r\nplatforms:\r\n  - linux/amd64\r\n  - "linux/arm64"\r\n' > "$REPO/images/child/image.yaml"
+run_guard strict
+expect "(v2) CRLF line endings: PASS" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64$"
 
 # ---------------------------------------------------------------------------
 echo ""
