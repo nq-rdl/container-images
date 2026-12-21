@@ -15,9 +15,11 @@
 #     registry: ghcr.io
 #     repository: nq-rdl/<name>
 #     version: "<tag>"
-# Values may be unquoted, 'single'- or "double"-quoted, with a trailing # comment. A chained
-# image with no image.yaml, a flow mapping (`base: {...}`) or a missing key FAILs loudly rather
-# than being under-checked. Hermetic cases: tests/test-chained-bases-pinned-fixtures.sh.
+# Values may be unquoted, 'single'- or "double"-quoted, with a trailing # comment, and must fit
+# on one line. A chained image with no image.yaml, a flow mapping (`base: {...}`), a missing key
+# or a multi-line value (a block scalar `|`/`>`, or a plain scalar continued on a more-indented
+# line, which YAML folds into the value) FAILs loudly rather than being under-checked.
+# Hermetic cases: tests/test-chained-bases-pinned-fixtures.sh.
 set -euo pipefail
 
 # Must run from the repo root: the images/*/Containerfile glob below is repo-root-relative.
@@ -34,10 +36,18 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 
 # read_base_field <image.yaml> <key>: print the scalar <key> of the top-level `base:` block
 # mapping (empty if absent). Only keys at the block's own indentation count, so a nested
-# `version:` (or one under `runtime:`) can never stand in for base.version.
+# `version:` (or one under `runtime:`) can never stand in for base.version. A value this reader
+# cannot see whole (a block scalar, or a next non-blank, non-comment line indented deeper than
+# the key, which continues the value) prints the reason instead and exits 2.
 read_base_field() {
   awk -v key="$2" '
     { sub(/\r$/, "") }
+    found {                                   # the lines after the key: is the value continued?
+      if ($0 ~ /^[[:space:]]*(#.*)?$/) next    # blank and comment lines
+      match($0, /^[[:space:]]*/)
+      if (RLENGTH > ind) bad = "the value continues on a more-indented line"
+      exit
+    }
     /^base:[[:space:]]*(#.*)?$/ { inblk = 1; ind = -1; next }
     !inblk { next }
     /^[^[:space:]#]/ { exit }                 # the next top-level key ends the block
@@ -50,8 +60,13 @@ read_base_field() {
       if (index(line, key ":") != 1) next
       v = substr(line, length(key) + 2)
       sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v)
+      if (v ~ /^[|>]/) { bad = "a block scalar (| or >)"; exit }
       if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
-      print v; exit
+      found = 1
+    }
+    END {
+      if (bad != "") { print "has an unsupported multi-line value: " bad "; write it on one line"; exit 2 }
+      if (found) print v
     }' "$1"
 }
 
@@ -76,9 +91,18 @@ for cf in images/*/Containerfile; do
     fail "$cf: missing sibling ${yaml} (a chained image must declare base.registry/base.repository/base.version)"
     continue
   fi
-  base_registry=$(read_base_field "$yaml" registry)
-  base_repository=$(read_base_field "$yaml" repository)
-  base_version=$(read_base_field "$yaml" version)
+  base_registry=""; base_repository=""; base_version=""; unsupported=0
+  for key in registry repository version; do
+    if ! v=$(read_base_field "$yaml" "$key"); then
+      fail "$cf: ${yaml} base.${key} ${v}"; unsupported=1; continue
+    fi
+    case "$key" in
+      registry)   base_registry="$v" ;;
+      repository) base_repository="$v" ;;
+      version)    base_version="$v" ;;
+    esac
+  done
+  [ "$unsupported" -eq 0 ] || continue
   missing=()
   [ -n "$base_registry" ]   || missing+=(base.registry)
   [ -n "$base_repository" ] || missing+=(base.repository)

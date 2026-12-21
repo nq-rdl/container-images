@@ -18,9 +18,14 @@
 #   (k) runtime.version / nested version decoys must not stand in for base.version, and a
 #       base: mapping nested under another key must not stand in for the top-level base:
 #   (l) one mismatching image among matching ones fails the run
+#   (m) a base.* value that YAML reads as multi-line: a plain scalar continued on a more-indented
+#       line ("version: 1.0" + "    unexpected" is "1.0 unexpected", not "1.0"), or a block
+#       scalar (| or >). The awk reader returned the first line, so an ARG tag 1.0 passed.
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
-# check's `base:` match makes (k3) fail.
+# check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
+# letting a blank line end the value fails (m2); treating a comment line as a continuation
+# fails (m6); dropping the block-scalar check fails (m3), (m4).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -344,6 +349,95 @@ make_chained l-bad "ghcr.io/nq-rdl/q:1.0@${D2}"
 std_yaml l-bad ghcr.io nq-rdl/q 1.1
 run_check
 expect "(l) mixed tree" 1 "PASS: images/l-good/Containerfile" "FAIL: images/l-bad/Containerfile"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (m) multi-line base.* values -> exit 1 (unsupported, fail loudly) ==="
+reset_images
+make_chained m-cont "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml m-cont <<'EOF'
+name: m-cont
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: 1.0
+    unexpected
+EOF
+run_check
+expect "(m1) plain scalar continued on a more-indented line" 1 "FAIL: images/m-cont/Containerfile" \
+  "base.version has an unsupported multi-line value"
+reset_images
+# A blank line inside a plain scalar does not end it.
+make_chained m-blank "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml m-blank <<'EOF'
+name: m-blank
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: 1.0
+
+    unexpected
+EOF
+run_check
+expect "(m2) continuation after a blank line" 1 "FAIL: images/m-blank/Containerfile" \
+  "base.version has an unsupported multi-line value"
+reset_images
+make_chained m-literal "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml m-literal <<'EOF'
+name: m-literal
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: |
+    1.0
+EOF
+run_check
+expect "(m3) literal block scalar" 1 "FAIL: images/m-literal/Containerfile" \
+  "base.version has an unsupported multi-line value: a block scalar"
+reset_images
+make_chained m-folded "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml m-folded <<'EOF'
+name: m-folded
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: >-  # folded, strip
+    1.0
+EOF
+run_check
+expect "(m4) folded block scalar with a chomping indicator" 1 "FAIL: images/m-folded/Containerfile" \
+  "base.version has an unsupported multi-line value: a block scalar"
+reset_images
+make_chained m-repo "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml m-repo <<'EOF'
+name: m-repo
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+    extra
+  version: "1.0"
+EOF
+run_check
+expect "(m5) continued base.repository" 1 "FAIL: images/m-repo/Containerfile" \
+  "base.repository has an unsupported multi-line value"
+reset_images
+# Not continuations: a more-indented comment line, and a later sibling key's nested mapping.
+make_chained m-ok "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml m-ok <<'EOF'
+name: m-ok
+base:
+  registry: ghcr.io
+  version: "1.0"
+      # an indented comment does not continue the value
+  upstream:
+    version: "9.9"
+  repository: nq-rdl/p
+tags:
+  - "1.0"
+EOF
+run_check
+expect "(m6) indented comment and a nested sibling mapping are not continuations" 0 \
+  "PASS: images/m-ok/Containerfile"
 
 # ---------------------------------------------------------------------------
 echo ""
