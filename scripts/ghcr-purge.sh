@@ -11,11 +11,11 @@
 #   - an untagged version younger than --min-age-days (newest of created_at/updated_at; if either
 #     cannot be read, the version counts as young);
 #   - the newest --keep-superseded superseded builds no other rule keeps (rollback headroom);
-# or from the closure of those: index children (each platform, buildx attestation manifests) and
-# any manifest whose .subject is kept (referrers). A package that cannot be proven safe (a tag
-# racing the listing, a repo pin missing from the listing that the registry still serves, an
-# unfetchable manifest, a dangling reference, more than --max-delete deletions) is aborted:
-# nothing in it is deleted.
+# or from the closure of those: index children (each platform, buildx attestation manifests), any
+# manifest whose .subject is kept (referrers) and the .subject of any kept manifest (with its
+# children). A package that cannot be proven safe (a tag racing the listing, a repo pin missing
+# from the listing that the registry still serves, an unfetchable manifest, a dangling reference,
+# more than --max-delete deletions) is aborted: nothing in it is deleted.
 #
 # Usage (from the repo root):
 #   scripts/ghcr-purge.sh [--apply] [--package NAME]... [--min-age-days N] [--keep-superseded N]

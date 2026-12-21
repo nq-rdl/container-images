@@ -22,8 +22,10 @@
 #                          either timestamp is missing or unparseable, the version counts as young)
 #   superseded             the newest keep_superseded orphan roots left over: untagged versions
 #                          no listed manifest references and that are not referrers
-# Closure (fixpoint): every .manifests[].digest of a kept index (child-of-kept), and every
-# version whose .subject.digest is kept (referrer-of-kept), recursively.
+# Closure (fixpoint): every .manifests[].digest of a kept index (child-of-kept), the
+# .subject.digest of every kept manifest (subject-of-kept: a kept referrer keeps its subject and,
+# through it, the subject's children), and every version whose .subject.digest is kept
+# (referrer-of-kept), recursively.
 #
 # Fail-closed: status "abort" (delete nothing in this package) when
 #   - the input is malformed (bad version entry, duplicate digest, bad number);
@@ -33,7 +35,8 @@
 #     without the pin to keep them;
 #   - any listed manifest could not be fetched (its references are unknown, so nothing can be
 #     proven unreachable, and keeping it while deleting its possible children could break it);
-#   - a kept manifest references a digest missing from the listing;
+#   - a kept manifest references a digest missing from the listing (an index child, or a kept
+#     referrer's subject);
 #   - the delete set would contain a tagged or pinned version (cannot happen; asserted anyway);
 #   - the delete set is larger than max_delete.
 #
@@ -60,13 +63,19 @@ def set: map({key: ., value: true}) | from_entries;
 def children($m): ($m[.] // {}) | [ (.manifests // [])[]? | .digest? | select(type == "string") ];
 def subject_of($m): ($m[.] // {}) | (.subject.digest? // null);
 
-# Fixpoint closure of a keep map {digest: why} over children and referrers.
+# Fixpoint closure of a keep map {digest: why}: forward over index children and the .subject of
+# every kept manifest (a kept referrer is useless without its subject), backward over referrers
+# of kept manifests. Each round adds what the current keep set reaches; it stops when a round
+# adds nothing, so a kept referrer's subject's children, a referrer of a subject kept that way,
+# and so on, are all kept.
 def close($m; $names):
   . as $k
   | ([ $k | keys[] | children($m)[] | select($k[.] == null) ] | unique) as $kids
+  | ([ $k | keys[] | subject_of($m) | select(. != null and $k[.] == null) ] | unique) as $subjects
   | ([ $names[] | select($k[.] == null) | select((subject_of($m) // "") as $s | $k[$s] != null) ]) as $refs
-  | if ($kids | length) + ($refs | length) == 0 then $k
+  | if ($kids | length) + ($subjects | length) + ($refs | length) == 0 then $k
     else ($k + ($refs | map({key: ., value: "referrer-of-kept"}) | from_entries)
+             + ($subjects | map({key: ., value: "subject-of-kept"}) | from_entries)
              + ($kids | map({key: ., value: "child-of-kept"}) | from_entries))
          | close($m; $names)
     end;

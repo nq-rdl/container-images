@@ -163,8 +163,9 @@ the following reaches it:
   version references) that no other rule keeps.
 
 Reachable means the version itself plus everything it leads to. That includes
-every platform child of a multi-arch index, buildx attestation manifests, and any
-manifest whose `subject` is kept. If anything is uncertain the package is skipped
+every platform child of a multi-arch index, buildx attestation manifests, any
+manifest whose `subject` is kept, and the `subject` of every kept manifest (with
+that subject's own children), repeated until nothing new is reached. If anything is uncertain the package is skipped
 and the run fails. That happens when a tag points outside the version listing, a
 repo pin is missing from the version listing while the registry still serves it
 (or cannot say that it does not), a manifest cannot be fetched, a kept manifest

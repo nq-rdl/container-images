@@ -45,6 +45,9 @@
 # added red: a run SIGTERMed while rewriting the plan left it half-written (invalid JSON).
 # (o9) was added red: an old untagged version with one unreadable timestamp was aged by the
 # other one and deleted (10 of its 11 checks failed); it is now kept as young.
+# (o10) was added red: a young or tagged referrer kept, but its old subject index (and that
+# index's children) were deleted when another orphan held the superseded slot, and a kept
+# referrer with an unlisted subject did not abort: all 5 checks failed.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -360,6 +363,8 @@ pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
 fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 check() { if [ "$2" = "$3" ]; then pass_case "$1"; else fail_case "$1 (expected '$3', got '$2')"; fi; }
 check_grep() { if grep -qE -- "$2" <<<"$OUTPUT"; then pass_case "$1"; else fail_case "$1 (no /$2/ in output)"; echo "$OUTPUT" | tail -n 25 | sed 's/^/    | /'; fi; }
+# check_grep_in <label> <ERE> <text>
+check_grep_in() { if grep -qE -- "$2" <<<"$3"; then pass_case "$1"; else fail_case "$1 (no /$2/ in: $(head -c 300 <<<"$3"))"; fi; }
 
 # run_purge [args...]: run the real script from the sandbox repo. Extra env comes from the
 # caller's prefix assignments. Sets $OUTPUT, $RC; $PLAN is the --plan-out path.
@@ -876,6 +881,53 @@ else
         "$(o9 "$(v2 "$side" "$bad")")" "ok 0 younger-than-min-age"
     done
   done
+
+  # (o10) A kept referrer keeps its .subject, and the subject's children: reachability runs
+  # forward through subject links too, not only backward (referrer-of-kept). Graph, keep 1
+  # superseded build:
+  #   10 tagged index -> 11
+  #   20 OLD untagged index -> 21, 22        the subject of referrer 30
+  #   30 referrer (subject 20): young, or tagged, or (chain) subject 35 whose subject is 20
+  #   40 old orphan, newer than 20: it takes the one superseded slot, so only 30 can keep 20
+  #   50 older orphan: deleted
+  # o10 <variant>: "<status>|<delete ids>|<id>=<why> ..." (abort: "<status>|<reason>").
+  o10() {
+    jq -n --arg variant "$1" --arg old "$OLD_A" --argjson now "$NOW" '
+      def D: tostring | "sha256:" + ("0" * (64 - length)) + .;
+      def v($id; $c; $tags): {id: $id, name: ($id | D), created_at: $c, updated_at: $c,
+                              metadata: {container: {tags: $tags}}};
+      def idx($kids): {manifests: [$kids[] | {digest: D}]};
+      def ref($s): {subject: {digest: ($s | D)}};
+      (if $variant == "young" or $variant == "chain" or $variant == "dangling"
+       then "2026-12-15T00:00:00Z" else $old end) as $c30
+      | (if $variant == "tagged" then ["sig"] else [] end) as $t30
+      | (if $variant == "chain" then 35 elif $variant == "dangling" then 99 else 20 end) as $s30
+      | {package: "p", now: $now, min_age_days: 30, keep_superseded: 1, max_delete: 100, pins: [],
+         tag_digests: {latest: (10 | D)},
+         versions: ([v(10; "2026-11-01T00:00:00Z"; ["latest"]), v(11; "2026-11-01T00:00:00Z"; []),
+                     v(20; "2026-02-01T00:00:00Z"; []), v(21; "2026-02-01T00:00:00Z"; []),
+                     v(22; "2026-02-01T00:00:00Z"; []), v(30; $c30; $t30),
+                     v(40; "2026-06-01T00:00:00Z"; []), v(50; "2026-01-05T00:00:00Z"; [])]
+                    + (if $variant == "chain" then [v(35; $old; [])] else [] end)),
+         manifests: ({(10 | D): idx([11]), (11 | D): {}, (20 | D): idx([21, 22]), (21 | D): {},
+                      (22 | D): {}, (30 | D): ref($s30), (40 | D): {}, (50 | D): {}}
+                     + (if $variant == "chain" then {(35 | D): ref(20)} else {} end))}' \
+      | jq -f "$SELECT" 2>&1 \
+      | jq -r 'if .status == "ok"
+               then "\(.status)|\(.delete | map(.id) | join(","))|\(.keep | map("\(.id)=\(.why)") | join(" "))"
+               else "\(.status)|\(.reason)" end' 2>&1 || true
+  }
+  KEPT20="20=subject-of-kept 21=child-of-kept 22=child-of-kept"
+  check "(o10) young referrer keeps its old subject index and that index's children" \
+    "$(o10 young)" "ok|50|10=tagged 11=child-of-kept ${KEPT20} 30=younger-than-min-age 40=superseded"
+  check "(o10) tagged referrer keeps its old subject index and that index's children" \
+    "$(o10 tagged)" "ok|50|10=tagged 11=child-of-kept ${KEPT20} 30=tagged 40=superseded"
+  check "(o10) young referrer -> referrer 35 -> index 20: the whole subject chain is kept" \
+    "$(o10 chain)" "ok|50|10=tagged 11=child-of-kept ${KEPT20} 30=younger-than-min-age 35=subject-of-kept 40=superseded"
+  out=$(o10 dangling)
+  check "(o10) a kept referrer whose subject is not in the listing aborts the package" \
+    "$(cut -d'|' -f1 <<<"$out")" abort
+  check_grep_in "(o10) ... naming the missing subject" "not in the versions listing: $(D 99)" "$out"
 fi
 
 # ---------------------------------------------------------------------------
