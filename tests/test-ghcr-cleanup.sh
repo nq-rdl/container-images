@@ -35,10 +35,15 @@
 # verify, the pin-regex boundary, the 404 skip or the name/directory check fails a case.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
-# to false and needs vars.GHCR_CLEANUP_APPLY, permissions {} with packages: write as the only
-# write scope, a non-cancelling concurrency group, SHA-pinned actions, the local crane action,
-# this test as pre-flight, inputs passed via env only, and the plan artifact. Written red
-# (workflow missing); each of 13 single-line workflow mutations fails a check.
+# to false, permissions {} with packages: write as the only write scope, a non-cancelling
+# concurrency group, SHA-pinned actions, the local crane action, this test as pre-flight, inputs
+# passed via env only, and the plan artifact (if: always(), the same path as PLAN). The cleanup
+# step's APPLY gate, busy-guard variable, min-age default and argument lines are exact-line
+# pins. Written red (workflow missing). Mutation evidence (temp copies): each of 22 workflow
+# mutations fails a check, e.g. `&&` -> `||` or `== true` -> `!= true` in APPLY, a dropped or
+# emptied GHCR_CLEANUP_BUSY_WORKFLOWS, min-age default '1', no if: always(), APPLY=true or
+# `unset GHCR_CLEANUP_BUSY_WORKFLOWS` in the script, an extra flag, NOW_EPOCH in env. The first
+# version of (w) grepped substrings and let 14 of the 22 pass.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -646,14 +651,17 @@ if [ ! -f "$WF" ]; then
 else
   WF_BODY=$(grep -vE '^[[:space:]]*#' "$WF")
   w_has() { if grep -qE -- "$2" <<<"$WF_BODY"; then pass_case "(w) $1"; else fail_case "(w) $1 (no /$2/)"; fi; }
-  # block <ERE for the opening line>: that line and the more-indented lines under it.
+  # block <ERE for the opening line> [<text>]: that line and the more-indented lines under it,
+  # in <text> (default: the whole workflow).
   block() {
     awk -v re="$1" '
       { match($0, /^ */); ind = RLENGTH }
       on && $0 !~ /^ *$/ && ind <= bind { on = 0 }
       !on && $0 ~ re { on = 1; bind = ind; print; next }
-      on { print }' <<<"$WF_BODY"
+      on { print }' <<<"${2-$WF_BODY}"
   }
+  # norm: drop indentation, trailing blanks and blank lines; squeeze inner blanks.
+  norm() { sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g; /^$/d'; }
   # Bodies of every run: step (block scalars and one-liners).
   RUN_BODIES=$(awk '
     { match($0, /^ */); ind = RLENGTH }
@@ -695,16 +703,43 @@ else
   if [ -n "$test_line" ] && [ -n "$run_line" ] && [ "$test_line" -lt "$run_line" ]; then
     pass_case "(w) hermetic test runs before scripts/ghcr-purge.sh"
   else fail_case "(w) hermetic test runs before scripts/ghcr-purge.sh (test line '${test_line}', script line '${run_line}')"; fi
-  APPLY_ENV=$(grep -E '^ +APPLY:' <<<"$WF_BODY" || true)
-  if grep -qF "vars.GHCR_CLEANUP_APPLY == 'true'" <<<"$APPLY_ENV" \
-     && grep -qF "github.event_name == 'schedule'" <<<"$APPLY_ENV" && grep -qF "inputs.apply" <<<"$APPLY_ENV"; then
-    pass_case "(w) APPLY needs vars.GHCR_CLEANUP_APPLY == 'true' and (schedule or inputs.apply)"
-  else fail_case "(w) APPLY needs vars.GHCR_CLEANUP_APPLY == 'true' and (schedule or inputs.apply) (got: ${APPLY_ENV})"; fi
-  apply_lines=$(grep -E -- '--apply' <<<"$RUN_BODIES" || true)
-  # shellcheck disable=SC2016  # $APPLY is matched literally in the workflow's run: script
-  if [ -n "$apply_lines" ] && ! grep -vqE '"\$APPLY" = "?true"?' <<<"$apply_lines"; then
-    pass_case "(w) --apply is passed only when \$APPLY is true"
-  else fail_case "(w) --apply is passed only when \$APPLY is true (lines: ${apply_lines:-none})"; fi
+  # The cleanup step's safety values are pinned as exact lines (whitespace-normalised): a
+  # substring check let `&&` -> `||`, `== true` -> `!= true`, a dropped busy-guard variable and a
+  # lowered min-age default all pass.
+  PURGE_STEP=$(block '^ +- name: Plan, and delete when enabled[[:space:]]*$')
+  PURGE_ENV=$(block '^ +env:[[:space:]]*$' "$PURGE_STEP" | tail -n +2 | norm)
+  PURGE_RUN=$(block '^ +run:' "$PURGE_STEP" | tail -n +2 | norm)
+  if [ -z "$PURGE_STEP" ]; then fail_case "(w) step 'Plan, and delete when enabled' not found"; fi
+  w_env() {
+    if grep -qxF -- "$2" <<<"$PURGE_ENV"; then pass_case "(w) $1"
+    else fail_case "(w) $1 (no exact env line '$2'; env: $(tr '\n' '|' <<<"$PURGE_ENV"))"; fi
+  }
+  w_env "APPLY is vars.GHCR_CLEANUP_APPLY == 'true' AND (schedule OR inputs.apply)" \
+    "APPLY: \${{ vars.GHCR_CLEANUP_APPLY == 'true' && (github.event_name == 'schedule' || inputs.apply == true) }}"
+  w_env "busy guard on: GHCR_CLEANUP_BUSY_WORKFLOWS: build.yml" "GHCR_CLEANUP_BUSY_WORKFLOWS: build.yml"
+  w_env "scheduled runs use min-age 30 days" "MIN_AGE_DAYS: \${{ inputs.min_age_days || '30' }}"
+  w_env "plan written under runner.temp" "PLAN: \${{ runner.temp }}/ghcr-cleanup-plan.json"
+  # Every line of the step's script that builds the arguments or runs the script, exactly.
+  # shellcheck disable=SC2016  # the workflow's shell text, matched literally
+  check "(w) the cleanup step passes --apply only when \$APPLY is true, with min-age and plan-out" \
+    "$(grep -E 'args|ghcr-purge\.sh' <<<"$PURGE_RUN" || true)" \
+    "$(printf '%s\n' 'args=(--min-age-days "$MIN_AGE_DAYS" --plan-out "$PLAN")' \
+        'if [ -n "$PACKAGE" ]; then args+=(--package "$PACKAGE"); fi' \
+        'if [ "$APPLY" = "true" ]; then args+=(--apply); fi' \
+        'bash scripts/ghcr-purge.sh "${args[@]}"')"
+  check "(w) --apply appears in no other run: line" \
+    "$(grep -cE -- '--apply' <<<"$RUN_BODIES" || true)" 1
+  check "(w) run: scripts never set, export or unset APPLY, MIN_AGE_DAYS or the busy-guard variable" \
+    "$(grep -E '(^|[^A-Za-z0-9_])(APPLY|MIN_AGE_DAYS|GHCR_CLEANUP_BUSY_WORKFLOWS)=|(unset|export|declare|readonly)[[:space:]].*(APPLY|MIN_AGE_DAYS|GHCR_CLEANUP_BUSY_WORKFLOWS)' \
+        <<<"$RUN_BODIES" || true)" ""
+  check "(w) NOW_EPOCH (the tests' clock override) is never set" "$(grep -E 'NOW_EPOCH' <<<"$WF_BODY" || true)" ""
+  UPLOAD_STEP=$(block '^ +- name: Upload plan[[:space:]]*$')
+  if grep -qE '^ +if: always\(\)[[:space:]]*$' <<<"$UPLOAD_STEP"; then
+    pass_case "(w) plan uploaded with if: always() (also after a failed or cancelled cleanup)"
+  else fail_case "(w) plan uploaded with if: always() (step: $(norm <<<"$UPLOAD_STEP" | tr '\n' '|'))"; fi
+  if grep -qxF "path: \${{ runner.temp }}/ghcr-cleanup-plan.json" <<<"$(norm <<<"$UPLOAD_STEP")"; then
+    pass_case "(w) the uploaded path is the plan the script writes (PLAN)"
+  else fail_case "(w) the uploaded path is the plan the script writes (PLAN)"; fi
   # shellcheck disable=SC2016  # a literal ${{ is what must not appear in run: scripts
   check "(w) no \${{ }} expression inside run: scripts (inputs go through env)" \
     "$(grep -F '${{' <<<"$RUN_BODIES" || true)" ""
