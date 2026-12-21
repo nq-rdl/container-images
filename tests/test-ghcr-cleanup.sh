@@ -54,6 +54,8 @@
 # (exit 0): 12 checks failed. Verify now lists and resolves the tags again.
 # (l6) was added red: after multi-ubi9 failed its verify, single and single-ubi9 were still
 # applied (302 and 202 deleted); 6 checks failed.
+# (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
+# pins of whatever branch it was started from) and APPLY did not look at github.ref.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -1127,6 +1129,26 @@ else
   else
     fail_case "(w) one pre-flight step runs the hermetic test, before the one cleanup step (pre-flight: ${pre[*]:-none}, cleanup: ${purge[*]:-none} of ${#STEP[@]} steps)"
   fi
+  # The repo pins are read from the DEFAULT branch whatever ref a manual run starts from: a
+  # stale branch may lack a pin that only the default branch has, and the version it pins
+  # would look unpinned. (A schedule runs on the default branch, where the payload may lack
+  # repository.default_branch; ref: '' then checks out the event's ref, the default branch.)
+  co=()
+  for i in "${!STEP[@]}"; do
+    if grep -qE '^uses:[[:space:]]*actions/checkout@' <<<"${STEP[i]}"; then co+=("$i"); fi
+  done
+  if [ "${#co[@]}" -eq 1 ] && [ "${#pre[@]}" -eq 1 ] && [ "${co[0]}" -lt "${pre[0]}" ]; then
+    pass_case "(w) one checkout step, before the pre-flight"
+    CO_WITH=$(block '^with:' "${STEP[${co[0]}]}" | tail -n +2 | norm)
+    for l in "ref: \${{ github.event.repository.default_branch }}" "persist-credentials: false"; do
+      if grep -qxF -- "$l" <<<"$CO_WITH"; then pass_case "(w) checkout with: ${l}"
+      else fail_case "(w) checkout with: ${l} (with: $(tr '\n' '|' <<<"$CO_WITH"))"; fi
+    done
+    check "(w) the checkout step has no if: or continue-on-error:" \
+      "$(tr ' ' '\n' <<<"$(step_keys "${STEP[${co[0]}]}")" | grep -xE 'if|continue-on-error' || true)" ""
+  else
+    fail_case "(w) one checkout step, before the pre-flight (checkouts: ${co[*]:-none})"
+  fi
   check "(w) no defaults: (a default shell would apply to the pre-flight too)" \
     "$(grep -E '^[[:space:]]*defaults[[:space:]]*:' <<<"$WF_BODY" || true)" ""
   # The cleanup step's safety values are pinned as exact lines (whitespace-normalised): a
@@ -1140,8 +1162,11 @@ else
     if grep -qxF -- "$2" <<<"$PURGE_ENV"; then pass_case "(w) $1"
     else fail_case "(w) $1 (no exact env line '$2'; env: $(tr '\n' '|' <<<"$PURGE_ENV"))"; fi
   }
-  w_env "APPLY is vars.GHCR_CLEANUP_APPLY == 'true' AND (schedule OR inputs.apply)" \
-    "APPLY: \${{ vars.GHCR_CLEANUP_APPLY == 'true' && (github.event_name == 'schedule' || inputs.apply == true) }}"
+  # A manual apply also needs the run to be on the default branch (a schedule always is): the
+  # pins that keep versions are the default branch's, and an apply started from another ref
+  # must not run with anything else.
+  w_env "APPLY is vars.GHCR_CLEANUP_APPLY == 'true' AND (schedule OR (inputs.apply AND ref is the default branch))" \
+    "APPLY: \${{ vars.GHCR_CLEANUP_APPLY == 'true' && (github.event_name == 'schedule' || (inputs.apply == true && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}"
   w_env "busy guard on: GHCR_CLEANUP_BUSY_WORKFLOWS: build.yml" "GHCR_CLEANUP_BUSY_WORKFLOWS: build.yml"
   w_env "scheduled runs use min-age 30 days" "MIN_AGE_DAYS: \${{ inputs.min_age_days || '30' }}"
   w_env "plan written under runner.temp" "PLAN: \${{ runner.temp }}/ghcr-cleanup-plan.json"

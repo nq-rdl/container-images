@@ -155,7 +155,8 @@ the following reaches it:
 - every tag in the registry (not only the tags in `image.yaml`), and every
   version the Packages API shows as tagged;
 - every `ghcr.io/nq-rdl/<package>[:tag]@sha256:…` digest pinned in
-  `images/*/Containerfile` or `docker-bake.hcl` (the chained-image pins);
+  `images/*/Containerfile` or `docker-bake.hcl` (the chained-image pins) on the
+  default branch, whatever branch a manual run is started from;
 - every untagged version created or updated in the last 30 days
   (`min_age_days`), and every version whose creation or update time cannot be
   read;
@@ -221,8 +222,9 @@ After that a cleanup may delete it.
    pins and its children.
 3. Set the repository variable `GHCR_CLEANUP_APPLY` to `true` (**Settings** →
    **Secrets and variables** → **Actions** → **Variables**). Then run the
-   workflow with `apply` ticked and `package` set to one package, e.g.
-   `bun-ubi9`.
+   workflow from the default branch (`main`) with `apply` ticked and
+   `package` set to one package, e.g. `bun-ubi9`. A manual run started from
+   any other branch or tag only reports, even with `apply` ticked.
 4. Check that the run's post-delete verify passed, then pull on both
    architectures:
 

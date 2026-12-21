@@ -7,9 +7,10 @@ name: GHCR Cleanup
 # attestation and referrer), and selects the rest. Any doubt aborts that package.
 #
 # REPORT-ONLY unless both: the repository variable GHCR_CLEANUP_APPLY is 'true', AND the run is
-# the weekly schedule or a manual run with `apply` ticked. Runbook (dry-run review, enabling,
-# restores): CONTRIBUTING.md, "GHCR retention & cleanup". Every run uploads its plan, with the
-# version ids a restore needs.
+# the weekly schedule or a manual run with `apply` ticked that was started from the default
+# branch. Whatever ref a manual run starts from, the repo pins are read from the default branch.
+# Runbook (dry-run review, enabling, restores): CONTRIBUTING.md, "GHCR retention & cleanup".
+# Every run uploads its plan, with the version ids a restore needs.
 
 on:
   schedule:
@@ -53,8 +54,13 @@ jobs:
       actions: read     # busy guard: list queued / in-progress build.yml runs
       packages: write   # list and delete package versions (the only write scope)
     steps:
+      # The default branch, whatever ref a manual run was started from: a digest pinned only on
+      # the default branch must keep its version, and a stale branch may not have that pin. (A
+      # scheduled run is on the default branch already; if its payload has no repository, ref
+      # is empty and checkout takes the event's ref, which is the default branch.)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       # Pre-flight: the selector and script must pass their hermetic tests before touching GHCR.
@@ -76,7 +82,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_ORG: ${{ github.repository_owner }}
           GHCR_CLEANUP_BUSY_WORKFLOWS: build.yml
-          APPLY: ${{ vars.GHCR_CLEANUP_APPLY == 'true' && (github.event_name == 'schedule' || inputs.apply == true) }}
+          # A manual apply only from the default branch (a schedule always runs there).
+          APPLY: ${{ vars.GHCR_CLEANUP_APPLY == 'true' && (github.event_name == 'schedule' || (inputs.apply == true && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
           PACKAGE: ${{ inputs.package }}
           MIN_AGE_DAYS: ${{ inputs.min_age_days || '30' }}
           PLAN: ${{ runner.temp }}/ghcr-cleanup-plan.json
@@ -86,7 +93,7 @@ jobs:
           if [ -n "$PACKAGE" ]; then args+=(--package "$PACKAGE"); fi
           if [ "$APPLY" = "true" ]; then args+=(--apply); fi
           if [ "$APPLY" != "true" ]; then
-            echo "::notice::Report only. Deleting needs repository variable GHCR_CLEANUP_APPLY=true and the schedule or apply=true."
+            echo "::notice::Report only. Deleting needs repository variable GHCR_CLEANUP_APPLY=true and the schedule, or a manual run with apply=true started from the default branch."
           fi
           bash scripts/ghcr-purge.sh "${args[@]}"
 
