@@ -16,6 +16,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      # Offline checks first: no network, no crane. They run before any download or registry
+      # step so a Releases/GHCR outage cannot hide their result.
+      - name: Assert chained ARG BASE_CONTAINER pins are digest-pinned and match image.yaml base.* (offline)
+        run: bash tests/test-chained-bases-pinned.sh
+
+      - name: Test chained-base pin/metadata check (offline, hermetic)
+        run: bash tests/test-chained-bases-pinned-fixtures.sh
+
       - uses: imjasonh/setup-crane@v0.7
 
       # Authenticate to GHCR so a not-yet-published chained base (a brand-new chain's first PR)
@@ -74,9 +83,6 @@ jobs:
             done < <(grep -iE '^[[:space:]]*FROM[[:space:]]' "$cf")
           done
           exit "$rc"
-
-      - name: Assert chained ARG BASE_CONTAINER pins are digest-pinned (format, offline)
-        run: bash tests/test-chained-bases-pinned.sh
 
       - name: Assert chained ARG BASE_CONTAINER pins resolve and cover declared platforms
         env:

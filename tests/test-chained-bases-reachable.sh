@@ -3,10 +3,11 @@
 # pin: its pinned @sha256 digest resolves in GHCR AND the resolved image index covers
 # the platforms declared in the sibling image.yaml.
 #
-# Why this exists: tests/test-chained-bases-pinned.sh validates only the digest *format*
-# (a placeholder digest passes that regex). This test catches placeholder/stale digests
-# that do not actually exist in the registry — the failure mode a standalone
-# `docker build images/scipy-notebook-ubi9` hits as `manifest unknown`.
+# Why this exists: tests/test-chained-bases-pinned.sh is offline. It validates the digest
+# *format* and that the ARG registry/repo/tag match image.yaml base.*, but a placeholder digest
+# passes both. This test catches placeholder/stale digests that do not actually exist in the
+# registry — the failure mode a standalone `docker build images/scipy-notebook-ubi9` hits as
+# `manifest unknown`.
 #
 # Tooling: crane and jq (both declared in pyproject.toml [tool.pixi.dependencies]; run locally
 # via `pixi run policy-check-chained-bases-reachable`). In CI this script runs in

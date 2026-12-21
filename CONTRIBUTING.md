@@ -43,6 +43,12 @@ as the base, where the base image is another image in this repo (e.g. `jamovi-ub
 so the digest in `ARG BASE_CONTAINER` is only used when building a single image outside of bake
 (e.g. a standalone `docker build`).
 
+A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
+a block mapping: `base.registry` (`ghcr.io`), `base.repository` (`nq-rdl/<parent>`) and
+`base.version` (the ARG tag). `pixi run policy-check-chained-bases` (also run in CI by
+`validate-base-pins.yml`) fails on a missing `@sha256:` digest or any mismatch, so a tag bump
+updates both files in the same PR.
+
 **Bootstrap placeholder.** A brand-new chain ships with an all-zeros digest:
 
 ```
