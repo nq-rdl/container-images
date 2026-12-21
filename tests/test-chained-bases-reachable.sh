@@ -23,6 +23,13 @@
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
 #   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
+#   * platforms line the reader cannot take whole (a continuation,
+#     a block scalar, a multi-line quoted or flow value)             -> FAIL, before any registry call
+#   * a second top-level platforms key or YAML document, or a
+#     top-level line that is not a plain or simply quoted key
+#     (anchored, tagged, explicit, escaped or merge key, ...)        -> FAIL, before any registry call
+#   * a line break YAML reads but awk does not split on (a lone CR,
+#     U+0085, U+2028 or U+2029), anywhere in image.yaml              -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -102,10 +109,10 @@ for cf in images/*/Containerfile; do
   if [ ! -f "$yaml" ]; then
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
-  # Block-sequence `platforms:` items, or linux/amd64 when there is no key (matches the yq step's
-  # `(.platforms // ["linux/amd64"])`). A file the reader does not read exactly as YAML does
-  # (flow list, anchor or tag on the key, indented or multi-document file, ...) fails loudly
-  # instead of silently defaulting to linux/amd64 and under-checking coverage.
+  # Block-sequence `platforms:` items, or linux/amd64 when there is no key (matches
+  # platforms_from_json in the workflows' yq steps). A file the reader does not read exactly as
+  # YAML does (flow list, anchor or tag on the key, indented or multi-document file, ...) fails
+  # loudly instead of silently defaulting to linux/amd64 and under-checking coverage.
   if ! want=$(declared_platforms "$yaml" 2>&1); then
     fail "$cf: ${yaml} ${want}"; continue
   fi

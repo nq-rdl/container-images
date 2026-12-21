@@ -1,9 +1,19 @@
 # shellcheck shell=bash
-# Platform helpers shared by the base-pin checks: tests/test-chained-bases-reachable.sh,
-# scripts/repin-chained-base.sh, the FROM-pin step in .github/workflows/validate-base-pins.yml
-# and .github/workflows/base-drift.yml.
-# The index logic lives in scripts/lib/platforms.jq.
+# Platform helpers (image index and image.yaml) shared by the base-pin checks:
+# tests/test-chained-bases-reachable.sh, scripts/repin-chained-base.sh, the FROM-pin step in
+# .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
+# The jq logic (index_platforms, missing_platforms, canonical_platforms, platforms_from_json)
+# lives in scripts/lib/platforms.jq; declared_platforms is awk, below.
 # Tests: tests/test-platforms-lib.sh.
+#
+# Two image.yaml readers, one per environment. Both read one YAML value as one platform, fail on
+# a value they cannot read that way, and fall back to linux/amd64 only when there is no platforms
+# key (platforms_from_json also for `platforms:` with no value, which declared_platforms refuses):
+#   * platforms_from_json (JSON from `yq -o=json`): the two workflow steps, validate-base-pins.yml
+#     and base-drift.yml's drift step, which install yq v4 and so get a full YAML parser.
+#   * declared_platforms (the file, read with awk): the guard and the repin script (and so the
+#     chained reconcile in base-drift.yml's drift step), which run locally under pixi and on macOS
+#     with no yq. It reads only a layout it follows exactly and refuses the rest.
 #
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
 # only the functions below. index_platforms, missing_platforms and canonical_platforms need
@@ -17,8 +27,9 @@
 #      does not compile), or awk failed for declared_platforms. The reason ("cannot be
 #      checked: ...", with jq's own error text) is on stderr. Callers that act on a data verdict
 #      (base-drift skips the image) must fail on 2.
-# On failure the reason is worded to follow the image reference (the file path for
-# declared_platforms), so `x=$(index_platforms <<<"$mf" 2>&1)` gives the platforms or the reason.
+# On failure the reason is worded to follow the image reference (the image.yaml path for
+# declared_platforms and platforms_from_json), so `x=$(index_platforms <<<"$mf" 2>&1)` gives the
+# platforms or the reason.
 #
 #   index_platforms
 #       Reads one manifest (crane manifest output) on stdin. On success prints the runnable
@@ -51,18 +62,31 @@
 #   canonical_platforms <want>...
 #       Validates wanted platforms without an index: prints each in canonical form, one per line
 #       and once, in the given order. Status 1 on a malformed one, as missing_platforms. Lets a
-#       caller reject a bad image.yaml platform (declared_platforms output) before any registry
-#       call (the guard does, so its bootstrap skip cannot hide one).
+#       caller reject a bad image.yaml platform (declared_platforms or platforms_from_json output)
+#       before any registry call (the guard does, so its bootstrap skip cannot hide one).
+#
+#   platforms_from_json
+#       Reads one image.yaml on stdin as JSON, as `yq -o=json '.' image.yaml` (yq v4) prints it, and
+#       prints its platforms one per line, each exactly as written: the .platforms list, or
+#       linux/amd64 when the document or .platforms is null. One YAML value is one platform: status
+#       1 when the input is not a single JSON document ("is not a single YAML document"), the
+#       document is not a mapping, .platforms is not a list or is an empty one ("has an invalid
+#       platforms value: ..."), or an item is not a string, is empty or contains a line feed or
+#       carriage return ("has an invalid platforms item at platforms[N]: ..."), so a multi-line
+#       value cannot be read as several platforms. The reason is worded to follow the image.yaml
+#       path. The values are not otherwise validated: pass them to canonical_platforms or
+#       missing_platforms, which judge them as written. Used by the workflows (see above).
 #
 #   declared_platforms <image.yaml>
 #       Prints the platforms image.yaml declares, one per line, in file order, or linux/amd64 when
-#       the file has no top-level platforms key: what the workflows read with yq,
-#       `(.platforms // ["linux/amd64"])[]`. It reads only a layout it fully understands, so it
-#       either reads what YAML reads or fails (status 1); a file it cannot follow never falls
-#       back to the default. Its item pattern (below) keeps the read exact; it does not check
-#       that an item is a well-formed os/arch[/variant] (that needs jq): `- linux` is printed as
-#       is, so a caller passes the output through canonical_platforms or missing_platforms, which
-#       reject a malformed one. The layout (CRLF line ends and a UTF-8 BOM are fine):
+#       the file has no top-level platforms key: what the workflows read with yq and
+#       platforms_from_json. It reads only a layout it fully understands, so it either reads what
+#       YAML reads or fails (status 1); a file it cannot follow never falls back to the default.
+#       Its item pattern (below) keeps the read exact; it does not check that an item is a
+#       well-formed os/arch[/variant] (that needs jq): `- linux` is printed as is, so a caller
+#       passes the output through canonical_platforms or missing_platforms, which reject a
+#       malformed one. Used by the guard and the repin script (see above). The layout (CRLF line
+#       ends and a UTF-8 BOM are fine):
 #         * a block mapping at column 0, optionally after one `---` line: every non-blank,
 #           non-comment column-0 line is a key followed by optional spaces and a colon, the key a
 #           plain [A-Za-z_][A-Za-z0-9_.-]* name or that name in matching ' or " quotes (no
@@ -131,6 +155,18 @@ index_platforms() {
       | if length == 1 then .[0]
         else error("is not a non-empty image index (not a single JSON document)") end
       | index_platforms | join(" ") | ("ok", .)
+    ) catch ("error " + tostring)'
+}
+
+platforms_from_json() {
+  # Read as text and parsed inside the program, as in index_platforms: a non-JSON input or a
+  # second document (a multi-document image.yaml) is a data error (status 1), not a jq failure.
+  _platforms_jq --raw-input --slurp '
+    include "platforms";
+    try (
+      [fromjson?]
+      | if length == 1 then .[0] else error("is not a single YAML document") end
+      | platforms_from_json | ("ok", .[])
     ) catch ("error " + tostring)'
 }
 

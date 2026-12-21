@@ -12,8 +12,9 @@
 #     calls.log, then replays <key>.out to stdout, <key>.err to stderr and exits with <key>.rc,
 #     where <key> is "<subcommand>_<ref>" with '/', ':' and '@' replaced by '_'. A call with no
 #     fixture exits 99 and any other shape exits 98, so an unexpected registry call fails loudly.
-#   * Stub yq: answers only the step's own query, `yq -r '(.platforms // ["linux/amd64"])[]' <f>`,
-#     with PyYAML (same semantics for these fixtures); any other query exits 97.
+#   * Stub yq: answers only the step's own query, `yq -o=json '.' <f>`, with PyYAML: each YAML
+#     document as JSON, one after another, as yq v4 prints them (the same values for these
+#     fixtures); any other query exits 97. The step hands that JSON to platforms_from_json.
 #   * Curated PATH: stub crane + yq, the caller's jq, and bash, grep, sed, awk, tail, dirname,
 #     mktemp, rm, cat, tr and perl resolved from /usr/bin:/bin first. A real crane (pixi's or
 #     setup-crane's) is never visible. On macOS that is bash 3.2 with BSD tools, so the step and
@@ -61,6 +62,7 @@ trap 'rm -rf "$SANDBOX"' EXIT
 # holds only files written here). -E ignores PYTHON* variables; not -I, which would also hide a
 # `pip install --user` PyYAML (how CI installs it).
 cat > "$SANDBOX/wf.py" <<'PYEOF'
+import json
 import sys
 try:
     import yaml
@@ -69,14 +71,11 @@ except ImportError:
 
 mode, path = sys.argv[1], sys.argv[2]
 if mode == "yq":
-    # yq -r '(.platforms // ["linux/amd64"])[]' <path>: null/false -> the default list.
+    # yq -o=json '.' <path>: each document as pretty-printed JSON (an empty file is one null).
     with open(path) as f:
-        doc = yaml.safe_load(f)
-    plats = doc.get("platforms") if isinstance(doc, dict) else None
-    if plats is None or plats is False:
-        plats = ["linux/amd64"]
-    for p in plats:
-        print(p)
+        docs = list(yaml.safe_load_all(f)) or [None]
+    for doc in docs:
+        print(json.dumps(doc, indent=2))
     sys.exit(0)
 
 with open(path) as f:
@@ -143,9 +142,8 @@ exit "$(cat "$CRANE_STUB_DIR/$key.rc")"
 STUBEOF
 cat > "$STUBBIN/yq" <<'STUBEOF'
 #!/usr/bin/env bash
-# Stub yq (tests/test-base-drift-step.sh): only the drift step's platforms query.
-# shellcheck disable=SC2016  # a literal yq expression, not a shell expansion
-if [ "$#" -ne 3 ] || [ "$1" != -r ] || [ "$2" != '(.platforms // ["linux/amd64"])[]' ]; then
+# Stub yq (tests/test-base-drift-step.sh): only the drift step's image.yaml query.
+if [ "$#" -ne 3 ] || [ "$1" != -o=json ] || [ "$2" != . ]; then
   echo "stub yq: unsupported call: yq $*" >&2; exit 97
 fi
 exec "$YQ_STUB_PYTHON" -E "$YQ_STUB_PY" yq "$3"

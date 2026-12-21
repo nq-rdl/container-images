@@ -104,16 +104,25 @@ jobs:
       - name: Assert each pinned base is an index covering declared platforms
         run: |
           set -euo pipefail
+          # platforms_from_json: the yq-JSON image.yaml reader shared with base-drift.yml (the
+          # guard and the repin script read image.yaml with the awk declared_platforms instead).
           # index_platforms / missing_platforms: the platform extraction and variant-aware
           # comparison shared with tests/test-chained-bases-reachable.sh and base-drift.yml.
+          # This step runs only here, under the runner's bash 5, so mapfile is fine (the
+          # portability check in tests/test-platforms-lib.sh covers base-drift.yml's drift step,
+          # which tests/test-base-drift-step.sh runs under the system bash).
           source scripts/lib/platforms.sh
           rc=0
           for cf in images/*/Containerfile; do
             dir=$(dirname "$cf")
             yaml="${dir}/image.yaml"
             if [ ! -f "$yaml" ]; then echo "FAIL: ${dir}: missing image.yaml"; rc=1; continue; fi
-            mapfile -t WANT < <(yq -r '(.platforms // ["linux/amd64"])[]' "$yaml")
-            [ "${#WANT[@]}" -gt 0 ] || { echo "FAIL: ${yaml}: no platforms"; rc=1; continue; }
+            # One YAML value is one platform: platforms_from_json takes yq's JSON for the whole
+            # file and refuses a platforms value that is not a non-empty list of one-line strings
+            # (yq -r '.platforms[]' printed each line of a multi-line value as its own platform).
+            if ! doc=$(yq -o=json '.' "$yaml"); then echo "FAIL: ${yaml}: yq cannot read it"; rc=1; continue; fi
+            if ! wants=$(platforms_from_json <<<"$doc" 2>&1); then echo "FAIL: ${yaml} ${wants}"; rc=1; continue; fi
+            mapfile -t WANT <<<"$wants"
             while IFS= read -r line; do
               spec=$(echo "$line" | sed -E 's/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+//; s/--platform=[^[:space:]]+[[:space:]]+//; s/[[:space:]]+[Aa][Ss][[:space:]]+.*$//' | awk '{print $1}')
               case "$spec" in *"@sha256:"*) ;; *) continue ;; esac

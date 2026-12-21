@@ -32,6 +32,26 @@
 #                                                              (w1), (w2), (w3)
 #   M5 `if ! bad=$(canonical_platforms ...)` -> `if false` (early image.yaml platform check)
 #                                                           -> (r5), (s1), (t1), (t2), (t3), (u7)
+#   M6 a declared_platforms refusal falls back to linux/amd64 (`want=$(...) || want=linux/amd64`)
+#       -> (l2), (u1)-(u6), (u8)-(u16), (w4), (w5), (y1)-(y13), (z2)-(z4), (z8)-(z15), (z17)-(z19),
+#          (z24)-(z35)
+#   M7 a declared_platforms refusal ignored (its reason becomes the wanted platform, which
+#      canonical_platforms refuses without naming the line)  -> the cases of M6 but (l2)
+# The (y) and (z) cases came with #122's read_platforms, mutated there as M6-M24; the merge of
+# #122's round-3 fixes (18f3e53) dropped that reader for declared_platforms. These copies of
+# scripts/lib/platforms.sh (in the temp tree below, scripts/lib a mutated copy, not a symlink)
+# each turn the named cases red:
+#   D1 no second-platforms-key refusal                      -> (z2), (z3)
+#   D2 a `---` accepted after content                       -> (z4)
+#   D3 an indented first line accepted                      -> (w5), (z13)
+#   D4 quoted keys not read as keys                         -> (w1), (w2), (z5), (z6)
+#   D5 no space allowed before a key's colon                -> (w3), (z7)
+#   D6 a BOM not stripped from line 1                       -> (z16)
+#   D7 a value after the platforms key ignored              -> (w4), (z18), (z19)
+#   D8 comment lines not skipped                            -> (v1), (z1), (z20)
+#   D9 a non-item line in the block skipped, not refused    -> (y1), (y2), (y11), (y12)
+#   D10 no indentation check on items                       -> (y10)
+#   D11 no line-break check (lone CR, U+0085, U+2028, U+2029) -> (u6), (w5), (z24)-(z35)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
@@ -56,7 +76,8 @@
 # (u4) to (u7) an image.yaml value outside containerd's platform specifier alphabet ('$', U+00A0,
 # U+0085, an os with '.') with the parent tag unpublished got the bootstrap SKIP, and (r11) an
 # index entry whose os has a U+00A0 PASSED, until component_problem checked that alphabet; they
-# FAILED first.
+# FAILED first. (u6) now fails earlier, in the image.yaml reader, which refuses the line: YAML ends
+# a line at U+0085.
 # (u8) to (u16) and (v1) FAILED against the read_platforms that deleted every double quote and
 # whitespace character and dropped empty items: "linux/amd 64", a tab inside, a '#' glued to the
 # value and an unmatched quote read as valid platforms (bootstrap SKIP), and "", a bare '-' and a
@@ -79,6 +100,36 @@
 # break, a multi-line quoted value): against the reader that only knew more key spellings the guard
 # PASSED all seven against an index lacking a platform yq reads: 86 passed, 28 failed.
 # (w1) to (w5) are named (t1) to (t5), then (u1) to (u5), in this branch's earlier commit messages.
+#
+# (y1) to (y13) FAILED against the read_platforms that judged only what it saw on each item's own
+# line: (y1) and (y2) a continuation line, (y10) a more-indented '- ' line and (y12)
+# '-linux/amd64' PASSED (registry called; YAML's folded value was never checked), and the rest
+# failed without naming the line: (y11) as "has a 'platforms:' key but none parsed", the others on
+# the item's first line ('invalid wanted platform "|-"', '"\"linux/arm64"', ...). (z1), comment
+# and blank lines in the block, passed before and after.
+#
+# (z2) to (z16) PASSED, registry called, against the reader that knew only plain `platforms:`
+# lines and ignored every other top-level line: (z2) checked the first key's linux/amd64, (z3) and
+# (z4) both keys' platforms, where yq reads only the last key (or each document); (z5)-(z14) and
+# (z16) checked the default linux/amd64 where yq reads linux/arm64; (z15) checked linux/arm64 from
+# a file yq cannot read. (z17)-(z19) already FAILED as "none parsed", and the controls (z20)-(z23)
+# passed, before and after.
+#
+# (z24) to (z35) PASSED, registry called, against the reader that split lines only at LF, as awk
+# does: a platforms key after a lone CR, U+0085, U+2028 or U+2029 (after a key, a comment or an
+# item's comment) shared an awk line with the text before it, so the guard checked the default
+# linux/amd64, or the first key's, where yq and PyYAML read linux/arm64. (u6) already failed, later
+# (as an invalid wanted platform), and (v2) CRLF passed, before and after.
+#
+# Since the merge of #122's round-3 fixes into this branch, (y), (z) and (u6) run against the
+# guard's declared_platforms instead of read_platforms. Every FAIL case still FAILs, strict or not,
+# before any registry call, naming the line, in declared_platforms' words ("has a 'platforms:'
+# item this reader cannot parse (line N: ...)", "uses an unsupported image.yaml layout (line N:
+# ...): ...", "has more than one top-level 'platforms:' key (lines 2 and 4)"); for (y6), (y7) and
+# (y13) the line named is the one that opens the item, not its continuation. (z5)-(z7) and (z16),
+# a quoted key, a space before the colon and a BOM before the key, are read as yq 4.44.6 and PyYAML
+# read them (linux/arm64), so they moved to the read-as-yq table, against an index with only
+# linux/arm64. (u6) keeps its row in the (u) table; #122's separate (u6) case was dropped.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -778,6 +829,182 @@ multi-line quoted value over a platforms: line|linux/arm64 unknown/unknown|name:
 escaped quote in a [ ] list item|linux/arm64 unknown/unknown|build:\n  k: ["a\\"]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 2:   k: \["a\\"\]\)
 unclosed single-quoted [ ] list item|linux/arm64 unknown/unknown|build:\n  k: ['b', ']\nplatforms:\n  - linux/arm64\nz: q']\n|line 2:   k: \['b', '\]\)
 [ ] list as a nested key|linux/arm64 unknown/unknown|build:\n  [a]: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   \[a\]: "x\)
+TABLE
+
+echo ""
+echo "=== (y) a platforms line the reader cannot take whole -> FAIL naming the line, no registry call ==="
+# YAML folds a more-indented line into the item above ('- linux/amd64' then '    linux/arm64' is
+# the one value "linux/amd64 linux/arm64"), and a block scalar, a multi-line quoted value or a
+# flow collection is not a one-line platform either. #122's read_platforms used to validate what
+# it saw on the item's own line and skip the rest. The parent is published and its index has every
+# platform named, so a reader that drops or splits a line PASSes; a reader that takes it whole must
+# FAIL before any registry call, naming the line. declared_platforms refuses the item at the first
+# line it cannot read as a whole one-line item (for a multi-line quoted or mapping item, the line
+# that opens it).
+# <label>~<platforms block, after 'name: test\nplatforms:\n'; printf %b>~<the line, as the reason
+# "images/child/image.yaml has a 'platforms:' item this reader cannot parse (...)" shows it>
+# ('~': the YAML has '|')
+while IFS='~' read -r label body want; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf 'name: test\nplatforms:\n%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 linux/s390x unknown/unknown
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: the line is named" \
+      "FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' item this reader cannot parse ($want)"
+    refute "$label${strict:+, strict}: no PASS" '^PASS: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(y1) folded continuation of a plain value (YAML: "linux/amd64 linux/arm64")~  - linux/amd64\n    linux/arm64\n~line 4:     linux/arm64
+(y2) continuation after a blank line (YAML: one value over two lines)~  - linux/amd64\n\n    linux/arm64\n~line 5:     linux/arm64
+(y3) literal block scalar item over two lines~  - |-\n    linux/amd64\n    linux/arm64\n~line 3:   - |-
+(y4) folded block scalar item with indicators and a comment~  - >2- # one line\n    linux/amd64\n~line 3:   - >2- # one line
+(y5) block scalar item after a valid one~  - linux/amd64\n  - |\n    linux/arm64\n~line 4:   - |
+(y6) multi-line double-quoted item (YAML: "linux/arm64 linux/s390x")~  - linux/amd64\n  - "linux/arm64\n    linux/s390x"\n~line 4:   - "linux/arm64
+(y7) multi-line single-quoted item (YAML: "linux/amd64 linux/arm64")~  - 'linux/amd64\n    linux/arm64'\n~line 3:   - 'linux/amd64
+(y8) flow sequence item~  - [linux/amd64, linux/arm64]\n~line 3:   - [linux/amd64, linux/arm64]
+(y9) flow mapping item~  - {os: linux, architecture: amd64}\n~line 3:   - {os: linux, architecture: amd64}
+(y10) more-indented '- ' line (YAML: "linux/amd64 - linux/arm64")~  - linux/amd64\n    - linux/arm64\n~line 4:     - linux/arm64
+(y11) nested mapping instead of items~  linux: amd64\n~line 3:   linux: amd64
+(y12) '-linux/amd64' without a space (YAML: the string "-linux/amd64")~  -linux/amd64\n~line 3:   -linux/amd64
+(y13) block mapping item over two lines~  - os: linux\n    architecture: amd64\n~line 3:   - os: linux
+TABLE
+
+echo ""
+echo "=== (z) comment and blank lines inside the platforms block are not items -> PASS ==="
+reset_case
+make_cf child "$R:1.0@$DG"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+printf 'name: test\nplatforms:\n  # amd64 first\n\n  - linux/amd64   # x86\n    \n# a column-0 comment\n  - linux/arm64\n      # a deeper comment\nother: x\n' \
+  > "$REPO/images/child/image.yaml"
+run_guard strict
+expect "(z1) comment lines (any indentation) and blank lines between items: PASS" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64$"
+
+echo ""
+echo "=== (z) a second platforms key or document, or a top-level line that is not a key -> FAIL naming the line, no registry call ==="
+# yq (and so build.yml) reads the last of two platforms keys, and reads an anchored, tagged,
+# explicit, escaped or merged platforms key, or an indented or flow top-level mapping, like a plain
+# one. #122's read_platforms saw only the first plain `platforms:` line, so the guard checked
+# linux/amd64 (the first list, or the default) while the build built linux/arm64. The parent's
+# index has every platform named, so a reader that takes the first key or defaults PASSes; it must
+# FAIL instead. (z5)-(z7) and (z16), a quoted key, a space before the colon and a BOM, are not
+# here: declared_platforms reads them as yq does (the read-as-yq table below).
+# <label>~<image.yaml; printf %b>~<the reason after "images/child/image.yaml ">
+while IFS='~' read -r label body want; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: the line is named" \
+      "FAIL: images/child/Containerfile: images/child/image.yaml $want"
+    refute "$label${strict:+, strict}: no PASS" '^PASS: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(z2) a second key with a flow list (yq: the last, linux/arm64)~name: test\nplatforms:\n  - linux/amd64\nplatforms: [linux/arm64]\n~has more than one top-level 'platforms:' key (lines 2 and 4)
+(z3) a second key with a block list (yq: the last, linux/arm64)~name: test\nplatforms:\n  - linux/amd64\nplatforms:\n  - linux/arm64\n~has more than one top-level 'platforms:' key (lines 2 and 4)
+(z4) a second YAML document with its own platforms key~name: test\nplatforms:\n  - linux/amd64\n---\nplatforms:\n  - linux/arm64\n~uses an unsupported image.yaml layout (line 4: ---): --- may only start the file (one YAML document)
+(z8) an anchor before the key~name: test\n&a platforms:\n  - linux/arm64\n~uses an unsupported image.yaml layout (line 2: &a platforms:): a top-level line must be a plain or simply quoted key and a colon
+(z9) a tag before the key~name: test\n!!str platforms:\n  - linux/arm64\n~uses an unsupported image.yaml layout (line 2: !!str platforms:): a top-level line must be a plain or simply quoted key and a colon
+(z10) an explicit '? ' key~name: test\n? platforms\n: [linux/arm64]\n~uses an unsupported image.yaml layout (line 2: ? platforms): a top-level line must be a plain or simply quoted key and a colon
+(z11) an escape in a double-quoted key (YAML: "platforms")~name: test\n"pl\\x61tforms": [linux/arm64]\n~uses an unsupported image.yaml layout (line 2: "pl\x61tforms": [linux/arm64]): a top-level line must be a plain or simply quoted key and a colon
+(z12) a merge key that brings in a platforms key~name: test\nd: &d\n  platforms: [linux/arm64]\n<<: *d\n~uses an unsupported image.yaml layout (line 4: <<: *d): a top-level line must be a plain or simply quoted key and a colon
+(z13) the whole top-level mapping indented~  name: test\n  platforms:\n    - linux/arm64\n~uses an unsupported image.yaml layout (line 1:   name: test): the top-level mapping must start at column 0
+(z14) a top-level flow mapping~{name: test, platforms: [linux/arm64]}\n~uses an unsupported image.yaml layout (line 1: {name: test, platforms: [linux/arm64]}): a top-level line must be a plain or simply quoted key and a colon
+(z15) '#' straight after the colon (YAML: no key; yq cannot read the file)~name: test\nplatforms:#c\n  - linux/arm64\n~uses an unsupported image.yaml layout (line 2: platforms:#c): a top-level line must be a plain or simply quoted key and a colon
+TABLE
+
+echo ""
+echo "=== (z) a value on the platforms: line -> FAIL as none parsed, no registry call ==="
+# The reader takes items only from a block under a bare `platforms:`; with anything but a comment
+# after the colon it parses none, and the guard already failed the image on that.
+while IFS='~' read -r label body; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+  run_guard strict
+  expect "$label: FAIL, exit 1" 1 \
+    "^FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' key but none parsed"
+  no_calls "$label: no registry call"
+done <<'TABLE'
+(z17) a flow list on the key line~name: test\nplatforms: [linux/arm64]\n
+(z18) a tag after the key~name: test\nplatforms: !!seq\n  - linux/arm64\n
+(z19) an anchor after the key~name: test\nplatforms: &p\n  - linux/arm64\n
+TABLE
+
+echo ""
+echo "=== (z) what is not a second or non-plain top-level platforms key -> read as yq reads it ==="
+# yq 4.44.6 and PyYAML agree on each: no top-level platforms key in (z20) and (z22), so the default
+# linux/amd64; the one key's linux/arm64 in the others. #122's read_platforms refused (z5)-(z7) and
+# (z16), a quoted key, a space before the colon and a BOM before the key, as keys it could not read;
+# declared_platforms reads them as yq does (tests/test-platforms-lib.sh pins each, and (w1)-(w3)
+# check them against an index that lacks the declared linux/arm64). The index has only what yq
+# reads, so a reader that takes a decoy's platform, the default where there is a key, or refuses
+# the file, FAILs.
+# <label>~<image.yaml; printf %b>~<the one platform yq reads, and the index has>
+while IFS='~' read -r label body plat; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" "$plat" unknown/unknown
+  run_guard strict
+  expect "$label: PASS" 0 "^PASS: images/child/Containerfile: $R@$DG resolves and covers $plat$"
+done <<'TABLE'
+(z5) a double-quoted key~name: test\n"platforms":\n  - linux/arm64\n~linux/arm64
+(z6) a single-quoted key~name: test\n'platforms':\n  - linux/arm64\n~linux/arm64
+(z7) a space before the colon~name: test\nplatforms :\n  - linux/arm64\n~linux/arm64
+(z16) a UTF-8 byte order mark before the key~\0357\0273\0277platforms:\n  - linux/arm64\n~linux/arm64
+(z20) a commented-out key~name: test\n# platforms:\n#   - linux/arm64\n~linux/amd64
+(z21) keys and a value that only contain the word, around the key~name: test\nplatforms_note: x\nplatforms:\n  - linux/arm64\nx_platforms: [linux/s390x]\ndescription: "platforms: [linux/s390x]"\n~linux/arm64
+(z22) a platforms key nested under another key (YAML: base.platforms)~name: test\nbase:\n  platforms:\n    - linux/arm64\n~linux/amd64
+(z23) a '---' document start before the mapping~---\nname: test\nplatforms:\n  - linux/arm64\n~linux/arm64
+TABLE
+
+echo ""
+echo "=== (z) a line break YAML reads but awk does not split on -> FAIL naming the line, no registry call ==="
+# yq's go-yaml and PyYAML also end a line at a lone CR, U+0085 (NEL), U+2028 (LS) and U+2029 (PS);
+# awk and grep split only at LF. A platforms key after such a break shared an awk line with the
+# key or comment before it, so the reader saw no platforms key (and checked the default
+# linux/amd64) or only the first one, while yq reads linux/arm64. The parent's index has every
+# platform named, so a reader that misses the key PASSes; it must FAIL instead, naming the line,
+# with a CR shown as \r (declared_platforms shows U+0085, U+2028 and U+2029 as they are).
+# <label>~<image.yaml; printf %b: \r is a CR, \0302\0205 U+0085, \0342\0200\0250 U+2028 and
+# \0342\0200\0251 U+2029 in UTF-8>~<the line as the reason shows it; printf %b, so \\r is the
+# two characters \r>
+while IFS='~' read -r label body want; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: the line is named" \
+      "FAIL: images/child/Containerfile: images/child/image.yaml uses an unsupported image.yaml layout ($(printf '%b' "$want")): YAML reads its CR, NEL, LS or PS character as a line break"
+    refute "$label${strict:+, strict}: no PASS" '^PASS: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(z24) a lone CR before a flow platforms key~name: test\rplatforms: [linux/arm64]\n~line 1: name: test\\rplatforms: [linux/arm64]
+(z25) lone CRs before a block platforms key and its item~name: test\rplatforms:\r  - linux/arm64\n~line 1: name: test\\rplatforms:\\r  - linux/arm64
+(z26) U+0085 (NEL) before the key~name: test\0302\0205platforms: [linux/arm64]\n~line 1: name: test\0302\0205platforms: [linux/arm64]
+(z27) U+2028 (LS) before the key~name: test\0342\0200\0250platforms: [linux/arm64]\n~line 1: name: test\0342\0200\0250platforms: [linux/arm64]
+(z28) U+2029 (PS) before the key~name: test\0342\0200\0251platforms: [linux/arm64]\n~line 1: name: test\0342\0200\0251platforms: [linux/arm64]
+(z29) a lone CR after a comment on a key line~name: test # c\rplatforms: [linux/arm64]\n~line 1: name: test # c\\rplatforms: [linux/arm64]
+(z30) U+0085 after a comment on a key line~name: test # c\0302\0205platforms: [linux/arm64]\n~line 1: name: test # c\0302\0205platforms: [linux/arm64]
+(z31) a lone CR inside a comment-only line~name: test\n# c\rplatforms: [linux/arm64]\n~line 2: # c\\rplatforms: [linux/arm64]
+(z32) U+2028 inside a comment line in the block~name: test\nplatforms:\n  - linux/amd64\n  # c\0342\0200\0250platforms: [linux/arm64]\n~line 4:   # c\0342\0200\0250platforms: [linux/arm64]
+(z33) a second key behind a lone CR after the block (yq: the last, linux/arm64)~name: test\nplatforms:\n  - linux/amd64\nx: y\rplatforms: [linux/arm64]\n~line 4: x: y\\rplatforms: [linux/arm64]
+(z34) a second key behind U+0085 in an item's comment~name: test\nplatforms:\n  - linux/amd64 #\0302\0205platforms: [linux/arm64]\n~line 3:   - linux/amd64 #\0302\0205platforms: [linux/arm64]
+(z35) a second key behind a lone CR in an item's comment~name: test\nplatforms:\n  - linux/amd64 #\rplatforms: [linux/arm64]\n~line 3:   - linux/amd64 #\\rplatforms: [linux/arm64]
 TABLE
 
 # ---------------------------------------------------------------------------

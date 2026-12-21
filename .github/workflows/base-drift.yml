@@ -66,23 +66,29 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
-          # index_platforms / missing_platforms: the platform extraction and variant-aware
-          # comparison shared with validate-base-pins.yml and tests/test-chained-bases-reachable.sh.
+          # platforms_from_json: the yq-JSON image.yaml reader shared with validate-base-pins.yml
+          # (the chained reconcile below runs scripts/repin-chained-base.sh, which reads image.yaml
+          # with the awk declared_platforms, as the guard does). index_platforms /
+          # missing_platforms: the platform extraction and variant-aware comparison shared with
+          # validate-base-pins.yml, tests/test-chained-bases-reachable.sh and the repin script.
           source scripts/lib/platforms.sh
           cf="images/${IMAGE}/Containerfile"
           yaml="images/${IMAGE}/image.yaml"
           changed=0
 
-          # Platforms this image must support (default linux/amd64). No silent fallback:
-          # a missing yq or empty platform list is a hard error, not amd64-only.
+          # Platforms this image must support (default linux/amd64). No silent fallback: a yq
+          # failure, or a platforms value that is not a non-empty list of one-line strings, is a
+          # hard error, not amd64-only. One YAML value is one platform: platforms_from_json takes
+          # yq's JSON for the whole file (yq -r '.platforms[]' printed each line of a multi-line
+          # value as its own platform).
           [ -f "$yaml" ] || { echo "::error::${yaml} not found; cannot determine platforms"; exit 1; }
+          doc=$(yq -o=json '.' "$yaml") || { echo "::error::yq cannot read ${yaml}"; exit 1; }
+          if ! wants=$(platforms_from_json <<<"$doc" 2>&1); then echo "::error::${yaml} ${wants}"; exit 1; fi
           # A read loop, not mapfile: tests/test-base-drift-step.sh runs this step under the
-          # system bash, which is 3.2 (no mapfile) on macOS.
+          # system bash, which is 3.2 (no mapfile) on macOS. It reads the checked output above,
+          # never a process substitution, whose failure the step would not see.
           WANT=()
-          while IFS= read -r p || [ -n "$p" ]; do
-            WANT+=("$p")
-          done < <(yq -r '(.platforms // ["linux/amd64"])[]' "$yaml")
-          [ "${#WANT[@]}" -gt 0 ] || { echo "::error::${yaml} declares no platforms"; exit 1; }
+          while IFS= read -r p; do WANT+=("$p"); done <<<"$wants"
 
           while IFS= read -r line; do
             spec=$(echo "$line" | sed -E 's/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+//; s/--platform=[^[:space:]]+[[:space:]]+//; s/[[:space:]]+[Aa][Ss][[:space:]]+.*$//' | awk '{print $1}')
