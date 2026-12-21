@@ -51,7 +51,7 @@
 #       caller reject a bad image.yaml platform before any registry call (the guard does, so its
 #       bootstrap skip cannot hide one).
 #
-#   declared_platforms
+#   platforms_from_json
 #       Reads one image.yaml on stdin as JSON, as `yq -o=json '.' image.yaml` (yq v4) prints it, and
 #       prints its platforms one per line, each exactly as written: the .platforms list, or
 #       linux/amd64 when the document or .platforms is null. One YAML value is one platform: status
@@ -103,7 +103,7 @@ index_platforms() {
     ) catch ("error " + tostring)'
 }
 
-declared_platforms() {
+platforms_from_json() {
   # Read as text and parsed inside the program, as in index_platforms: a non-JSON input or a
   # second document (a multi-document image.yaml) is a data error (status 1), not a jq failure.
   _platforms_jq --raw-input --slurp '
@@ -111,7 +111,7 @@ declared_platforms() {
     try (
       [fromjson?]
       | if length == 1 then .[0] else error("is not a single YAML document") end
-      | declared_platforms | ("ok", .[])
+      | platforms_from_json | ("ok", .[])
     ) catch ("error " + tostring)'
 }
 

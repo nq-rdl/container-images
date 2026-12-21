@@ -50,7 +50,7 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
-          # declared_platforms / index_platforms / missing_platforms: the image.yaml reading,
+          # platforms_from_json / index_platforms / missing_platforms: the image.yaml reading,
           # platform extraction and variant-aware comparison shared with validate-base-pins.yml
           # and tests/test-chained-bases-reachable.sh.
           source scripts/lib/platforms.sh
@@ -60,12 +60,12 @@ jobs:
 
           # Platforms this image must support (default linux/amd64). No silent fallback: a yq
           # failure, or a platforms value that is not a non-empty list of one-line strings, is a
-          # hard error, not amd64-only. One YAML value is one platform: declared_platforms takes
+          # hard error, not amd64-only. One YAML value is one platform: platforms_from_json takes
           # yq's JSON for the whole file (yq -r '.platforms[]' printed each line of a multi-line
           # value as its own platform).
           [ -f "$yaml" ] || { echo "::error::${yaml} not found; cannot determine platforms"; exit 1; }
           doc=$(yq -o=json '.' "$yaml") || { echo "::error::yq cannot read ${yaml}"; exit 1; }
-          if ! wants=$(declared_platforms <<<"$doc" 2>&1); then echo "::error::${yaml} ${wants}"; exit 1; fi
+          if ! wants=$(platforms_from_json <<<"$doc" 2>&1); then echo "::error::${yaml} ${wants}"; exit 1; fi
           mapfile -t WANT <<<"$wants"
 
           while IFS= read -r line; do

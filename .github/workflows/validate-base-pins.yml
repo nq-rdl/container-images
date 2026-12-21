@@ -96,7 +96,7 @@ jobs:
       - name: Assert each pinned base is an index covering declared platforms
         run: |
           set -euo pipefail
-          # declared_platforms / index_platforms / missing_platforms: the image.yaml reading,
+          # platforms_from_json / index_platforms / missing_platforms: the image.yaml reading,
           # platform extraction and variant-aware comparison shared with
           # tests/test-chained-bases-reachable.sh and base-drift.yml.
           source scripts/lib/platforms.sh
@@ -105,11 +105,11 @@ jobs:
             dir=$(dirname "$cf")
             yaml="${dir}/image.yaml"
             if [ ! -f "$yaml" ]; then echo "FAIL: ${dir}: missing image.yaml"; rc=1; continue; fi
-            # One YAML value is one platform: declared_platforms takes yq's JSON for the whole
+            # One YAML value is one platform: platforms_from_json takes yq's JSON for the whole
             # file and refuses a platforms value that is not a non-empty list of one-line strings
             # (yq -r '.platforms[]' printed each line of a multi-line value as its own platform).
             if ! doc=$(yq -o=json '.' "$yaml"); then echo "FAIL: ${yaml}: yq cannot read it"; rc=1; continue; fi
-            if ! wants=$(declared_platforms <<<"$doc" 2>&1); then echo "FAIL: ${yaml} ${wants}"; rc=1; continue; fi
+            if ! wants=$(platforms_from_json <<<"$doc" 2>&1); then echo "FAIL: ${yaml} ${wants}"; rc=1; continue; fi
             mapfile -t WANT <<<"$wants"
             while IFS= read -r line; do
               spec=$(echo "$line" | sed -E 's/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+//; s/--platform=[^[:space:]]+[[:space:]]+//; s/[[:space:]]+[Aa][Ss][[:space:]]+.*$//' | awk '{print $1}')

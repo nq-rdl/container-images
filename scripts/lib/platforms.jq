@@ -90,7 +90,7 @@ def canonical_platform($side):
       | {os: $p[0], architecture: $p[1], variant: ($p[2] // "")} | canonical
     end;
 
-# declared_platforms: an image.yaml document as `yq -o=json` prints it -> its platforms, each
+# platforms_from_json: an image.yaml document as `yq -o=json` prints it -> its platforms, each
 # exactly as written, in order: .platforms, or ["linux/amd64"] when the document or .platforms is
 # null (no image.yaml content, no platforms key, or `platforms:` with no value), the default every
 # base-pin check uses. One YAML value is one platform: callers pass the values on one per line, so
@@ -100,7 +100,7 @@ def canonical_platform($side):
 # Errors (fail-closed, worded to follow the image.yaml path): a document that is not a mapping,
 # .platforms that is not a list or is an empty one, an item that is not a string, is empty or
 # contains a line feed or carriage return.
-def declared_platforms:
+def platforms_from_json:
   if . == null then ["linux/amd64"]
   elif type != "object" then error("is not a YAML mapping")
   else
