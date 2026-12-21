@@ -182,12 +182,18 @@ deny contains msg if {
 	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, excerpt, name])
 }
 
-# Plaintext http:// URLs. Exempt: loopback hosts, and the values of *_proxy variables (an
+# Plaintext http:// URLs. Exempt: loopback hosts (localhost, 127.x.x.x, 0.0.0.0, [::1]), and
+# the values of *_proxy variables (an
 # HTTP proxy URL is http:// by design; the traffic tunnelled through it is still TLS). Only
 # the proxy value is exempt: an ENV or ARG pair named *_proxy is skipped whole, and in other
 # text each NAME_proxy=value assignment (bare, quoted, after `export` or `env`) is cut out
 # before the URLs are read, so `http_proxy=http://p:3128 curl http://x` still reports http://x.
-_loopback := `(?i)^http://(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?:[:/]|$)`
+# The exemption is by host: optional userinfo up to an @ (http://user@localhost/ connects to
+# localhost), the loopback host, an optional :port of digits, then the end of the authority
+# (/ ? # or the end of the URL, which the URL pattern below cuts at whitespace or a quote).
+# http://localhost:80@example.com/ connects to example.com, and 127.0.0.1.evil.example.com and
+# localhost.evil.example.com are ordinary hosts: none of them is exempt.
+_loopback := `(?i)^http://(?:[^/?#@]*@)?(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?::[0-9]*)?(?:[/?#]|$)`
 
 _http_url := "(?i)http://[^\\s\"'`\\\\|;&()<>]+"
 

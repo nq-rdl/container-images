@@ -341,6 +341,23 @@ RUN kubectl apply -f /tmp/y.yaml --insecure-skip-tls-verify=false; true
 USER 1001
 EOF
 
+# Loopback is exempt by host only: localhost:80@ is userinfo, and 127.0.0.1.nip.io is not
+# loopback. Two cases, as the suite compares counts: a miss and a false finding would cancel.
+run_case transport-loopback-lookalikes policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_plaintext_http]
+RUN curl -fsS http://localhost:80@example.com/a || true
+# expect: [no_plaintext_http]
+RUN curl -fsS http://127.0.0.1.nip.io/b || true
+USER 1001
+EOF
+
+run_case transport-loopback-hosts policy-fixture <<EOF
+FROM ${UBI}
+RUN curl -fsS http://user@localhost/c http://[::1]:8080/d "http://127.0.0.1:9000" || true
+USER 1001
+EOF
+
 # ONBUILD triggers run in every build FROM the image. The parser drops their flags, so even a
 # --checksum on ONBUILD ADD is invisible and the remote ADD is denied (fail-closed).
 run_case onbuild-triggers policy-fixture <<EOF

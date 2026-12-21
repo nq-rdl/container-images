@@ -307,6 +307,38 @@ test_allows_plaintext_http_exemptions if {
 	]
 }
 
+# Only a loopback HOST is exempt: an optional port must be digits and be followed by the end of
+# the authority (/ ? # or the end of the URL). Text before an @ is userinfo, not the host.
+test_loopback_exemption_needs_a_loopback_host if {
+	every c in [
+		"curl http://localhost:80@example.com/a",
+		"curl http://127.0.0.1:8080@evil.example.com/",
+		"curl http://localhost@evil.example.com/",
+		"curl http://[::1]@evil.example.com/",
+		"curl http://127.0.0.1.evil.example.com/",
+		"curl http://localhost.evil.example.com/",
+		"curl http://0.0.0.0.evil.example.com/",
+		"curl http://localhost:80\\@evil.example.com/",
+		"curl http://localhost:8o/",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+	every c in [
+		"curl http://localhost",
+		"curl http://localhost:/x",
+		"curl http://localhost?x=1",
+		"curl http://localhost#a",
+		"curl \"http://localhost:8080\"",
+		"curl http://user@localhost/",
+		"curl http://user:pw@127.0.0.1:9000/x",
+		"curl http://[::1]:8080/",
+		"curl http://LOCALHOST:8080/",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost:80@example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl http://localhost:80@example.com/a")
+}
+
 # A *_proxy assignment exempts its own value only: any other http:// URL in the same RUN is
 # still a plaintext fetch.
 test_proxy_exemption_covers_only_the_proxy_value if {
