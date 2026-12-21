@@ -36,8 +36,9 @@ _final_user_values := helpers.expand_word(helpers.shell_word(final_user), _final
 # The user part of user[:group]: up to the first ":" outside ${...}.
 _user_part(s) := regex.find_n(`^(?:\$\{[^}]*\}|[^:])*`, s, 1)[0]
 
-# root by name or UID 0 (including 00). An empty user part keeps the default user, root.
-_is_root_part(p) if regex.match(`^(?:root|0*)$`, p)
+# root by name or UID 0 (including 00, and +0 or -0: runc parses a numeric user with Go's
+# strconv.Atoi, which takes a sign). An empty user part keeps the default user, root.
+_is_root_part(p) if regex.match(`^(?:root|[+-]?0*)$`, p)
 
 _final_user_root if {
 	some w in _final_user_values

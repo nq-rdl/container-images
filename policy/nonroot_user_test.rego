@@ -52,9 +52,10 @@ test_allows_nonroot_final_user if {
 }
 
 # BuildKit expands USER as one shell word before it looks the user up: quotes and backslash
-# escapes come off, so each of these runs as root. An empty user part keeps the default, root.
+# escapes come off, so each of these runs as root. An empty user part keeps the default, root,
+# and runc reads a numeric user with strconv.Atoi, which takes a sign (+0 and -0 are UID 0).
 test_denies_quoted_and_escaped_root_forms if {
-	every u in ["\"root\"", "'0'", "\"0\":\"0\"", "'root':'root'", "\"root:1001\"", "r\\oot", "\"0\"0", "\"\"", ":0"] {
+	every u in ["\"root\"", "'0'", "\"0\":\"0\"", "'root':'root'", "\"root:1001\"", "r\\oot", "\"0\"0", "\"\"", ":0", "+0", "-0:0", "\"+00\""] {
 		count(_nr(deny)) == 1 with input as [_from_ubi, _user(u)]
 	}
 }
