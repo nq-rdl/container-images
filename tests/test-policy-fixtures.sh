@@ -276,6 +276,8 @@ FROM ${UBI}
 ENV API_KEY=x LANG=C.UTF-8 AWS_SECRET_ACCESS_KEY=x
 # expect: [no_secret_env_arg]
 ENV CLIENT_SECRET x
+# expect: [no_secret_env_arg]
+ENV DB_PASSWORD=/hunter2
 USER 1001
 EOF
 

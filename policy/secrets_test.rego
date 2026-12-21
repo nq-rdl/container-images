@@ -82,6 +82,15 @@ test_allows_secret_references if {
 	]
 }
 
+# A value only counts as a path to a secret if it has a directory part: a bare /word is as
+# likely to be a password that starts with a slash.
+test_denies_root_level_absolute_values if {
+	every n in ["DB_PASSWORD=/hunter2", "API_KEY=\"/s3cr3t\"", "GITHUB_TOKEN=/"] {
+		count(_sec(deny)) == 1 with input as [_sec_from, {"Cmd": "arg", "Value": [n]}]
+	}
+	count(_sec(deny)) == 1 with input as [_sec_from, {"Cmd": "env", "Value": ["DB_PASSWORD", "/hunter2", "="]}]
+}
+
 test_secret_message if {
 	_sec(deny) == {"[no_secret_env_arg] ARG GITHUB_TOKEN looks like a credential: ENV values persist in the image config and ARG values in its build history; use RUN --mount=type=secret instead (credential handling)"} with input as [_sec_from, {"Cmd": "arg", "Value": ["GITHUB_TOKEN"]}]
 }

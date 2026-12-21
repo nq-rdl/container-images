@@ -13,10 +13,12 @@ import data.helpers
 _secret_name := `(?i)(?:^|_)(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|CREDENTIALS?|(?:API|ACCESS|PRIVATE|SECRET|AUTH|CLIENT|SIGNING|ENCRYPTION|MASTER)_?KEY)(?:_|$)`
 
 # A reference to a secret is not the secret: a name ending in _FILE, _PATH, _DIR or _URL, or a
-# value that is an absolute path (GOOGLE_APPLICATION_CREDENTIALS=/var/secrets/key.json).
+# value that is an absolute path with a directory part
+# (GOOGLE_APPLICATION_CREDENTIALS=/var/secrets/key.json). A bare /word is not exempt: it is as
+# likely to be a password that starts with a slash.
 _secret_reference_name := `(?i)_(?:FILE|PATH|DIR|URL)$`
 
-_absolute_path_value := `^["']?/`
+_absolute_path_value := `^["']?/[^/\s"']+/`
 
 # [label, name, value]; ENV values arrive as [name, value, sep] triples.
 _declared contains [label, name, instr.Value[j + 1]] if {
