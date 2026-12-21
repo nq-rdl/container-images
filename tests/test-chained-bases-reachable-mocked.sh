@@ -537,8 +537,9 @@ no_calls "(t4) anchored platforms list: no registry call"
 echo ""
 echo "=== (t5) an image.yaml layout the reader does not follow: FAIL before any registry call ==="
 # YAML (and yq in build.yml) reads linux/amd64 + linux/arm64 from the first six files, and the
-# linux/amd64 default from the last (its platforms: line is inside a multi-line quoted value). The
-# index covers only what a reader skipping the line would take, so reading it that way PASSES.
+# linux/amd64 default from the rest (the platforms: line is inside a multi-line quoted value or
+# [ ] list; the last four rows came with the fourth review). The index covers only what a reader
+# skipping the line would take, so reading it that way PASSES.
 # label | parent index platforms | image.yaml (printf %b) | ERE the output must match after it
 while IFS='|' read -r label index body re; do
   reset_case
@@ -559,6 +560,10 @@ indented root mapping|linux/amd64 unknown/unknown|  name: test\n  platforms:\n  
 escaped double-quoted key|linux/amd64 unknown/unknown|name: test\n"platform\\x73":\n  - linux/amd64\n  - linux/arm64\n|line 2: "platform\\x73":\)
 LS (U+2028) line break inside a line|linux/amd64 unknown/unknown|name: test\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: name: test
 multi-line quoted value over a platforms: line|linux/arm64 unknown/unknown|name: test\ndescription: "a\nplatforms:\n  - linux/arm64\nz: q"\n|line 2: description: "a\)
+'#' after a non-space in a nested key|linux/arm64 unknown/unknown|build:\n  a#b: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   a#b: "x\)
+escaped quote in a [ ] list item|linux/arm64 unknown/unknown|build:\n  k: ["a\\"]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 2:   k: \["a\\"\]\)
+unclosed single-quoted [ ] list item|linux/arm64 unknown/unknown|build:\n  k: ['b', ']\nplatforms:\n  - linux/arm64\nz: q']\n|line 2:   k: \['b', '\]\)
+[ ] list as a nested key|linux/arm64 unknown/unknown|build:\n  [a]: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   \[a\]: "x\)
 TABLE
 
 # ---------------------------------------------------------------------------

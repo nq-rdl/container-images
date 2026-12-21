@@ -754,8 +754,11 @@ echo ""
 echo "=== (q4) an image.yaml layout the reader does not follow -> refused before any manifest call ==="
 # YAML (and yq in build.yml) reads a platforms list from each file below that differs from what a
 # reader skipping the line would take: linux/amd64 + linux/arm64 for the first six, the
-# linux/amd64 default for the multi-line quoted value (the platforms: line is inside it). Against
-# an index that covers only what that reader takes (MANIFEST_MODE), the script must refuse.
+# linux/amd64 default for the rest (the platforms: line is inside a multi-line quoted value or
+# [ ] list). Against an index that covers only what that reader takes (MANIFEST_MODE), the script
+# must refuse. The last four rows came with the fourth review: a declared_platforms that read the
+# `#` of `a#b:` as a comment, took `"a\"` or an unclosed `'` as a closed [ ] item, or allowed text
+# after `]`, printed linux/arm64 for them.
 # label | MANIFEST_MODE | image.yaml (printf %b) | ERE the output must match after "image.yaml "
 while IFS='|' read -r label mode body re; do
   reset_images
@@ -778,6 +781,10 @@ indented root mapping|amd64|  name: test\n  platforms:\n    - linux/amd64\n    -
 escaped double-quoted key|amd64|name: test\n"platform\\x73":\n  - linux/amd64\n  - linux/arm64\n|line 2: "platform\\x73":\)
 LS (U+2028) line break inside a line|amd64|name: test\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: name: test
 multi-line quoted value over a platforms: line|arm64|name: test\ndescription: "a\nplatforms:\n  - linux/arm64\nz: q"\n|line 2: description: "a\)
+'#' after a non-space in a nested key|arm64|build:\n  a#b: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   a#b: "x\)
+escaped quote in a [ ] list item|arm64|build:\n  k: ["a\\"]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 2:   k: \["a\\"\]\)
+unclosed single-quoted [ ] list item|arm64|build:\n  k: ['b', ']\nplatforms:\n  - linux/arm64\nz: q']\n|line 2:   k: \['b', '\]\)
+[ ] list as a nested key|arm64|build:\n  [a]: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   \[a\]: "x\)
 TABLE
 
 echo ""

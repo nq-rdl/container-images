@@ -513,20 +513,39 @@ TABLE
 # after. A differential check against PyYAML and yq (6319 files: every images/*/image.yaml,
 # hand-written variants and seeded mutations, under mawk, gawk, BWK awk and busybox awk) found no
 # file that PyYAML or yq reads where this reader prints another list with status 0.
-# Every rule of the reader whose removal changes what it prints now has a row here that fails
-# without it. The third PR #123 review found rules no row exercised: with one removed (skipping an
-# anchor or tag, checking what follows an alias, reading on after a quoted key, a `- ` entry or a
-# quoted scalar, stripping a BOM only on line 1) the reader printed linux/arm64 with status 0 for
-# a file PyYAML and yq read as the linux/amd64 default, and this suite stayed green. Two more
-# turned up while pinning those: `?` in the indicator list, and a tab after a nested key's colon
-# (yq reads the default there; PyYAML refuses the file). The rows from "multi-line quoted value
-# after an anchor" on, the indicator loop below, the comment, multi-line plain value and `n` item
-# rows and the trailing spaces in the stripped-item case were added for them, and for the rules
-# whose removal only admits YAML that PyYAML and yq refuse, or only refuses more. Mutation check
-# (not committed): 71 copies of the reader, each with one rule removed or loosened. Before these
-# rows the suite passed 31 of them; now it fails on 67. The 4 it passes drop `*`, `!`, `|` or `>`
-# from the indicator list, which simple() handles before reaching it: they print the same as the
-# reader on all 19107 files of the differential corpus.
+# Rows pin rules of the reader, but no mutation check shows that every rule is pinned. The
+# 5008e21 and df9558b commit messages and an earlier version of this comment said so, and were
+# wrong both times. The third PR #123 review found rules no row exercised: with one removed
+# (skipping an anchor or tag, checking what follows an alias, reading on after a quoted key, a
+# `- ` entry or a quoted scalar, stripping a BOM only on line 1) the reader printed linux/arm64
+# with status 0 for a file PyYAML and yq read as the linux/amd64 default, and this suite stayed
+# green. Two more turned up while pinning those: `?` in the indicator list, and a tab after a
+# nested key's colon (yq reads the default there; PyYAML refuses the file). The rows from
+# "multi-line quoted value after an anchor" to "comment inside a [ ] list", the indicator loop
+# below, the comment, multi-line plain value and `n` item rows and the trailing spaces in the
+# stripped-item case were added for them, and for rules whose removal only admits YAML that
+# PyYAML and yq refuse, or only refuses more.
+# The fourth review loosened rules instead of removing them. Each of these printed a list PyYAML
+# or yq do not read, with status 0, and all four suites (lib, repin, mocked guard, drift step)
+# stayed green: any `#` before a `: ` read as a comment, a backslash allowed in a double-quoted
+# [ ] item, any text allowed in a single-quoted one or after the closing `]`, `:` allowed in an
+# item, or one of on, off, no, true and false dropped from the bool/null words. The rows from
+# "'#' after a non-space in a nested key" on, the bool/null loop and the item rows from "mapping
+# item" on were added for them and for what the mutation check below found.
+# Mutation check (fourth review, not committed): 329 copies of the reader, each with one change:
+# the third review's 71; 14 for the fourth review's findings (its four loosenings, `:` in an item,
+# and dropping each of the nine bool/null words); 215 that add one character to a bracket
+# expression (item, key name, [ ] item, anchor or alias name, block scalar header); and 29 other
+# changes, mostly loosenings. Before these rows the four suites passed 244 of them. Each of the
+# 244 was then run on the files, from a corpus of 78368 built around the reader's rules, that hold
+# the rule it changes. For 32 of them a file turned up where the copy prints, with status 0, a list
+# other than PyYAML's or yq's. All 32 fail now, and so does dropping y (PyYAML and yq read y as a
+# string). The other 211 still pass, and none of them printed such a list for the files it was
+# run on. Some cannot alter the output at all: dropping `*`, `!`, `|` or `>` from the indicator
+# list (simple() handles them first), or `(#.*)?$` written as `(#|$)`. The committed reader
+# prints a list with status 0 for 17830 of the 78368 files, each time the list PyYAML and yq read
+# where they parse the file. This is evidence, not proof: a change outside this set, or a file
+# outside this corpus, may still let a different list through.
 echo ""
 echo "=== declared_platforms: any other top-level layout is an error, never the default ==="
 while IFS='|' read -r label text want; do
@@ -575,6 +594,14 @@ alias name with a flow indicator (*[a])|x: &a k\ncopy: *[a]\nplatforms:\n  - lin
 multi-line quoted value after a nested ? key|build:\n  ? "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   ? "b)
 multi-line quoted value after a nested key and a tab|build:\n  k:\t"b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   k:\t"b)
 comment inside a [ ] list (it continues on the next line)|tags: [a #b]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: tags: [a #b])
+'#' after a non-space in a nested key (a#b: is the key, then a multi-line quoted value)|build:\n  a#b: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   a#b: "x)
+escaped quote in a [ ] list item ("a\\" goes on to the next line)|build:\n  k: ["a\\"]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 2:   k: ["a\\"])
+unclosed single-quoted [ ] list item|build:\n  k: ['b', ']\nplatforms:\n  - linux/arm64\nz: q']\n|line 2:   k: ['b', '])
+[ ] list as a nested key, then a multi-line quoted value|build:\n  [a]: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   [a]: "x)
+unclosed double-quoted [ ] list item|x: ["a]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 1: x: ["a])
+single-quoted [ ] list item with a doubled quote ('a'' goes on)|x: ['a'']\nplatforms:\n  - linux/arm64\nz: q']\n|line 1: x: ['a''])
+multi-line double-quoted scalar as the document (yq: no key)|"a: x\nplatforms:\n  - linux/arm64\nz: q"\n|line 1: "a: x)
+multi-line single-quoted scalar as the document (yq: no key)|'a: x\nplatforms:\n  - linux/arm64\nz: q'\n|line 1: 'a: x)
 TABLE
 
 # A value may not start with any other YAML indicator. PyYAML and yq refuse most of these; they
@@ -611,7 +638,33 @@ YAML 1.1 bool item (n)|platforms:\n  - n\n|line 2:   - n
 YAML null item|platforms:\n  - Null\n|line 2:   - Null
 YAML number item|platforms:\n  - 1.0\n|line 2:   - 1.0
 YAML date item|platforms:\n  - 2001-12-14\n|line 2:   - 2001-12-14
+mapping item (linux/amd64:)|platforms:\n  - linux/amd64:\n|line 2:   - linux/amd64:
+unterminated single quote (it goes on to the next line)|platforms:\n  - 'linux/arm64\nz: q'\n|line 2:   - 'linux/arm64
+escape first in a double-quoted item|platforms:\n  - "\\x6cinux/arm64"\n|line 2:   - "\\x6cinux/arm64"
+comment as the item (a null item)|platforms:\n  - #linux/arm64\n|line 2:   - #linux/arm64
+anchor with no value (a null item)|platforms:\n  - &a\n|line 2:   - &a
+tag with no value|platforms:\n  - !a\n|line 2:   - !a
+literal block scalar item|platforms:\n  - \x7c\n|line 2:   - \x7c
+folded block scalar item|platforms:\n  - >\n|line 2:   - >
+explicit key item (?)|platforms:\n  - ?\n|line 2:   - ?
+empty key item (:)|platforms:\n  - :\n|line 2:   - :
+nested empty sequence item (- -)|platforms:\n  - -\n|line 2:   - -
+YAML null item (~)|platforms:\n  - ~\n|line 2:   - ~
+YAML float item (.inf)|platforms:\n  - .inf\n|line 2:   - .inf
+YAML int item (0)|platforms:\n  - 0\n|line 2:   - 0
 TABLE
+# Each YAML 1.1 bool and null word is refused as a plain item, in the three spellings PyYAML reads
+# as a bool or null (lower, Title, UPPER). y and n are YAML 1.1 bools too; PyYAML keeps them as
+# strings, and the reader refuses them all the same.
+for w in y n yes no on off true false null; do
+  t=$(printf '%s' "$w" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')
+  u=$(printf '%s' "$w" | tr '[:lower:]' '[:upper:]')
+  vs=$w; [ "$t" = "$w" ] || vs="$vs $t"; [ "$u" = "$t" ] || vs="$vs $u"
+  for v in $vs; do
+    run_declared "platforms:"$'\n'"  - $v"$'\n'
+    err_has "YAML bool or null item ($v) -> error" "has a 'platforms:' item this reader cannot parse (line 2:   - $v)"
+  done
+done
 run_declared $'platforms:\n  - "yes"\n  - \'linux/arm64\'\n'
 ok_is "quoted items are strings, even a YAML bool word" "$(printf 'yes\nlinux/arm64')"
 
