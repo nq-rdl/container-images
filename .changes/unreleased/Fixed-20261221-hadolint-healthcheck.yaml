@@ -1,0 +1,3 @@
+kind: Fixed
+body: Hadolint passes again on Containerfile PRs — the deliberate shell-form HEALTHCHECKs in base-notebook-ubi9 and dbt-ubi9 are exempted from DL3025, which hadolint 2.17 now applies to them
+time: 2026-12-21T06:00:00.000000000Z
