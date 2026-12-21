@@ -69,6 +69,8 @@
 #       the file: = or << (w1), a 0b/0x integer with no digits (w2), (w6b), an invalid date or
 #       time (w3), (w4), (w6), a decimal integer of more than 4300 digits (w5). Valid dates FAIL
 #       too (fail-closed). conftest reads them all as strings, so lint-all passed them.
+#   (x) a plain key of more than 1024 characters (x1)-(x3), which PyYAML rejects; and more than 100
+#       nested blocks (x4), (x5), fail-closed below the depth at which PyYAML fails (about 490).
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -122,6 +124,7 @@
 #   (v9) indentless sequences, mappings in items, a multi-line plain value -> exit 0
 #   (v10e) a '#' with no space before it inside a multi-line plain value -> exit 0
 #   (w7) near misses of the (w) rules that PyYAML loads                  -> exit 0
+#   (x6) a 1024-character key and 100 nested blocks                     -> exit 0
 # (a) now quotes a-sq's base.version, which the quoting rule requires.
 set -euo pipefail
 
@@ -1355,6 +1358,40 @@ yaml_case "(w6b) a key that is a 0x integer with no digits" w-keyradix 1.0 1 \
   good_tail
 } > "$IN"
 yaml_case "(w7) near misses PyYAML loads" w-ok 1.0 0 "PASS: images/w-ok/Containerfile" < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (x) PyYAML loader limits: a key over 1024 characters, deep nesting -> exit 1 ==="
+# YAML caps an implicit (plain) key at 1024 characters: PyYAML raises ScannerError (mapping values
+# are not allowed here) on a longer one, at the top level, in the base: block or in an item.
+k1024=$(head -c 1024 /dev/zero | tr '\0' k)
+{ printf '%s\n' 'name: x-key' "${k1024}k: x"; good_tail; } > "$IN"
+yaml_case "(x1) a top-level key of 1025 characters" x-key 1.0 1 \
+  "images/x-key/image.yaml has unsupported YAML: line 2" "has a key of more than 1024 characters" < "$IN"
+{ printf '%s\n' 'name: x-keyblk' 'base:' "  ${k1024}k: x" '  registry: ghcr.io' '  repository: nq-rdl/p' '  version: "1.0"'; } > "$IN"
+yaml_case "(x2) a 1025-character key in the base: block" x-keyblk 1.0 1 \
+  "images/x-keyblk/image.yaml has an unsupported base layout: line 3" "has a key of more than 1024 characters" < "$IN"
+{ printf '%s\n' 'name: x-keyitem' 'list:' "- ${k1024}k: x"; good_tail; } > "$IN"
+yaml_case "(x3) a 1025-character key in a sequence item" x-keyitem 1.0 1 \
+  "images/x-keyitem/image.yaml has unsupported YAML: line 3" "has a key of more than 1024 characters" < "$IN"
+# PyYAML composes and constructs nested blocks recursively and raises RecursionError at about 490
+# levels. The reader FAILs from 101 open blocks (the root mapping counts), far below that
+# (fail-closed: PyYAML loads (x4) and (x5)).
+dashes() { head -c "$1" /dev/zero | tr '\0' '-' | sed 's/-/- /g'; }
+{ printf '%s\n' 'name: x-deep' 'deep:' "$(dashes 100)x"; good_tail; } > "$IN"
+yaml_case "(x4) 101 nested blocks" x-deep 1.0 1 \
+  "images/x-deep/image.yaml has unsupported YAML: line 3" "nests more than 100 blocks deep" < "$IN"
+{
+  printf '%s\n' 'name: x-deepmap' 'deep:'
+  i=1; while [ "$i" -le 100 ]; do printf '%*sk:\n' "$i" ''; i=$((i + 1)); done
+  printf '%*sx\n' 101 ''
+  good_tail
+} > "$IN"
+yaml_case "(x5) 101 nested mappings, one key per line" x-deepmap 1.0 1 \
+  "images/x-deepmap/image.yaml has unsupported YAML: line 102" "nests more than 100 blocks deep" < "$IN"
+# Guards: a 1024-character key (top level and in an item) and 100 open blocks, which PyYAML loads.
+{ printf '%s\n' 'name: x-ok' "${k1024}: x" 'list:' "- ${k1024}: x" 'deep:' "$(dashes 99)x"; good_tail; } > "$IN"
+yaml_case "(x6) a 1024-character key and 100 nested blocks" x-ok 1.0 0 "PASS: images/x-ok/Containerfile" < "$IN"
 
 # ---------------------------------------------------------------------------
 echo ""

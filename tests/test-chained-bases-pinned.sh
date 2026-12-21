@@ -75,6 +75,8 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #   - a plain key or value PyYAML types by YAML 1.1 rules and then cannot load (see ytype): = or
 #     <<, a 0b/0x integer with no digits, a decimal integer of more than 4300 digits, or one
 #     that starts with a date (an invalid date or time raises; valid ones FAIL too);
+#   - a plain key of more than 1024 characters (YAML's cap, PyYAML rejects it), or more than 100
+#     nested blocks (fail-closed: PyYAML recurses into them and fails at a few hundred);
 #   - a document marker (--- or ...), other than one --- before the first key;
 #   - block structure YAML rejects: the first line not a key at column 0, a line that lines up
 #     with no open mapping or sequence, or one indented deeper than a line that already has a
@@ -251,10 +253,12 @@ read_base() {
         if (stt[sp] == "s" && !nd) stop("is not a \"- \" item, but the sequence above continues here")
       }
       # The key and a plain value starting here (not continued: PyYAML types the whole value).
+      if (length(key) > 1024) stop("has a key of more than 1024 characters: YAML caps a plain (implicit) key at 1024, and PyYAML rejects a longer one")
       if (key != "" && ytype(key) != "") stop(ytype(key))
       if (vt == "p" && ytype(v) != "") stop(ytype(v))
       for (i = 2; i <= nd; i++) push(dc[i], "s", 0)
       if (nd && key != "") push(kc, "m", 0)
+      if (sp >= 100) stop("nests more than 100 blocks deep: PyYAML loads nested blocks recursively and fails (RecursionError) at a few hundred")
       opn = 0; cont = -1
       if (nov && (nd || key != "")) { opn = 1; if (key != "") { oc = kc; ot = "k" } else { oc = dc[nd]; ot = "d" } }
       else if (vt == "p" && !hc) cont = (key != "") ? kc : (nd ? dc[nd] : hold)
