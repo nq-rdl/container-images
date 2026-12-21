@@ -117,6 +117,9 @@ fi
 # ${v,,} ${v^^} (one probe line held both), the subscript, `[ -v`, `test -v`, wait -n, ;;&,
 # globstar, lastpipe, EPOCHSECONDS, EPOCHREALTIME, BASHPID, sed 0,/re/, \U, \L, \E, strftime,
 # systime, asort and asorti. With the 40 probes below each of the 42 turns this check red.
+# Keep the parentheses and quotes of each probe line balanced (`case x in (a) ...`, not `a)`):
+# bash 3.2 scans the text inside $( ) as commands, heredoc included, and an unmatched `)` there
+# ends the substitution early (a syntax error).
 probe=$(cat <<'PROBE'
 mapfile -t A <<<"$x"
 readarray -t A <<<"$x"
@@ -134,7 +137,7 @@ test -v x
 wait -n
 cmd |& tee log
 cmd &>> log
-case x in a) echo a ;;& esac
+case x in (a) echo a ;;& esac
 shopt -s globstar
 shopt -s lastpipe
 echo "$EPOCHSECONDS"
@@ -163,7 +166,7 @@ grep -f pats f; grep -vE '^P' f; grep -qxF -- "$p" f
 mv -f a b; sort -d f; date -u +%s; readlink x
 sed -n 's/a/b/p' f; sed -E 's/a/b/' f; perl -pi -e 's/a/b/' f; sed 's/a/&b/' f
 declare -a A=(); local -r x=1; echo "${#A[@]}" "${A[@]}" "${x:-y}" "${x%/z}"
-typeset -r y=1; wait "$pid"; case x in a) echo a ;; esac; shopt -s nullglob
+typeset -r y=1; wait "$pid"; case x in (a) echo a ;; esac; shopt -s nullglob
 echo "$SECONDS" "$$" "${v#a}"; awk '{ print toupper($0), substr($0, 2) }' f
 PROBE
 )
