@@ -31,6 +31,9 @@
 #   (8) direct FROM and chained ARG both drift -> both rewritten, changed=1
 #   (9) direct FROM new digest misses a platform -> exit 0, no changed output (unchanged behaviour)
 #   (10) no digest-pinned FROM and no chained ARG -> changed=0, no registry call
+#   (11)-(13) an image.yaml platforms value platforms_from_json refuses (a multi-line item, a
+#        mapping) or a file yq cannot read -> step fails before any registry call, file untouched,
+#        even though the FROM pin drifted to an index with every platform those lines name
 #   (s1)-(s3) static: the drift job's token has contents/pull-requests write and packages: read,
 #        (s1b) the discover job's only contents: read; a GHCR login between setup-crane and the
 #        drift step; the PR step still runs on changed == '1' and commits only the Containerfile.
@@ -39,6 +42,14 @@
 # (5) passed its exit/changed and file checks but failed its bootstrap-SKIP output check (the
 # repin script never ran); (6) and (7) exited 0; (s1), (s1b) and (s2) failed. (s1b) was added
 # after review, red against this workflow's earlier workflow-level grant of all three scopes.
+# (11)-(13) came with the merge of #122's round-3 fixes, which read image.yaml with yq -o=json and
+# platforms_from_json. Against the step before it (a read loop over yq -r
+# '(.platforms // ["linux/amd64"])[]' in a process substitution), run with yq 4.44.6 itself as the
+# stub, (11) and (12) bumped the FROM pin (exit 0, changed=1: the item's two lines, or the
+# mapping's two values, read as linux/amd64 and linux/arm64) and (13) failed only as "declares no
+# platforms" (yq's own failure, inside the process substitution, went unseen). A copy of the merged
+# step that fills WANT from platforms_from_json through a process substitution bumped (11) and (12)
+# too.
 #
 # Needs python3 with PyYAML (pixi's env has it; CI: python3 -m pip install --user pyyaml==6.0.3)
 # and jq.
@@ -312,6 +323,33 @@ if [ -s "$STUB/calls.log" ]; then
 else
   pass_case "(10) no registry call"
 fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== image.yaml platforms: one YAML value is one platform (yq -o=json + platforms_from_json) ==="
+# The FROM pin drifted to an index with every platform the value's lines or entries name, so a
+# step that splits the value into lines, takes a mapping's values as items, or misses yq's
+# failure bumps it (exit 0, changed=1). It must fail before any registry call instead.
+# <label>~<image.yaml; printf %b>~<ERE the output must match> ('~': the YAML has '|')
+while IFS='~' read -r label body want; do
+  reset_case
+  printf '%b' "$body" > "$REPO/images/img/image.yaml"
+  direct_cf "$OLD"
+  orig=$(cat "$REPO/images/img/Containerfile")
+  moved "$UBI" linux/amd64 linux/arm64 unknown/unknown
+  run_step
+  expect "$label: step fails, no changed output" 1 "" "$want"
+  cf_same "$label: file untouched" "$orig"
+  if [ -s "$STUB/calls.log" ]; then
+    fail_case "$label: registry called: $(tr '\n' ' ' < "$STUB/calls.log")"
+  else
+    pass_case "$label: no registry call"
+  fi
+done <<'TABLE'
+(11) literal block scalar item over two lines~name: img\nplatforms:\n  - |-\n    linux/amd64\n    linux/arm64\n~^::error::images/img/image\.yaml has an invalid platforms item at platforms\[0\]: "linux/amd64\\nlinux/arm64" contains a line break
+(12) platforms a mapping (its values are not items)~name: img\nplatforms:\n  a: linux/amd64\n  b: linux/arm64\n~^::error::images/img/image\.yaml has an invalid platforms value: \{"a":"linux/amd64","b":"linux/arm64"\} is not a list
+(13) an image.yaml yq cannot read~name: img\nplatforms: [linux/amd64\n~^::error::yq cannot read images/img/image\.yaml$
+TABLE
 
 # ---------------------------------------------------------------------------
 echo ""
