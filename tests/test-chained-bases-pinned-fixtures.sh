@@ -27,6 +27,14 @@
 #       stood in for a missing global default (n4). A bare `ARG BASE_CONTAINER` in a stage
 #       (re-importing the global) stays fine (n5). (n6) puts the stage-local default between
 #       two FROMs, so it is "after the first FROM" but not after the last one.
+#   (o) base: lines that YAML does not read as the `key: value` mapping the reader assumed. YAML
+#       makes a ':' a mapping key only before a space or the end of the line, so
+#       "registry:ghcr.io" is plain text, and three such lines under base: make base ONE string
+#       (o1). Also a missing space on one key (o2) or after base: (o3); tabs, which PyYAML
+#       rejects as indentation and separators (o4)-(o8); a repeated key (o9) or a second
+#       top-level base: (o10), where YAML keeps the last; a line indented less than the first key
+#       (o11) or that is no key at all (o12). The reader returned matching values for each,
+#       though PyYAML 6 has no matching base.* strings in any of them.
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -34,6 +42,11 @@
 # fails (m6); dropping the block-scalar check fails (m3), (m4). Dropping the stage-local check
 # fails (n1)-(n4), (n6); matching FROM case-sensitively fails (n3); also counting a bare in-stage
 # `ARG BASE_CONTAINER` fails (n5); anchoring on the LAST FROM instead of the first fails (n6).
+# Accepting a key with no space after its ':' fails (o1), (o2); matching base: with
+# [[:space:]]* again fails (o3), (o8); dropping the tab check fails (o4)-(o7); dropping the
+# repeated-key, second-base: or dedent check fails (o9), (o10), (o11); skipping lines that are
+# not key lines fails (o1), (o2), (o12); dropping the bad base: line rule fails (o3), (o8).
+# Treating a comment line as a continuation now also fails (a), (o13).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -41,6 +54,9 @@
 #   (h) non-chained Containerfile with a mismatching image.yaml          -> ignored, exit 0
 #   (i) run from a directory without images/                            -> exit 1
 #   (j1) a stale first ARG line, matching last line                      -> exit 0
+#   (o13) several spaces after ':', a tab in a comment line, ':' in a nested value -> exit 0
+#   (o14) a ':' inside a value is read whole ("ghcr.io:443"), quoted or plain -> mismatch, exit 1
+#   (o15) `version:` with its value on the next line -> the multi-line rule, exit 1
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -532,6 +548,189 @@ std_yaml n-between ghcr.io nq-rdl/p 1.0
 run_check
 expect "(n6) stage-local default between two FROMs" 1 "FAIL: images/n-between/Containerfile" \
   "after the first FROM"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (o) base: lines YAML does not read as a 'key: value' mapping -> exit 1 ==="
+# What PyYAML 6 (yaml.safe_load) makes of each image.yaml is noted per case: none of (o1)-(o12)
+# has a base.registry/repository/version string equal to the ARG's, yet the reader matched all.
+reset_images
+# A ':' needs a space after it to be a mapping key. Without one, the three lines under base: are
+# one plain scalar: base == "registry:ghcr.io repository:nq-rdl/p version:1.0", a string.
+make_chained o-nospace "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-nospace <<'EOF'
+name: o-nospace
+base:
+  registry:ghcr.io
+  repository:nq-rdl/p
+  version:1.0
+EOF
+run_check
+expect "(o1) no space after any ':' (base is a plain string)" 1 "FAIL: images/o-nospace/Containerfile" \
+  "has an unsupported base layout: line 3" 'is not a "key: value" or "key:" line'
+reset_images
+# One such line among real keys: PyYAML errors (could not find expected ':').
+make_chained o-onenospace "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-onenospace <<'EOF'
+name: o-onenospace
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version:1.0
+EOF
+run_check
+expect "(o2) no space after the ':' of base.version only" 1 "FAIL: images/o-onenospace/Containerfile" \
+  "has an unsupported base layout: line 5" 'is not a "key: value" or "key:" line'
+reset_images
+# The same rule on the base: line: "base:#c" is plain text, not the key base (PyYAML errors).
+make_chained o-basehash "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-basehash <<'EOF'
+name: o-basehash
+base:# parent image
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+EOF
+run_check
+expect "(o3) '#' right after the base: colon" 1 "FAIL: images/o-basehash/Containerfile" \
+  "has an unsupported base layout: line 2" 'is not a bare "base:" line'
+reset_images
+# Tabs. PyYAML rejects a tab after a ':', before a comment, as indentation and after base:.
+make_chained o-tabsep "ghcr.io/nq-rdl/p:1.0@${D1}"
+printf 'name: o-tabsep\nbase:\n  registry:\tghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n' \
+  | make_yaml o-tabsep
+run_check
+expect "(o4) a tab after the ':'" 1 "FAIL: images/o-tabsep/Containerfile" \
+  "has an unsupported base layout: line 3" "has a tab"
+reset_images
+make_chained o-tabcomment "ghcr.io/nq-rdl/p:1.0@${D1}"
+printf 'name: o-tabcomment\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\t# pinned\n' \
+  | make_yaml o-tabcomment
+run_check
+expect "(o5) a tab before a trailing comment" 1 "FAIL: images/o-tabcomment/Containerfile" \
+  "has an unsupported base layout: line 5" "has a tab"
+reset_images
+make_chained o-tabindent "ghcr.io/nq-rdl/p:1.0@${D1}"
+printf 'name: o-tabindent\nbase:\n\tregistry: ghcr.io\n\trepository: nq-rdl/p\n\tversion: "1.0"\n' \
+  | make_yaml o-tabindent
+run_check
+expect "(o6) tab-indented base: block" 1 "FAIL: images/o-tabindent/Containerfile" \
+  "has an unsupported base layout: line 3" "has a tab"
+reset_images
+# A tab-indented comment line after the last key: at column 0 it ended the block, so all three
+# keys were read and matched (PyYAML errors on the tab).
+make_chained o-tabline "ghcr.io/nq-rdl/p:1.0@${D1}"
+printf 'name: o-tabline\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n\t# pinned\ntags:\n  - "1.0"\n' \
+  | make_yaml o-tabline
+run_check
+expect "(o7) a tab-indented comment line in the block" 1 "FAIL: images/o-tabline/Containerfile" \
+  "has an unsupported base layout: line 6" "has a tab"
+reset_images
+make_chained o-tabbase "ghcr.io/nq-rdl/p:1.0@${D1}"
+printf 'name: o-tabbase\nbase:\t\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n' \
+  | make_yaml o-tabbase
+run_check
+expect "(o8) a tab after base:" 1 "FAIL: images/o-tabbase/Containerfile" \
+  "has an unsupported base layout: line 2" 'is not a bare "base:" line'
+reset_images
+# Repeated keys: PyYAML keeps the LAST value (base.version "2.0"); the reader took the first.
+make_chained o-dupkey "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-dupkey <<'EOF'
+name: o-dupkey
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+  version: "2.0"
+EOF
+run_check
+expect "(o9) base.version repeated" 1 "FAIL: images/o-dupkey/Containerfile" \
+  "has an unsupported base layout: line 6" 'repeats the key "version"'
+reset_images
+# A second top-level base: block: PyYAML keeps it (base.repository "nq-rdl/other").
+make_chained o-dupbase "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-dupbase <<'EOF'
+name: o-dupbase
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+tags:
+  - "1.0"
+base:
+  registry: ghcr.io
+  repository: nq-rdl/other
+  version: "2.0"
+EOF
+run_check
+expect "(o10) a second top-level base: block" 1 "FAIL: images/o-dupbase/Containerfile" \
+  "has an unsupported base layout: line 8" "second top-level base: key"
+reset_images
+# A line indented less than the block's first key (PyYAML errors); the reader skipped it.
+make_chained o-dedent "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-dedent <<'EOF'
+name: o-dedent
+base:
+    registry: ghcr.io
+  note: parent
+    repository: nq-rdl/p
+    version: "1.0"
+EOF
+run_check
+expect "(o11) a line indented less than the first key" 1 "FAIL: images/o-dedent/Containerfile" \
+  "has an unsupported base layout: line 4" "indented less than the first key"
+reset_images
+# A line at key indentation that is no key at all (PyYAML errors); the reader skipped it.
+make_chained o-text "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-text <<'EOF'
+name: o-text
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+  pinned by repin-chained-base.sh
+EOF
+run_check
+expect "(o12) a plain-text line in the block" 1 "FAIL: images/o-text/Containerfile" \
+  "has an unsupported base layout: line 6" 'is not a "key: value" or "key:" line'
+reset_images
+# Regression guards. Not layout errors (PyYAML agrees with the values): several spaces after a
+# ':', trailing spaces after base:, a tab inside a comment line, and a nested mapping whose
+# values hold ':' under another key.
+make_chained o-ok "ghcr.io/nq-rdl/p:1.0@${D1}"
+printf '%s\n' 'name: o-ok' 'base:   ' '  registry:  ghcr.io' \
+  "$(printf '  # note:\ta tab inside a comment line is fine')" \
+  "  repository:   'nq-rdl/p'   # several spaces are fine" '  mirror:' \
+  '    url: https://mirror.example:443/v2' '  version:    "1.0"' 'tags:' '  - "1.0"' \
+  | make_yaml o-ok
+run_check
+expect "(o13) several spaces after ':', a tab in a comment line, ':' in a nested value" 0 \
+  "PASS: images/o-ok/Containerfile"
+reset_images
+# A value holding ':' (no space after it) is read whole, quoted or plain, as PyYAML does.
+make_chained o-portdq "ghcr.io/nq-rdl/p:1.0@${D1}"
+std_yaml o-portdq '"ghcr.io:443"' nq-rdl/p 1.0
+make_chained o-portplain "ghcr.io/nq-rdl/p:1.0@${D2}"
+std_yaml o-portplain 'ghcr.io:443' nq-rdl/p 1.0
+run_check
+expect "(o14) a ':' inside a value" 1 \
+  "images/o-portdq/image.yaml base.registry 'ghcr.io:443'" \
+  "images/o-portplain/image.yaml base.registry 'ghcr.io:443'"
+reset_images
+# "version:" with its value on the next, more-indented line: PyYAML reads "1.0"; the reader only
+# takes one-line values, so it fails via the multi-line rule instead of reading "" or guessing.
+make_chained o-nextline "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-nextline <<'EOF'
+name: o-nextline
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version:
+    "1.0"
+EOF
+run_check
+expect "(o15) 'version:' with the value on the next line" 1 "FAIL: images/o-nextline/Containerfile" \
+  "base.version has an unsupported multi-line value"
 
 # ---------------------------------------------------------------------------
 echo ""

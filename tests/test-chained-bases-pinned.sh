@@ -22,10 +22,15 @@
 #     registry: ghcr.io
 #     repository: nq-rdl/<name>
 #     version: "<tag>"
-# Values may be unquoted, 'single'- or "double"-quoted, with a trailing # comment, and must fit
-# on one line. A chained image with no image.yaml, a flow mapping (`base: {...}`), a missing key
-# or a multi-line value (a block scalar `|`/`>`, or a plain scalar continued on a more-indented
-# line, which YAML folds into the value) FAILs loudly rather than being under-checked.
+# Each line of the block is `key: value` or `key:`, indented with spaces: YAML makes a ':' a
+# mapping key only before a space or the end of the line, so `registry:ghcr.io` lines under
+# base: are one plain string, not a mapping. Values may be unquoted, 'single'- or
+# "double"-quoted, with a trailing # comment, and must fit on one line. A chained image with no
+# image.yaml, a flow mapping (`base: {...}`), a missing or repeated key, a second `base:`, a
+# line that is not `key: value`/`key:` (a missing space after ':', a tab, a line indented less
+# than the first key) or a multi-line value (a block scalar `|`/`>`, or a plain scalar continued
+# on a more-indented line, which YAML folds into the value) FAILs loudly rather than being
+# under-checked or read differently from YAML.
 # Hermetic cases: tests/test-chained-bases-pinned-fixtures.sh.
 set -euo pipefail
 
@@ -41,39 +46,72 @@ pass() { echo "PASS: $1"; }
 # Capture groups: 1 registry, 2 repository (nq-rdl/<name>), 3 tag.
 re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 
-# read_base_field <image.yaml> <key>: print the scalar <key> of the top-level `base:` block
-# mapping (empty if absent). Only keys at the block's own indentation count, so a nested
-# `version:` (or one under `runtime:`) can never stand in for base.version. A value this reader
-# cannot see whole (a block scalar, or a next non-blank, non-comment line indented deeper than
-# the key, which continues the value) prints the reason instead and exits 2.
-read_base_field() {
-  awk -v key="$2" '
+# read_base <image.yaml>: print base.registry, base.repository and base.version of the
+# top-level `base:` block mapping, one per line (empty if absent). Only keys at the block's own
+# indentation count, so a nested `version:` (or one under `runtime:`) can never stand in for
+# base.version. A block YAML would not read as this mapping, or a value this reader cannot see
+# whole, prints the reason instead and exits 2:
+#   - the base: line is not a bare `base:` (optionally with a # comment), or comes twice;
+#   - a line at the first key's indentation is not `key: value` or `key:` (YAML reads a ':' as
+#     a mapping key only before a space or the end of the line: under base:, lines like
+#     `registry:ghcr.io` are one plain string, not a mapping), repeats a key, or a line is
+#     indented less than the first key;
+#   - a non-comment line has a tab (PyYAML rejects a tab as indentation, after a ':' and before
+#     a comment; a tab inside a comment line is fine);
+#   - a base.* value is a block scalar, or the next non-blank, non-comment line is indented
+#     deeper than its key, which continues the value.
+# Lines nested under another key of the block are skipped (only the tab rule applies), as is
+# the rest of the file: conftest (policy-check-image-meta, policy.yml) parses every image.yaml
+# as YAML and fails on a syntax error there.
+read_base() {
+  awk '
+    function layout(why) { bad = "has an unsupported base layout: line " NR " \"" $0 "\" " why; exit }
+    BEGIN { ind = -1 }
     { sub(/\r$/, "") }
-    found {                                   # the lines after the key: is the value continued?
-      if ($0 ~ /^[[:space:]]*(#.*)?$/) next    # blank and comment lines
-      match($0, /^[[:space:]]*/)
-      if (RLENGTH > ind) bad = "the value continues on a more-indented line"
-      exit
+    inblk {
+      if ($0 ~ /^ *(#.*)?$/) next              # blank and comment lines
+      if ($0 ~ /\t/) layout("has a tab: indent and separate with spaces")
+      match($0, /^ */); cur = RLENGTH
+      if (pend != "") {                        # the line after a base.* key: is its value continued?
+        if (cur > ind) {
+          bad = "base." pend " has an unsupported multi-line value: the value continues on a more-indented line; write it on one line"
+          exit
+        }
+        pend = ""
+      }
+      if (cur == 0) inblk = 0                  # the next top-level key ends the block
+      else {
+        if (ind < 0) ind = cur
+        if (cur > ind) next                    # nested under another key of the block
+        if (cur < ind) layout("is indented less than the first key of the base: block")
+        line = substr($0, cur + 1)
+        k = line; sub(/:.*/, "", k)
+        v = substr(line, length(k) + 2)        # after the colon
+        if (index(line, ":") == 0 || k !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || (v != "" && v !~ /^ /))
+          layout("is not a \"key: value\" or \"key:\" line (a key needs a space or the end of the line after its colon; \"key:value\" is plain text, not a key)")
+        if (k in seen) layout("repeats the key \"" k "\" (YAML keeps the last one); remove the duplicate")
+        seen[k] = 1
+        if (k != "registry" && k != "repository" && k != "version") next
+        sub(/ +#.*$/, "", v); sub(/^ +/, "", v); sub(/ +$/, "", v)
+        if (v ~ /^[|>]/) {
+          bad = "base." k " has an unsupported multi-line value: a block scalar (| or >); write it on one line"
+          exit
+        }
+        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+        val[k] = v; pend = k
+        next
+      }
     }
-    /^base:[[:space:]]*(#.*)?$/ { inblk = 1; ind = -1; next }
-    !inblk { next }
-    /^[^[:space:]#]/ { exit }                 # the next top-level key ends the block
-    /^[[:space:]]*(#.*)?$/ { next }           # blank and comment lines
-    {
-      match($0, /^[[:space:]]*/); cur = RLENGTH
-      if (ind < 0) ind = cur
-      if (cur != ind) next                    # a deeper-nested key
-      line = substr($0, cur + 1)
-      if (index(line, key ":") != 1) next
-      v = substr(line, length(key) + 2)
-      sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v)
-      if (v ~ /^[|>]/) { bad = "a block scalar (| or >)"; exit }
-      if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
-      found = 1
+    /^base:( +(#.*)?)?$/ {
+      if (nbase++) layout("is a second top-level base: key (YAML keeps the last one); remove the duplicate")
+      inblk = 1; next
+    }
+    /^(base|"base"|\047base\047)[ \t]*:/ {
+      layout("is not a bare \"base:\" line: write \"base:\" (optionally followed by spaces and a # comment) above an indented block mapping; flow mappings, values and tabs on the base: line are not parsed")
     }
     END {
-      if (bad != "") { print "has an unsupported multi-line value: " bad "; write it on one line"; exit 2 }
-      if (found) print v
+      if (bad != "") { print bad; exit 2 }
+      print val["registry"]; print val["repository"]; print val["version"]
     }' "$1"
 }
 
@@ -112,24 +150,18 @@ for cf in images/*/Containerfile; do
     fail "$cf: missing sibling ${yaml} (a chained image must declare base.registry/base.repository/base.version)"
     continue
   fi
-  base_registry=""; base_repository=""; base_version=""; unsupported=0
-  for key in registry repository version; do
-    if ! v=$(read_base_field "$yaml" "$key"); then
-      fail "$cf: ${yaml} base.${key} ${v}"; unsupported=1; continue
-    fi
-    case "$key" in
-      registry)   base_registry="$v" ;;
-      repository) base_repository="$v" ;;
-      version)    base_version="$v" ;;
-    esac
-  done
-  [ "$unsupported" -eq 0 ] || continue
+  if ! base=$(read_base "$yaml"); then
+    fail "$cf: ${yaml} ${base}"; continue
+  fi
+  base_registry=$(printf '%s\n' "$base" | sed -n 1p)
+  base_repository=$(printf '%s\n' "$base" | sed -n 2p)
+  base_version=$(printf '%s\n' "$base" | sed -n 3p)
   missing=()
   [ -n "$base_registry" ]   || missing+=(base.registry)
   [ -n "$base_repository" ] || missing+=(base.repository)
   [ -n "$base_version" ]    || missing+=(base.version)
   if [ "${#missing[@]}" -gt 0 ]; then
-    fail "$cf: ${yaml} lacks ${missing[*]} (a top-level 'base:' block mapping is required; flow mappings are not parsed)"
+    fail "$cf: ${yaml} lacks ${missing[*]} (a top-level 'base:' block mapping is required)"
     continue
   fi
 
