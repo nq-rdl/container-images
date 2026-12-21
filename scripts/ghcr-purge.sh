@@ -62,8 +62,9 @@
 #   - DELETEs go parents first; a version whose parent's DELETE failed is not deleted;
 #   - post-apply verify: the package's tags are listed and resolved again, and every tag present
 #     at planning must still exist; every current tag target, planned tagged root and repo pin
-#     must still resolve, with all its children and subjects; otherwise the restore commands are
-#     printed.
+#     must still resolve, with all its children and subjects (a manifest that is not one JSON
+#     object, or a tag map or plan jq cannot read, fails it too); otherwise the restore
+#     commands are printed.
 # Deleted versions can be restored for 30 days:
 #   gh api -X POST /orgs/<org>/packages/container/<pkg>/versions/<id>/restore
 #
@@ -247,7 +248,8 @@ pins_of() {
 }
 
 # resolve_tags <pkg> <out.json>: {"<tag>": "<digest>"} for every registry tag; 1 on failure
-# (the reason is in $WORK/crane.err).
+# (the reason is in $WORK/crane.err), including a tag jq cannot add to the map: a map missing a
+# tag would leave that tag's versions without their root.
 resolve_tags() {
   local pkg=$1 out=$2 tag dig
   crane ls "ghcr.io/${ORG}/${pkg}" > "$WORK/tags.txt" 2> "$WORK/crane.err" || return 1
@@ -258,9 +260,10 @@ resolve_tags() {
     if ! [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]]; then
       echo "bad digest '${dig}' for tag ${tag}" > "$WORK/crane.err"; return 1
     fi
-    jq -nc --arg t "$tag" --arg d "$dig" '{key: $t, value: $d}' >> "$WORK/tags.ndjson"
+    jq -nc --arg t "$tag" --arg d "$dig" '{key: $t, value: $d}' >> "$WORK/tags.ndjson" 2> "$WORK/crane.err" \
+      || return 1
   done < "$WORK/tags.txt"
-  jq -s from_entries "$WORK/tags.ndjson" > "$out"
+  jq -s from_entries "$WORK/tags.ndjson" > "$out" 2> "$WORK/crane.err"
 }
 
 # absent_pins <pkg>: JSON array of the package's repo pins that are missing from its versions
@@ -387,31 +390,61 @@ done
 # through index children and .subject links: the planned tagged and pinned roots, and every
 # tag's CURRENT target. Fails (1) if the tags cannot be listed or resolved, if a tag from the
 # plan is gone, or if any digest it reaches does not resolve; prints each problem.
+# Fail-closed reads: every jq exit status is checked, so a tag map, plan or manifest that jq
+# cannot read fails the verify instead of shortening the walk. A manifest must be one JSON
+# object, and every child or subject it names a sha256 digest (VERIFY_REFS).
+VERIFY_REFS='[inputs] | if length != 1 then error("not one JSON document (\(length))") else .[0] end
+  | if type != "object" then error("a JSON \(type), not a manifest") else . end
+  | ((.manifests // [])[]? | .digest? // empty), (.subject.digest? // empty)
+  | if type == "string" and test("^sha256:[0-9a-f]{64}$") then . else error("reference \(tojson) is not a digest") end'
 verify() {
   local pkg=$1 d="$WORK/$1" dig bad=0 queue=() line
   local -A seen=()
   if resolve_tags "$pkg" "$d/tags.after.json"; then
-    while IFS= read -r line; do
-      echo "  VERIFY FAILED ${pkg}: tag ${line} is gone"
+    if jq -r --slurpfile now "$d/tags.after.json" \
+         'to_entries[] | .key as $t | select($now[0] | has($t) | not) | "\($t) (was \(.value))"' \
+         "$d/tags.json" > "$d/gone.txt" 2> "$d/jq.err"; then
+      while IFS= read -r line; do
+        echo "  VERIFY FAILED ${pkg}: tag ${line} is gone"
+        bad=1
+      done < "$d/gone.txt"
+    else
+      echo "  VERIFY FAILED ${pkg}: cannot compare its tags with the plan's: $(oneline "$d/jq.err" 200)"
       bad=1
-    done < <(jq -r --slurpfile now "$d/tags.after.json" \
-               'to_entries[] | .key as $t | select($now[0] | has($t) | not) | "\($t) (was \(.value))"' "$d/tags.json")
-    mapfile -t queue < <(jq -r '.[]' "$d/tags.after.json")
+    fi
+    if jq -r '.[]' "$d/tags.after.json" > "$d/roots.txt" 2> "$d/jq.err"; then
+      mapfile -t queue < "$d/roots.txt"
+    else
+      echo "  VERIFY FAILED ${pkg}: cannot read its current tag targets: $(oneline "$d/jq.err" 200)"
+      bad=1
+    fi
   else
     echo "  VERIFY FAILED ${pkg}: cannot re-list its tags: $(oneline "$WORK/crane.err" 200)"
     bad=1
   fi
-  mapfile -t -O "${#queue[@]}" queue \
-    < <(jq -r '.keep[] | select(.why == "tagged" or .why == "pinned") | .digest' "$d/plan.json")
+  if jq -r '.keep[] | select(.why == "tagged" or .why == "pinned") | .digest' "$d/plan.json" \
+       > "$d/roots.txt" 2> "$d/jq.err"; then
+    mapfile -t -O "${#queue[@]}" queue < "$d/roots.txt"
+  else
+    echo "  VERIFY FAILED ${pkg}: cannot read the plan's tagged and pinned roots: $(oneline "$d/jq.err" 200)"
+    bad=1
+  fi
   while [ "${#queue[@]}" -gt 0 ]; do
     dig=${queue[0]}; queue=("${queue[@]:1}")
+    if ! [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      echo "  VERIFY FAILED ${pkg}: '${dig}' is not a digest"
+      bad=1
+      continue
+    fi
     [ -z "${seen[$dig]:-}" ] || continue
     seen[$dig]=1
-    if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/v.json" 2> "$d/crane.err"; then
-      mapfile -t -O "${#queue[@]}" queue \
-        < <(jq -r '((.manifests // [])[]? | .digest // empty), (.subject.digest? // empty)' "$d/v.json" 2> /dev/null)
-    else
+    if ! crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/v.json" 2> "$d/crane.err"; then
       echo "  VERIFY FAILED ${pkg}: ${dig}: $(oneline "$d/crane.err" 200)"
+      bad=1
+    elif jq -rn "$VERIFY_REFS" "$d/v.json" > "$d/refs.txt" 2> "$d/jq.err"; then
+      mapfile -t -O "${#queue[@]}" queue < "$d/refs.txt"
+    else
+      echo "  VERIFY FAILED ${pkg}: ${dig}: unreadable manifest: $(oneline "$d/jq.err" 200)"
       bad=1
     fi
   done
@@ -435,14 +468,24 @@ mark_abort() {
 }
 
 apply_package() {
-  local pkg=$1 d="$WORK/$1" id dig parents p rc verify_status=skipped
+  local pkg=$1 d="$WORK/$1" id dig parents p rc same verify_status=skipped
   local -A failed=()
   : > "$d/deleted.ndjson"; : > "$d/failed.ndjson"; : > "$d/skipped.ndjson"
   if ! resolve_tags "$pkg" "$d/tags.now.json"; then
     mark_abort "$pkg" "cannot re-resolve tags before deleting: $(oneline "$WORK/crane.err" 200)"; return
   fi
-  if [ "$(jq -cS . "$d/tags.json")" != "$(jq -cS . "$d/tags.now.json")" ]; then
+  # Fail-closed: a comparison jq cannot make is never "unchanged".
+  if ! same=$(jq -n --slurpfile a "$d/tags.json" --slurpfile b "$d/tags.now.json" '$a == $b' 2> "$d/jq.err"); then
+    mark_abort "$pkg" "cannot compare the tags with the plan's: $(oneline "$d/jq.err" 200)"; return
+  fi
+  if [ "$same" != true ]; then
     mark_abort "$pkg" "tags changed since planning"; return
+  fi
+  # The DELETEs, parents first, read in full before the last look below: a delete list jq
+  # cannot read aborts the package instead of deleting part of it, or none of it unnoticed.
+  if ! jq -r '.delete[] | [(.id | tostring), .digest, (.parents | join(" "))] | @tsv' "$d/plan.json" \
+       > "$d/delete.tsv" 2> "$d/jq.err"; then
+    mark_abort "$pkg" "cannot read the plan's deletions: $(oneline "$d/jq.err" 200)"; return
   fi
   # The busy guard's last look before this package's DELETEs, after everything else: a build
   # that starts after it sees this run active and waits (publish lock) until the run has ended.
@@ -477,7 +520,7 @@ apply_package() {
       jq -nc --argjson id "$id" --arg e "$(oneline "$d/gh.err" 200)" '{id: $id, error: $e}' >> "$d/failed.ndjson"
       RC=1
     fi
-  done < <(jq -r '.delete[] | [(.id | tostring), .digest, (.parents | join(" "))] | @tsv' "$d/plan.json")
+  done < "$d/delete.tsv"
 
   if [ -s "$d/deleted.ndjson" ]; then
     if verify "$pkg"; then

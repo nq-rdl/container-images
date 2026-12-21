@@ -177,7 +177,9 @@ note in the plan. Each package's tags are re-checked just before its versions
 are deleted. After the deletions, a post-delete verify lists the package's tags
 again: every tag the plan saw must still exist, and everything that a tag (where
 it points now), a kept tagged version or a repo pin reaches must still resolve.
-Otherwise the run fails and prints the restore commands.
+A manifest that cannot be read as one JSON object, or that names a child or
+subject that is not a digest, counts as not resolving. Otherwise the run fails
+and prints the restore commands.
 
 ### Cleanup and builds never overlap
 

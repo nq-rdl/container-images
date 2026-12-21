@@ -56,6 +56,13 @@
 # 108 passed the verify (exit 0); 4 of its 5 checks failed. The walk follows .subject too.
 # (l6) was added red: after multi-ubi9 failed its verify, single and single-ubi9 were still
 # applied (302 and 202 deleted); 6 checks failed.
+# (l8), (l9), (j2) and (j3) were added red (review 5002048769): jq reads on the delete path
+# went unchecked. Verify read each manifest through `< <(jq ... 2> /dev/null)`, so a body that
+# was not JSON, a JSON array or null, or empty ended the walk there and the verify passed (an
+# empty child digest crashed the script mid-verify instead). Verify's tag comparison and root
+# reads, the pre-delete tag comparison (two failed `$(jq ...)` compared equal), the delete list
+# and the jq that adds each registry tag to the map failed open the same way: all 35 new checks
+# failed, and in (j3) 105 (kept only by registry tag 0.9) was deleted with its children.
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
 # (y8) was added red: the lock failed (exit 1) on the HTTP 404 that GitHub answers for the runs
@@ -414,6 +421,7 @@ cat > "$BIN/crane" <<'STUB'
 #   CRANE_DROP_TAG=<pkg>:<tag>    from the CRANE_DROP_TAG_AT-th (default 2) `crane ls` of <pkg> on, omit <tag>
 #   CRANE_LS_FAIL_AT=<N>          the Nth and later `crane ls` of a package fail (HTTP 500)
 #   CRANE_VERIFY_FAIL=<digest>    once anything was deleted, fetching <digest> fails
+#   CRANE_VERIFY_BODY=<digest>=<file>  once anything was deleted, fetching <digest> prints <file> (exit 0)
 # Digests the gh stub deleted answer MANIFEST_UNKNOWN, as the registry would.
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
@@ -459,6 +467,9 @@ case "$cmd" in
     if [ -s "$STATE/deleted.log" ]; then
       if grep -qF " ${dig}" "$STATE/deleted.log"; then unknown; fi
       if [ "${CRANE_VERIFY_FAIL:-}" = "$dig" ]; then unknown; fi
+      if [ -n "${CRANE_VERIFY_BODY:-}" ] && [ "${CRANE_VERIFY_BODY%%=*}" = "$dig" ]; then
+        cat "${CRANE_VERIFY_BODY#*=}"; exit 0
+      fi
     fi
     [ -f "$FIX/$pkg/manifests/${dig#sha256:}.json" ] || unknown
     cat "$FIX/$pkg/manifests/${dig#sha256:}.json" ;;
@@ -745,6 +756,59 @@ check "(j) multi-ubi9: nothing deleted" "$(deleted_ids multi-ubi9)" ""
 check "(j) single-ubi9 still applied" "$(deleted_ids single-ubi9)" 202
 check_grep "(j) says the tags changed" "multi-ubi9.*(tag|tags) (changed|moved)"
 
+# A jq that cannot read its input stops the package; it never reads as "nothing found". The
+# stub jq below is the real jq ($REAL_JQ), except that a call of the script whose arguments
+# (joined by blanks) match the ERE $JQ_FAIL_RE fails as jq does on unreadable input (exit 5),
+# once $JQ_FAIL_AFTER, if set, is a non-empty file: the plan (written once planning is done)
+# or the gh stub's deleted.log (once a version was deleted). The stubs' own jq calls (on the
+# fixtures) always run. Its message never repeats the arguments, so a reason that quotes it
+# cannot match the ERE in turn.
+JQFAIL="$SANDBOX/jqfail"; mkdir -p "$JQFAIL"
+cat > "$JQFAIL/jq" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in *"$STUB_FIXTURES"*) exec "$REAL_JQ" "$@" ;; esac
+if [[ "$*" =~ $JQ_FAIL_RE ]] && { [ -z "${JQ_FAIL_AFTER:-}" ] || [ -s "$JQ_FAIL_AFTER" ]; }; then
+  echo "jq: error (stub): cannot read the input" >&2
+  exit 5
+fi
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$JQFAIL/jq"
+REAL_JQ_BIN=$(type -P jq)
+# jq_fail <ERE> <file, or '' for always> <run_purge args...>
+jq_fail() {
+  local re=$1 after=$2
+  shift 2
+  REAL_JQ="$REAL_JQ_BIN" JQ_FAIL_RE="$re" JQ_FAIL_AFTER="$after" PATH="$JQFAIL:$PATH" run_purge "$@"
+}
+
+# (j2) The pre-delete checks fail closed: when the tag comparison or the plan's delete list
+#      cannot be read, the package is aborted before any DELETE. The comparison used to put
+#      two `$(jq ...)` outputs side by side, so two failed reads compared equal ("unchanged")
+#      and the DELETEs went ahead; a delete list jq could not read deleted nothing yet left the
+#      package "ok" (exit 0).
+for jc in 'the pre-delete tag comparison@@/tags\.(now\.)?json( |$)@@cannot compare the tags' \
+          "the plan's delete list@@^-r \\.delete\\[\\] @@cannot read the plan's deletions"; do
+  what=${jc%%@@*}; re=${jc#*@@}; re=${re%%@@*}; msg=${jc##*@@}
+  echo ""
+  echo "=== (j2) jq cannot read ${what} ==="
+  jq_fail "$re" "$PLAN" --apply --package multi-ubi9 --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+  check "(j2) ${what}: exit 1, nothing deleted" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "1 0"
+  check "(j2) ${what}: both packages aborted, saying why" \
+    "$(jq -r --arg m "$msg" '[.packages[] | "\(.package) \(.status) \(.reason // "" | contains($m))"] | join(" ")' \
+        "$PLAN" 2> /dev/null || true)" "multi-ubi9 abort true single-ubi9 abort true"
+done
+
+# (j3) A registry tag that cannot be recorded aborts the package: the jq that adds it to the
+#      tag map used to fail unnoticed, so tag 0.9 dropped out of the roots and 105 (which only
+#      that tag keeps) was deleted with its children.
+echo ""
+echo "=== (j3) jq cannot record a registry tag ==="
+jq_fail '^-nc --arg t 0\.9 ' "" --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(j3) exit 1, nothing deleted (105, tagged 0.9, survives)" "$RC $(wc -l < "$STATE/deleted.log" | tr -d ' ')" "1 0"
+check "(j3) multi-ubi9 aborts: its registry tags cannot be resolved" \
+  "$(plan_field multi-ubi9 '"\(.status) \(.reason // "" | startswith("cannot resolve registry tags"))"')" "abort true"
+
 # ---------------------------------------------------------------------------
 # (k) DELETE failures: recorded, processing continues, exit non-zero; children of a failed
 #     parent are not deleted (the parent stays whole).
@@ -864,6 +928,51 @@ check "(l7) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)
 check_grep "(l7) the deleted subject the moved tag now needs is named" "VERIFY FAILED multi-ubi9: $(D 108)"
 check_grep "(l7) restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
 rm -f "$FIX/multi-ubi9/manifests/$(hex "$(D 130)").json" "$FIX/multi-ubi9/manifests/$(hex "$(D 131)").json"
+
+# (l8) Verify reads every manifest it walks strictly. A body that is not JSON, not one JSON
+#      object, or that names a reference which is not a digest fails the verify, like a
+#      manifest that does not resolve, and the packages after it are not applied. jq's error
+#      used to be swallowed (a process substitution, 2> /dev/null): the walk just stopped
+#      there and the verify passed. (An empty digest even crashed the script mid-verify.)
+printf '<html>rate limited</html>\n' > "$STATE/body.html"
+printf '[]\n' > "$STATE/body.array"
+printf 'null\n' > "$STATE/body.null"
+: > "$STATE/body.empty"
+printf '{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [{"digest": ""}]}\n' \
+  > "$STATE/body.badref"
+for vc in "103:html:a body that is not JSON" "101:array:a JSON array" "101:null:JSON null" \
+          "102:empty:an empty body" "101:badref:an index whose child digest is empty"; do
+  v=${vc%%:*}; body=${vc#*:}; body=${body%%:*}; what=${vc#*:*:}
+  echo ""
+  echo "=== (l8) post-apply verify: crane manifest $(D "$v") returns ${what} ==="
+  CRANE_VERIFY_BODY="$(D "$v")=$STATE/body.${body}" run_purge --apply --package multi-ubi9 --package single \
+    --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+  check "(l8) ${what}: exit 1, multi-ubi9's verify failed" "$RC $(plan_field multi-ubi9 .applied.verify)" "1 failed"
+  check_grep "(l8) ${what}: VERIFY FAILED names $(D "$v")" "VERIFY FAILED multi-ubi9: $(D "$v"): "
+  check "(l8) ${what}: the packages after it are not applied" \
+    "$(deleted_ids single)|$(deleted_ids single-ubi9)|$(plan_field single '.not_applied // "" | test("verify failed.*multi-ubi9")')|$(plan_field single-ubi9 '.not_applied // "" | test("verify failed.*multi-ubi9")')" \
+    "||true|true"
+  check_grep "(l8) ${what}: restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+done
+
+# (l9) Verify's own reads fail closed too: when jq cannot compare the tags with the plan's,
+#      read the current tag targets, or read the plan's tagged and pinned roots, the verify
+#      fails. Each used to come back empty: no tag "gone", no root to walk, verify ok.
+for jc in 'compare its tags with the plan@@--slurpfile now ' \
+          'read its current tag targets@@^-r \.\[\] .*/tags\.after\.json$' \
+          "read the plan's tagged and pinned roots@@select\\(\\.why == \"tagged\" or \\.why == \"pinned\"\\)"; do
+  what=${jc%%@@*}; re=${jc#*@@}
+  echo ""
+  echo "=== (l9) post-apply verify: jq cannot ${what} ==="
+  jq_fail "$re" "$STATE/deleted.log" --apply --package multi-ubi9 --package single --package single-ubi9 \
+    --keep-superseded 0 --plan-out "$PLAN"
+  check "(l9) cannot ${what}: all 7 deleted, then exit 1, verify failed" \
+    "$(sorted "$(deleted_ids multi-ubi9)") $RC $(plan_field multi-ubi9 .applied.verify)" "$MULTI_DEL 1 failed"
+  check_grep "(l9) cannot ${what}: VERIFY FAILED says so" "VERIFY FAILED multi-ubi9: cannot ${what}"
+  check "(l9) cannot ${what}: the packages after it are not applied" \
+    "$(deleted_ids single)|$(deleted_ids single-ubi9)|$(plan_field single '.not_applied // "" | test("verify failed.*multi-ubi9")')" \
+    "||true"
+done
 
 # ---------------------------------------------------------------------------
 # (m) Usage errors exit 2 before any API call.
