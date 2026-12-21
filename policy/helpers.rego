@@ -119,16 +119,31 @@ declared_at(n, i) if {
 # What a reference r (from lead_ref) written at instruction i can expand to, as [index, value]:
 # the index is where the value was written, and its own references are resolved there. ENV
 # NB_UID=${NB_UID} reads the NB_UID declared before it, never itself, so a chain always ends.
+#
+# A variable this file gives no value at i may still have one: the base image's ENV (every UBI
+# image sets container and PATH) or a parent stage's (FROM a stage inherits its ENV). So, for
+# such a variable, ${N:+w} and ${N+w} give "" or w, and ${N:-w} and ${N-w} give w or N's own
+# value, left as the bare reference ${N}, which this file does not resolve (fail-closed: each
+# rule decides what an unresolved reference means; in a chained image a bare ${NB_UID} is the
+# parent's). A bare $N or ${N} with no value is left as written.
 _ref_choices(r, i) := _values_at(r[0], i) if r[1] in {"", "?", ":?"}
 
-_ref_choices(r, i) := _values_at(r[0], i) | {[i, r[2]]} if r[1] in {"-", ":-", "=", ":="}
+_ref_choices(r, i) := _values_at(r[0], i) | {[i, r[2]]} if {
+	r[1] in {"-", ":-", "=", ":="}
+	count(_values_at(r[0], i)) > 0
+}
+
+_ref_choices(r, i) := {[i, r[2]], [i, sprintf("${%s}", [r[0]])]} if {
+	r[1] in {"-", ":-", "=", ":="}
+	count(_values_at(r[0], i)) == 0
+}
 
 _ref_choices(r, i) := {[i, r[2]]} if {
 	r[1] in {"+", ":+"}
 	count(_values_at(r[0], i)) > 0
 }
 
-_ref_choices(r, i) := {[i, ""]} if {
+_ref_choices(r, i) := {[i, ""], [i, r[2]]} if {
 	r[1] in {"+", ":+"}
 	count(_values_at(r[0], i)) == 0
 }

@@ -976,6 +976,37 @@ test_remote_add_unset_variable_fails_closed if {
 	}
 }
 
+# A variable this stage does not set can come from the base image or a parent stage (every UBI
+# image sets PATH; FROM a stage inherits its ENV), so ${N:+url} may be the URL, and ${N:-local}
+# may be N's own value, which may be remote (fail-closed). BuildKit fetches both from a stage
+# FROM one that sets ENV U to a URL.
+test_remote_add_unset_variable_expands_both_ways if {
+	parent := [
+		{"Cmd": "from", "Value": ["registry.access.redhat.com/ubi9/ubi:9.8@sha256:abc", "AS", "a"]},
+		{"Cmd": "env", "Value": ["U", "https://example.com/a.tgz", "="]},
+		{"Cmd": "from", "Value": ["a", "AS", "b"]},
+	]
+	every fixture in [
+		_add([], ["${PATH:+https://example.com/a.tgz}", "/tmp/"]),
+		_add([], ["${PATH+https://example.com/a.tgz}", "/tmp/"]),
+		_exec_add([], ["${PATH:+https://example.com/a.tgz}", "/tmp/"]),
+		array.concat(parent, [{"Cmd": "add", "Flags": [], "Value": ["${U:-files/a.tgz}", "/tmp/"]}]),
+		array.concat(parent, [{"Cmd": "add", "Flags": [], "Value": ["${U-files/a.tgz}", "/tmp/"]}]),
+		array.concat(parent, [{"Cmd": "add", "Flags": [], "Value": ["${U:+https://example.com/a.tgz}", "/tmp/"]}]),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+
+	every fixture in [
+		[_ubi_from, _argi("SRC=files/b.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${SRC:-files/a.tgz}", "/tmp/"]}],
+		[_ubi_from, _argi("SRC=x"), {"Cmd": "add", "Flags": [], "Value": ["${SRC:+files/a.tgz}", "/tmp/"]}],
+		_add([], ["files/app-${V:-1.0}.tgz", "/tmp/"]),
+		_add([], ["files/${V:+app}.tgz", "/tmp/"]),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 0 with input as fixture
+	}
+}
+
 test_allows_local_or_pinned_variable_add if {
 	every fixture in [
 		[_ubi_from, _argi("SRC=files/a.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${SRC}", "/tmp/"]}],

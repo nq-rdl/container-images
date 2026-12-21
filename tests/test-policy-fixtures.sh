@@ -24,6 +24,10 @@
 #     without helpers.expand_word fails nonroot-variable-user and nonroot-variable-chain;
 #   - reading words with a backslash escape only (no backtick reading in helpers.shell_words)
 #     fails escape-directive-backtick and escape-directive-backtick-uid;
+#   - expanding ${N:+w} only to "" and ${N:-w} only to w, for a variable the file does not set
+#     (helpers._ref_choices), fails the nonroot-unset-expansion-* cases and
+#     transport-add-unset-expansions; leaving ${N:-w} as written, not as a bare ${N}, for its
+#     unresolved value fails nonroot-variable-chained-default;
 #   - accepting any unresolved USER in a chained image, not only a bare reference to a variable
 #     the stage does not declare, fails nonroot-chained-USER___NB_UID_0 and
 #     nonroot-chained-ARG_NB_UID_USER___NB_UID_; testing the declaration at the USER, not
@@ -263,6 +267,25 @@ $(printf '%s\n' "$form" | tr '|' '\n')
 # expect: [nonroot_user]
 EOF
 done
+
+# A variable the file does not set can come from the base image (every UBI image sets container
+# and PATH), so ${N:+w} can be w and ${N:-w} can be N's own value: each of these can be root
+# (BuildKit gives Config.User=root for the first). One case per form: only the final USER counts.
+# shellcheck disable=SC2016
+for form in 'USER ${container:+r}oot' 'ENV R=${PATH:+r}|USER ${R}oot' 'USER ${U:-1001}'; do
+  run_case "nonroot-unset-expansion-$(printf '%s' "$form" | tr -c 'A-Za-z0-9' '_')" policy-fixture <<EOF
+FROM ${UBI}
+$(printf '%s\n' "$form" | tr '|' '\n')
+# expect: [nonroot_user]
+EOF
+done
+
+# In a chained image, ${NB_UID:-1000} is the parent's NB_UID or 1000.
+run_case nonroot-variable-chained-default policy-fixture <<'EOF'
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+FROM ${BASE_CONTAINER}
+USER ${NB_UID:-1000}
+EOF
 
 echo "=== waivers ==="
 
@@ -749,7 +772,26 @@ ADD \${SRC} /tmp/
 ADD "\${SRC}" /tmp/d.tgz
 ADD ["\${SRC}", "/tmp/e.tgz"]
 ADD files/app-\${UNSET_VERSION}.tgz /tmp/
+ADD files/app-\${UNSET_VERSION:-1.0}.tgz /tmp/
 ADD --checksum=sha256:${SUM} \${ARCHIVE_URL} /tmp/
+USER 1001
+EOF
+
+# A variable the stage does not set can come from the base image or a parent stage: ${PATH:+url}
+# may be the URL, and ${U:-local} may be U's own value, here the parent stage's URL.
+run_case transport-add-unset-expansions policy-fixture <<EOF
+FROM ${UBI} AS parent
+ENV U=https://example.com/parent.tgz
+FROM parent AS child
+# expect: [no_remote_add]
+ADD \${PATH:+https://example.com/a.tgz} /tmp/
+# expect: [no_remote_add]
+ADD ["\${PATH:+https://example.com/b.tgz}", "/tmp/"]
+# expect: [no_remote_add]
+ADD \${U:-files/c.tgz} /tmp/
+# expect: [no_remote_add]
+ADD \${U:+https://example.com/d.tgz} /tmp/
+FROM ${UBI}
 USER 1001
 EOF
 

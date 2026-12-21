@@ -128,12 +128,39 @@ test_allows_variable_that_resolves_to_nonroot if {
 		[_from_ubi, _nr_arg("NB_UID=\"1000\""), _nr_env("NB_UID", "${NB_UID}"), _user("${NB_UID}")],
 		[_from_ubi, _nr_arg("SPARK_UID=185"), _nr_arg("SPARK_GID=185"), _user("${SPARK_UID}:${SPARK_GID}")],
 		[_nr_arg("U=1001"), _from_ubi, _nr_arg("U"), _user("${U}")],
-		[_from_ubi, _user("${U:-1001}")],
 		[_from_ubi, _nr_arg("U=1001"), _user("${U}:0")],
 		[_from_ubi, _nr_arg("U=1001"), _user("x${U}")],
 	] {
 		count(_nr(deny)) == 0 with input as fixture
 	}
+}
+
+# A variable this file does not set can still be set by the base image or a parent stage (every
+# UBI image sets container and PATH), so ${N:+w} and ${N+w} can give "" or w, and ${N:-w} and
+# ${N-w} can give w or N's own value, which only the parent knows (fail-closed). BuildKit gives
+# Config.User=root for USER ${container:+r}oot FROM a UBI image.
+test_unset_variable_expands_both_ways if {
+	every fixture in [
+		[_from_ubi, _user("${container:+r}oot")],
+		[_from_ubi, _user("${container+r}oot")],
+		[_from_ubi, _nr_env("R", "${PATH:+r}"), _user("${R}oot")],
+		[_from_ubi, _user("${HOME:+0}")],
+		[_from_ubi, _user("${U:-1001}")],
+		[_from_ubi, _user("${U-1001}")],
+		[_from_ubi, _nr_arg("U"), _user("${U:-1001}")],
+		[_base_arg, _from_chained, _user("${NB_UID:+0}")],
+		[_base_arg, _from_chained, _nr_arg("NB_UID"), _user("${NB_UID:-1000}")],
+	] {
+		count(_nr(deny)) == 1 with input as fixture
+	}
+
+	# In a chained image ${NB_UID:-1000} is the parent's NB_UID or 1000, like a bare ${NB_UID}.
+	count(_nr(deny)) == 0 with input as [_base_arg, _from_chained, _user("${NB_UID:-1000}")]
+	count(_nr(deny)) == 0 with input as [_base_arg, _from_chained, _nr_env("NB_UID", "${NB_UID:-1000}"), _user("${NB_UID}")]
+
+	# A variable the stage sets is read from its values.
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("U=1001"), _user("${U:+1001}")]
+	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("U=1001"), _user("${U:-1002}")]
 }
 
 # A chained image's variables can come from the parent's ENV (NB_UID in the notebook chain),
@@ -162,7 +189,7 @@ test_denies_root_built_from_any_reference if {
 			count(_nr(deny)) == 1 with input as array.concat(pre, tail)
 		}
 	}
-	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: r${X}, which this file sets to root (E8: restrict administrative privileges)"} with input as [_base_arg, _from_chained, _nr_arg("X=oot"), _user("r${X}")]
+	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: r${X}, which can expand to root (E8: restrict administrative privileges)"} with input as [_base_arg, _from_chained, _nr_arg("X=oot"), _user("r${X}")]
 }
 
 # Each reference is resolved where it was written: ENV U=${A} reads A as it was at that ENV, not
@@ -220,7 +247,7 @@ test_chained_image_accepts_only_a_bare_parent_variable if {
 }
 
 test_variable_user_messages if {
-	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: ${U}, which this file sets to root (E8: restrict administrative privileges)"} with input as [_from_ubi, _nr_arg("U=root"), _user("${U}")]
+	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: ${U}, which can expand to root (E8: restrict administrative privileges)"} with input as [_from_ubi, _nr_arg("U=root"), _user("${U}")]
 	_nr(deny) == {"[nonroot_user] Final stage USER ${U} is not set to a non-root user in this file (a variable it uses has no value here, so the build can make it root); give it a non-root ARG default or ENV value, or use a literal UID (E8: restrict administrative privileges)"} with input as [_from_ubi, _user("${U}")]
 }
 

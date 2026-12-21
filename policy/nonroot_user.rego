@@ -15,6 +15,9 @@ import data.helpers
 #   parser does not report (USER r`oot; helpers.shell_words).
 # - Every reference is expanded, wherever it sits (USER r${X} with ARG X=oot is root) and
 #   through chains of ARG and ENV values, each read where it was written.
+# - A variable this file does not set can still have a value from the base image (every UBI
+#   image sets container and PATH), so ${N:+w} reads as "" and as w, and ${N:-w} as w and as N
+#   (helpers.expand_word): USER ${container:+r}oot is root.
 # - A variable this file does not set: in a final stage built FROM a UBI image it is empty or a
 #   --build-arg, either of which can be root, so it is denied (fail-closed). In a chained image
 #   (FROM ${BASE_CONTAINER} or ghcr.io/nq-rdl/...) the parent's ENV, which conftest cannot see,
@@ -107,7 +110,7 @@ deny contains msg if {
 	_final_user_root
 	contains(final_user, "$")
 	not waived("nonroot_user")
-	msg := sprintf("[nonroot_user] Final stage USER must not be root, got: %s, which this file sets to root (E8: restrict administrative privileges)", [final_user])
+	msg := sprintf("[nonroot_user] Final stage USER must not be root, got: %s, which can expand to root (E8: restrict administrative privileges)", [final_user])
 }
 
 deny contains msg if {

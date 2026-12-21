@@ -596,8 +596,11 @@ deny contains msg if {
 # ARG defaults and ENV values its stage can see give it (helpers.expand_word); a remote value
 # counts like a literal one. A value with a part the stage does not set, where the text before
 # that part could still begin a remote URL ("" for ${UNSET}, "http" for http${S}://...), may
-# be remote and is denied too (fail-closed). A local source with a variable later in it
-# (files/app-${VERSION}.tgz) is not affected. A --build-arg override is not seen.
+# be remote and is denied too (fail-closed). A variable the stage does not set may come from the
+# base image or a parent stage, so ${PATH:+https://...} reads as the URL too, and ${U:-local}
+# as U itself. A local source with a variable later in it (files/app-${VERSION}.tgz) is not
+# affected. A --build-arg override is not seen, nor an ENV inherited from the base image or a
+# parent stage for a variable the stage also declares with ARG (the ENV wins at build time).
 _remote_url := `(?i)^(?:https?://|git://|git@|ssh://)`
 
 _remote_schemes := ["https://", "http://", "git://", "ssh://", "git@"]
@@ -618,14 +621,20 @@ deny contains msg if {
 	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, _add_shown(src, v), _remote_add_fix(label, instr)])
 }
 
+# Once a value is a remote URL, the rule above reports the source; this one adds nothing.
 deny contains msg if {
 	some [label, instr, i, src] in _add_sources
+	not _some_value_remote(src, i)
 	some v in helpers.expand_word(src, i)
-	not regex.match(_remote_url, v)
 	_unset_may_be_remote(v)
 	not _has_checksum(instr, i)
 	not waived("no_remote_add")
 	msg := sprintf("[no_remote_add] %s %s %s, and its variables do not resolve in this stage, so it may be a remote URL; give them local defaults, add --checksum=sha256:<digest>, or COPY the file (supply-chain integrity)", [label, src, _checksum_said(instr)])
+}
+
+_some_value_remote(src, i) if {
+	some v in helpers.expand_word(src, i)
+	regex.match(_remote_url, v)
 }
 
 _add_shown(src, v) := src if src == v
