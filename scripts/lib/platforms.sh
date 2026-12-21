@@ -7,13 +7,13 @@
 #
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
 # only the functions below. index_platforms and missing_platforms need jq >= 1.6 on PATH;
-# declared_platforms needs only awk and grep.
+# declared_platforms needs only a POSIX awk. Bash 3.2 (macOS /bin/bash) and BSD userland suffice.
 #
 # Exit status of every function:
 #   0  success (result on stdout, nothing on stderr)
 #   1  the input is bad: a verdict on the data (reason on stderr, nothing on stdout)
 #   2  the check could not run: jq is missing or failed (jq too old, a crash, a platforms.jq that
-#      does not compile), or awk/grep failed for declared_platforms. The reason ("cannot be
+#      does not compile), or awk failed for declared_platforms. The reason ("cannot be
 #      checked: ...", with jq's own error text) is on stderr. Callers that act on a data verdict
 #      (base-drift skips the image) must fail on 2.
 # On failure the reason is worded to follow the image reference (the file path for
@@ -37,12 +37,20 @@
 #
 #   declared_platforms <image.yaml>
 #       Prints the platforms image.yaml declares, one per line, in file order: the items of the
-#       top-level `platforms:` block sequence (indented `- item` lines; quotes and comments
-#       stripped), or linux/amd64 when the file has no top-level `platforms:` key (the default
-#       every base-pin check uses). Status 1 when the file does not exist ("not found") or has
-#       a `platforms:` key from which no item parses: a flow sequence (`platforms: [a, b]`),
-#       unindented items or an empty list ("has a 'platforms:' key but none parsed ..."), so
-#       an unreadable declaration fails rather than silently checking linux/amd64 only.
+#       top-level platforms key's block sequence (`- item` lines at one indentation; quotes and
+#       comments stripped), or linux/amd64 when the file has no top-level platforms key (the
+#       default every base-pin check uses). The key may be spelled `platforms:`,
+#       `"platforms":` or `'platforms':`, with spaces before the colon. Status 1, so that a
+#       declaration this reader cannot follow fails rather than silently checking linux/amd64
+#       only, when the file does not exist ("not found"), or when it has
+#         * a platforms key with a value on its line (a flow sequence, anchor, alias, tag, block
+#           scalar, scalar or null), a key-like line YAML may read differently, or a key with no
+#           items ("has a 'platforms:' key but none parsed ...");
+#         * a second top-level platforms key ("has more than one top-level 'platforms:' key ...");
+#         * an item that is not an os/arch-shaped plain or quoted scalar at the first item's
+#           indentation ("has a 'platforms:' item this reader cannot parse ...");
+#         * no platforms key but a column-0 flow mapping, `? ` explicit key or `<<` merge key that
+#           could hold one ("cannot tell whether it declares platforms ...").
 #       The workflows read image.yaml with yq (`(.platforms // ["linux/amd64"])[]`) instead.
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -100,26 +108,77 @@ missing_platforms() {
 }
 
 declared_platforms() {
-  local yaml=$1 out rc=0
+  local yaml=$1 out
   if [ ! -f "$yaml" ]; then
     printf '%s\n' "not found" >&2; return 1
   fi
-  out=$(awk '
-    /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
-    inblk && /^[^[:space:]#]/  { inblk=0 }
-    inblk && /^[[:space:]]*-[[:space:]]*/ {
-      sub(/^[[:space:]]*-[[:space:]]*/, ""); sub(/#.*$/, ""); gsub(/["[:space:]]/, "")
-      if ($0 != "") print
+  # POSIX awk only (gawk, mawk, busybox and the BSD awk of macOS), in the C locale so it works on
+  # bytes (CR and a UTF-8 BOM are dropped). It prints "ok" and then the platforms, or a single
+  # "error <reason>" line; the header above lists what it accepts. key_like matches every
+  # column-0 line that may be a platforms key, key only the spellings it reads; blank and
+  # comment lines never end the block, and any other line in it must be an item.
+  out=$(LC_ALL=C awk -v sq="'" '
+    function bad(msg) { err = msg; exit }
+    function item_error() {
+      bad("has a " K " item this reader cannot parse (line " NR ": " line "); write the list as " \
+          sq "  - os/arch" sq " lines at one indentation")
+    }
+    BEGIN {
+      K        = sq "platforms:" sq
+      key_like = "^[\"" sq "]?platforms[\"" sq "]?[ \t]*:"
+      key      = "^(platforms|\"platforms\"|" sq "platforms" sq ")[ \t]*:([ \t]|$)"
+      plain    = "^[A-Za-z0-9][A-Za-z0-9._/-]*$"
+      none     = "has a " K " key but none parsed (only block-sequence supported)"
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (NR == 1 && index(line, "\357\273\277") == 1) line = substr(line, 4)
+      if (line ~ /^[ \t]*(#.*)?$/) next
+      if (inblk) {
+        if (line ~ /^-([ \t]|$)/) item_error()
+        if (line ~ /^[ \t]/) {
+          if (line !~ /^ +-([ \t]|$)/) item_error()
+          match(line, /^ +/)
+          if (indent == 0) indent = RLENGTH
+          else if (RLENGTH != indent) item_error()
+          val = substr(line, RLENGTH + 2)
+          sub(/^[ \t]+/, "", val); sub(/[ \t]+#.*$/, "", val); sub(/[ \t]+$/, "", val)
+          if (val ~ /^"[^"]*"$/ || val ~ ("^" sq "[^" sq "]*" sq "$"))
+            val = substr(val, 2, length(val) - 2)
+          if (val !~ plain) item_error()
+          items[++n] = val
+          next
+        }
+        inblk = 0
+      }
+      if (line ~ key_like) {
+        if (keyline) bad("has more than one top-level " K " key (lines " keyline " and " NR ")")
+        keyline = NR
+        rest = line
+        sub(/^[^:]*:/, "", rest); sub(/^[ \t]+/, "", rest)
+        if (line !~ key || (rest != "" && rest !~ /^#/))
+          bad(none ": line " NR ": " line)
+        inblk = 1
+      } else if (!opaque && (line ~ /^[{]/ || line ~ /^[?]([ \t]|$)/ || line ~ /^<<[ \t]*:/)) {
+        opaque = "line " NR ": " line
+      }
+    }
+    END {
+      if (err != "") { print "error " err; exit }
+      if (!keyline) {
+        if (opaque) print "error cannot tell whether it declares platforms (" opaque ")"
+        else { print "ok"; print "linux/amd64" }
+        exit
+      }
+      if (n == 0) { print "error " none; exit }
+      print "ok"
+      for (i = 1; i <= n; i++) print items[i]
     }
   ' "$yaml") || { printf '%s\n' "cannot be checked: awk failed" >&2; return 2; }
-  if [ -z "$out" ]; then
-    grep -qE '^platforms:' "$yaml" || rc=$?
-    case "$rc" in
-      0) printf '%s\n' "has a 'platforms:' key but none parsed (only block-sequence supported)" >&2
-         return 1 ;;
-      1) out="linux/amd64" ;;
-      *) printf '%s\n' "cannot be checked: grep failed" >&2; return 2 ;;
-    esac
-  fi
-  printf '%s\n' "$out"
+  case "$out" in
+    ok$'\n'*) printf '%s\n' "${out#ok$'\n'}" ;;
+    "error "*) printf '%s\n' "${out#error }" >&2; return 1 ;;
+    *) printf '%s\n' "cannot be checked: unexpected awk output" >&2; return 2 ;;
+  esac
 }

@@ -25,8 +25,9 @@
 #   * Containerfile lacks @sha256: in BASE_CONTAINER                -> SKIP (not a chained image)
 # Platform coverage, checked only when the digest changed and before the file is touched (the
 # same rules as the guard; scripts/lib/platforms.sh):
-#   * sibling image.yaml missing, or a `platforms:` key that parses to nothing (e.g. a flow
-#     sequence); no key means linux/amd64                         -> FAIL
+#   * sibling image.yaml missing, or a platforms declaration declared_platforms cannot follow
+#     (a flow sequence, anchor, tag, second key, ...; quoted or spaced key spellings are read);
+#     no key means linux/amd64                                     -> FAIL
 #   * `crane manifest <repo>@<new digest>` fails                    -> FAIL (fail-closed)
 #   * new digest is not a non-empty image index, or its runnable
 #     platforms miss a declared one (variant-aware: arm = arm/v7)   -> FAIL

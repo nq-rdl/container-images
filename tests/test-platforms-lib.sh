@@ -312,7 +312,7 @@ run_declared $'platforms: # build targets\n  # a comment line inside the block\n
 ok_is "quotes, comments and extra spaces are stripped" "$(printf 'linux/amd64\nlinux/arm/v7')"
 # Valid YAML that the awk reader does not take: it fails loudly rather than defaulting.
 run_declared $'platforms:\n- linux/amd64\n'
-err_has "unindented '- item' lines -> error, not the default" "has a 'platforms:' key but none parsed"
+err_has "unindented '- item' lines -> error, not the default" "has a 'platforms:' item this reader cannot parse (line 2: - linux/amd64)"
 run_declared $'name: x\ntags:\n  - latest\n'
 ok_is "no platforms: key -> linux/amd64 default" "linux/amd64"
 run_declared $'name: x\nbuild:\n  platforms:\n    - linux/arm64\n'
@@ -324,6 +324,88 @@ err_has "platforms: key with no items -> error" "has a 'platforms:' key but none
 rc=0; OUT=$(declared_platforms "$TMPD/does-not-exist.yaml" 2>"$ERRF") || rc=$?
 ERR=$(cat "$ERRF"); RC=$rc
 err_has "missing file -> error" "not found"
+
+# Every other spelling YAML (and yq, which build.yml uses) reads as the top-level platforms key is
+# either read the same way or refused: a declared linux/arm64 must never turn into the
+# linux/amd64 default. TDD (PR #123 review): written before the reader knew any key but a plain
+# `platforms:`. Against that reader 35 of the 39 cases below failed (it took the default, read
+# the first of two keys, or kept quotes, anchors and tags as part of a platform) and the
+# unindented-item case above had the old message; CRLF, the deeper indentation, the
+# commented-out items and the repo-wide check passed before and after.
+echo ""
+echo "=== declared_platforms: other spellings of the platforms key are read, never defaulted ==="
+while IFS='|' read -r label text; do
+  run_declared "$(printf '%b' "$text")"
+  ok_is "$label -> its items, not the default" "$(printf 'linux/amd64\nlinux/arm64')"
+done <<'TABLE'
+double-quoted key "platforms":|name: x\n"platforms":\n  - linux/amd64\n  - linux/arm64\n
+single-quoted key 'platforms':|name: x\n'platforms':\n  - linux/amd64\n  - linux/arm64\n
+space before the colon (platforms :)|name: x\nplatforms :\n  - linux/amd64\n  - linux/arm64\n
+quoted key, space and comment ("platforms" :  # c)|"platforms" :  # c\n  - linux/amd64\n  - linux/arm64\n
+single-quoted items|platforms:\n  - 'linux/amd64'\n  - 'linux/arm64'\n
+deeper indentation, blank line inside the block|platforms:\n\n    - linux/amd64\n\n    - linux/arm64\nname: x\n
+CRLF line endings|name: x\r\nplatforms:\r\n  - linux/amd64\r\n  - linux/arm64\r\n
+UTF-8 byte order mark before the key|\0357\0273\0277platforms:\n  - linux/amd64\n  - linux/arm64\n
+TABLE
+
+echo ""
+echo "=== declared_platforms: a top-level platforms key the reader cannot parse is an error ==="
+while IFS='|' read -r label text want; do
+  run_declared "$(printf '%b' "$text")"
+  err_has "$label -> error, not the default" "$(printf '%b' "$want")"
+done <<'TABLE'
+quoted key, flow sequence|"platforms": [linux/arm64]\n|has a 'platforms:' key but none parsed (only block-sequence supported): line 1: "platforms": [linux/arm64]
+spaced key, flow sequence|platforms : [linux/arm64]\n|has a 'platforms:' key but none parsed (only block-sequence supported): line 1: platforms : [linux/arm64]
+empty flow sequence|platforms: []\n|has a 'platforms:' key but none parsed (only block-sequence supported): line 1: platforms: []
+anchored list (platforms: &p)|platforms: &p\n  - linux/arm64\n|line 1: platforms: &p
+alias (platforms: *p)|x: &p\n  - linux/arm64\nplatforms: *p\n|line 3: platforms: *p
+tagged list (platforms: !!seq)|platforms: !!seq\n  - linux/arm64\n|line 1: platforms: !!seq
+literal block scalar|platforms: \x7c\n  linux/arm64\n|line 1: platforms: \x7c
+plain scalar|platforms: linux/arm64\n|line 1: platforms: linux/arm64
+explicit null|platforms: ~\n|line 1: platforms: ~
+no space after the colon|platforms:[linux/arm64]\n|line 1: platforms:[linux/arm64]
+mismatched key quotes|"platforms':\n  - linux/arm64\n|line 1: "platforms':
+key twice|platforms:\n  - linux/amd64\nname: x\n'platforms':\n  - linux/arm64\n|has more than one top-level 'platforms:' key (lines 1 and 4)
+only commented-out items|platforms:\n  # - linux/arm64\nname: x\n|has a 'platforms:' key but none parsed
+flow-mapping document|{"name": "x", "platforms": ["linux/arm64"]}\n|cannot tell whether it declares platforms (line 1: {"name": "x", "platforms": ["linux/arm64"]})
+merge key|base: &b\n  platforms:\n    - linux/arm64\n<<: *b\n|cannot tell whether it declares platforms (line 4: <<: *b)
+explicit key (? platforms)|? platforms\n: [linux/arm64]\n|cannot tell whether it declares platforms (line 1: ? platforms)
+TABLE
+
+echo ""
+echo "=== declared_platforms: an item the reader cannot parse is an error ==="
+while IFS='|' read -r label text want; do
+  run_declared "$(printf '%b' "$text")"
+  err_has "$label -> error" "has a 'platforms:' item this reader cannot parse ($(printf '%b' "$want"))"
+done <<'TABLE'
+'-' without a space (a scalar, not an item)|platforms:\n  -linux/arm64\n|line 2:   -linux/arm64
+continuation line|platforms:\n  - linux/amd64\n    linux/arm64\n|line 3:     linux/arm64
+item indented deeper than the first|platforms:\n  - linux/amd64\n    - linux/arm64\n|line 3:     - linux/arm64
+item indented less than the first|platforms:\n    - linux/amd64\n  - linux/arm64\n|line 3:   - linux/arm64
+unindented item after indented ones|platforms:\n  - linux/amd64\n- linux/arm64\n|line 3: - linux/arm64
+nested flow sequence item|platforms:\n  - [linux/arm64]\n|line 2:   - [linux/arm64]
+anchored item|platforms:\n  - &a linux/arm64\n|line 2:   - &a linux/arm64
+alias item|platforms:\n  - *a\n|line 2:   - *a
+tagged item|platforms:\n  - !!str linux/arm64\n|line 2:   - !!str linux/arm64
+mapping item|platforms:\n  - os: linux\n|line 2:   - os: linux
+unterminated quote|platforms:\n  - "linux/arm64\n|line 2:   - "linux/arm64
+empty item|platforms:\n  -\n  - linux/arm64\n|line 2:   -
+'#' inside the value (not a comment)|platforms:\n  - linux/arm64#v8\n|line 2:   - linux/arm64#v8
+nested sequence item|platforms:\n  - - linux/arm64\n|line 2:   - - linux/arm64
+TABLE
+
+# The checks run declared_platforms on every image in the repo: none may trip the stricter reader.
+echo ""
+echo "=== declared_platforms: every images/*/image.yaml in the repo parses ==="
+bad=""
+for y in "$REPO_ROOT"/images/*/image.yaml; do
+  declared_platforms "$y" >/dev/null 2>"$ERRF" || bad="$bad ${y#"$REPO_ROOT"/}: $(cat "$ERRF");"
+done
+if [ -z "$bad" ]; then
+  pass_case "every images/*/image.yaml parses"
+else
+  fail_case "image.yaml file(s) declared_platforms refuses:$bad"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

@@ -38,6 +38,10 @@
 # (s) a jq that is on PATH but fails at run time is reported as a jq failure; it FAILED while the
 # library turned any jq failure into "is not a non-empty image index". (r8) a malformed index entry
 # is blamed on the index; it FAILED while every malformed platform was reported as image.yaml's.
+# (t) quoted / spaced platforms keys and an anchored list (PR #123 review): against the reader
+# that knew only a plain `platforms:` key, (t1)-(t3) PASSED an index without the declared
+# linux/arm64 (the key was read as absent, so only the linux/amd64 default was checked) and (t4)
+# failed without naming the line: 79 passed, 10 failed.
 #
 # The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
 # temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
@@ -498,6 +502,33 @@ RUN_PATH="$STUBBIN:$SANDBOX/badjqbin:$TOOLBIN" run_guard strict
 expect "(s) failing jq: FAIL, exit 1, jq's error reported" 1 \
   "^FAIL: images/child/Containerfile: $R@$DG cannot be checked: jq failed: jq: error: simulated failure"
 refute "(s) failing jq: not blamed on the index" 'is not a non-empty image index'
+
+echo ""
+echo "=== (t) image.yaml: quoted or spaced platforms keys are read; unparseable ones FAIL ==="
+# Each spelling is the top-level platforms key to YAML (and to yq in build.yml). Read as "no key",
+# the declared linux/arm64 would become the linux/amd64 default, which an amd64-only index passes.
+while IFS='|' read -r label key; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf 'name: test\n%s\n  - linux/amd64\n  - linux/arm64\n' "$key" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 unknown/unknown
+  run_guard
+  expect "$label, index amd64 only: FAIL, arm64 missing" 1 \
+    "^FAIL: images/child/Containerfile: $R@$DG missing linux/arm64 \(has: linux/amd64\)$"
+  refute "$label: no PASS" '^PASS: '
+done <<'TABLE'
+(t1) "platforms": (double-quoted key)|"platforms":
+(t2) 'platforms': (single-quoted key)|'platforms':
+(t3) platforms : (space before the colon)|platforms :
+TABLE
+reset_case
+make_cf child "$R:1.0@$DG"
+printf 'name: test\nplatforms: &p\n  - linux/amd64\n  - linux/arm64\n' > "$REPO/images/child/image.yaml"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+run_guard
+expect "(t4) anchored platforms list: FAIL, exit 1" 1 \
+  "^FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' key but none parsed .*: line 2: platforms: &p$"
+no_calls "(t4) anchored platforms list: no registry call"
 
 # ---------------------------------------------------------------------------
 echo ""

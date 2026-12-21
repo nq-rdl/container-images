@@ -31,6 +31,7 @@
 # without jq (39 passed, 47 failed); (r1), (t) and (u) passed before and after:
 #   (l) index misses a declared platform  (m) single-platform manifest  (n) empty index
 #   (o) crane manifest fails              (p) image.yaml missing        (q) flow-sequence platforms
+#   (q2) quoted/spaced platforms key      (q3) anchored, quoted flow or duplicate platforms key
 #   (r) no platforms: key -> linux/amd64  (s) manifest fetched as repo@digest, never repo:tag@digest
 #   (t) two platforms, arm64 as arm64/v8  (u) already pinned -> no manifest call
 #   (v) one image refused, another repinned in the same run (exit 1)
@@ -42,6 +43,11 @@
 # tests of the already-correct refusal of a failing missing_platforms: with its call mutated to
 # `missing=$(missing_platforms ... 2>/dev/null || true)` the suite went 86 passed, 12 failed (all
 # of (z1)-(z3); before they existed that mutant survived).
+# (q2)-(q3) were added after review (PR #123): against the image.yaml reader that knew only a
+# plain `platforms:` key the suite went 109 passed, 23 failed. It read the quoted and spaced keys
+# of (q2) as "no key", so the linux/amd64 default let an index without the declared linux/arm64
+# through (REPIN, exit 0); it repinned the quoted flow list and the duplicate key of (q3) the same
+# way, and refused the anchored list only with a message that did not name the line.
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/scripts/repin-chained-base.sh"
@@ -699,6 +705,45 @@ if [ -z "$(manifest_calls)" ]; then
 else
   fail_case "(q) flow-sequence platforms: manifest fetched anyway: $(manifest_calls)"
 fi
+
+echo ""
+echo "=== (q2) quoted or spaced platforms key declaring linux/arm64, index amd64 only -> refused ==="
+# Each spelling is the top-level platforms key to YAML (and to yq in build.yml). Read as "no key",
+# it would become the linux/amd64 default, which this amd64-only index satisfies.
+while IFS='|' read -r label key; do
+  reset_images
+  make_cf "test-img-q2" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+  printf 'name: test\n%s\n  - linux/amd64\n  - linux/arm64\n' "$key" > "$SANDBOX/images/test-img-q2/image.yaml"
+  ORIGINAL_CONTENT=$(file_content "test-img-q2")
+  CRANE_MODE=new_digest run_script_rc "images/test-img-q2"
+  assert_refused "(q2) $label" "test-img-q2" "$ORIGINAL_CONTENT" \
+    "^ERROR: images/test-img-q2/Containerfile .*${NEW_REF} missing linux/arm64 \(has: linux/amd64\)"
+done <<'TABLE'
+"platforms": (double-quoted key)|"platforms":
+'platforms': (single-quoted key)|'platforms':
+platforms : (space before the colon)|platforms :
+TABLE
+
+echo ""
+echo "=== (q3) a platforms key the reader cannot parse -> refused before any manifest call ==="
+# label | image.yaml (printf %b) | ERE the output must match
+while IFS='|' read -r label body re; do
+  reset_images
+  make_cf "test-img-q3" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+  printf '%b' "$body" > "$SANDBOX/images/test-img-q3/image.yaml"
+  ORIGINAL_CONTENT=$(file_content "test-img-q3")
+  CRANE_MODE=new_digest run_script_rc "images/test-img-q3"
+  assert_refused "(q3) $label" "test-img-q3" "$ORIGINAL_CONTENT" "^ERROR: images/test-img-q3/Containerfile .*image\.yaml $re"
+  if [ -z "$(manifest_calls)" ]; then
+    pass_case "(q3) $label: no manifest fetched"
+  else
+    fail_case "(q3) $label: manifest fetched anyway: $(manifest_calls)"
+  fi
+done <<'TABLE'
+anchored list|name: test\nplatforms: &p\n  - linux/amd64\n  - linux/arm64\n|has a 'platforms:' key but none parsed .*: line 2: platforms: &p$
+quoted key, flow sequence|name: test\n"platforms": [linux/amd64, linux/arm64]\n|has a 'platforms:' key but none parsed .*: line 2: "platforms": \[
+key twice|platforms:\n  - linux/amd64\n'platforms':\n  - linux/arm64\n|has more than one top-level 'platforms:' key \(lines 1 and 3\)
+TABLE
 
 echo ""
 echo "=== (r) image.yaml without a platforms: key -> linux/amd64 default is checked ==="
