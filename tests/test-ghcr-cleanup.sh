@@ -48,6 +48,10 @@
 # (o10) was added red: a young or tagged referrer kept, but its old subject index (and that
 # index's children) were deleted when another orphan held the superseded slot, and a kept
 # referrer with an unlisted subject did not abort: all 5 checks failed.
+# (l3)-(l5) were added red: the post-apply verify walked only the planning-time tagged and
+# pinned digests, so a tag moved after the pre-delete check to a new index that reuses deleted
+# child 109, a tag removed after that check, or a tag listing that failed all passed the verify
+# (exit 0): 12 checks failed. Verify now lists and resolves the tags again.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -308,7 +312,10 @@ cat > "$BIN/crane" <<'STUB'
 # Stub crane: ls / digest / manifest from fixtures; logs every call to $STUB_STATE/crane.log.
 #   fixtures/<pkg>/unauthorized   digests whose manifest fetch fails with UNAUTHORIZED
 #   fixtures/<pkg>/http404        digests whose manifest fetch gets a bare 404 (no error body)
-#   CRANE_MOVE_TAG=<pkg>:<tag>=<digest>  from the 2nd `crane digest` of that tag on, return <digest>
+#   CRANE_MOVE_TAG=<pkg>:<tag>=<digest>  from the Nth `crane digest` of that tag on, return <digest>
+#   CRANE_MOVE_TAG_AT=<N>         ...N for CRANE_MOVE_TAG (default 2: plan 1, pre-delete check 2, verify 3)
+#   CRANE_DROP_TAG=<pkg>:<tag>    from the CRANE_DROP_TAG_AT-th (default 2) `crane ls` of <pkg> on, omit <tag>
+#   CRANE_LS_FAIL_AT=<N>          the Nth and later `crane ls` of a package fail (HTTP 500)
 #   CRANE_VERIFY_FAIL=<digest>    once anything was deleted, fetching <digest> fails
 # Digests the gh stub deleted answer MANIFEST_UNKNOWN, as the registry would.
 set -euo pipefail
@@ -320,12 +327,20 @@ rest="${ref#ghcr.io/"${ORG}"/}"
 unknown() { echo "MANIFEST_UNKNOWN: manifest unknown; $ref" >&2; exit 1; }
 case "$cmd" in
   ls)
+    f="$STATE/count.ls.${rest}"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
+    if [ -n "${CRANE_LS_FAIL_AT:-}" ] && [ "$n" -ge "$CRANE_LS_FAIL_AT" ]; then
+      echo "GET https://ghcr.io/v2/${rest}/tags/list: unexpected status code 500 Internal Server Error" >&2; exit 1
+    fi
     [ -f "$FIX/$rest/tags.json" ] || { echo "NAME_UNKNOWN: repository name not known" >&2; exit 1; }
-    jq -r 'keys_unsorted[]' "$FIX/$rest/tags.json" ;;
+    drop=""
+    if [ -n "${CRANE_DROP_TAG:-}" ] && [ "${CRANE_DROP_TAG%%:*}" = "$rest" ] && [ "$n" -ge "${CRANE_DROP_TAG_AT:-2}" ]; then
+      drop="${CRANE_DROP_TAG#*:}"
+    fi
+    jq -r --arg drop "$drop" 'keys_unsorted[] | select(. != $drop)' "$FIX/$rest/tags.json" ;;
   digest)
     pkg="${rest%%:*}"; tag="${rest#*:}"
     f="$STATE/count.digest.${pkg}.${tag}"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
-    if [ -n "${CRANE_MOVE_TAG:-}" ] && [ "${CRANE_MOVE_TAG%%=*}" = "${pkg}:${tag}" ] && [ "$n" -ge 2 ]; then
+    if [ -n "${CRANE_MOVE_TAG:-}" ] && [ "${CRANE_MOVE_TAG%%=*}" = "${pkg}:${tag}" ] && [ "$n" -ge "${CRANE_MOVE_TAG_AT:-2}" ]; then
       echo "${CRANE_MOVE_TAG#*=}"; exit 0
     fi
     d=$(jq -r --arg t "$tag" '.[$t] // empty' "$FIX/$pkg/tags.json" 2>/dev/null || true)
@@ -606,6 +621,44 @@ for vc in "112:the repo-pinned root" "113:the child of the repo-pinned root"; do
   check_grep "(l2) ${v}: the missing digest is named" "VERIFY FAILED multi-ubi9: $(D "$v")"
   check_grep "(l2) ${v}: restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
 done
+
+# ---------------------------------------------------------------------------
+# (l3) Post-apply verify checks the tags as they are NOW, not as they were planned: a tag that
+#      moved after the pre-delete check to a new index (130, pushed after planning, so not in
+#      the listing) that reuses deleted child 109 fails the verify. So does a tag that is gone
+#      (0.9 removed after the pre-delete check), and a tag listing that fails.
+# ---------------------------------------------------------------------------
+idx multi-ubi9 130 102=linux/amd64 109=linux/arm64   # a manifest in the registry, not in the listing
+echo ""
+echo "=== (l3) a tag moved after the pre-delete check to an index that reuses a deleted child ==="
+CRANE_MOVE_TAG="multi-ubi9:latest=$(D 130)" CRANE_MOVE_TAG_AT=3 \
+  run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(l3) the pre-delete tag check passed: all 7 deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(l3) verify re-resolved the tag (3rd crane digest of latest)" \
+  "$(grep -cxF "digest ghcr.io/${ORG}/multi-ubi9:latest" "$STATE/crane.log" || true)" 3
+check "(l3) exit 1" "$RC" 1
+check "(l3) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
+check_grep "(l3) the deleted child the moved tag now needs is named" "VERIFY FAILED multi-ubi9: $(D 109)"
+check_grep "(l3) restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/109/restore"
+
+echo ""
+echo "=== (l4) a tag removed after the pre-delete check ==="
+CRANE_DROP_TAG="multi-ubi9:0.9" CRANE_DROP_TAG_AT=3 \
+  run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(l4) all 7 deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(l4) exit 1" "$RC" 1
+check "(l4) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
+check_grep "(l4) the missing tag is named with its planned digest" "VERIFY FAILED multi-ubi9: tag 0\.9 \(was $(D 105)\) is gone"
+check_grep "(l4) restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+
+echo ""
+echo "=== (l5) the tag listing fails at verify ==="
+CRANE_LS_FAIL_AT=3 run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(l5) all 7 deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(l5) exit 1" "$RC" 1
+check "(l5) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
+check_grep "(l5) says the tags could not be re-listed" "VERIFY FAILED multi-ubi9: cannot re-list its tags"
+rm -f "$FIX/multi-ubi9/manifests/$(hex "$(D 130)").json"
 
 # ---------------------------------------------------------------------------
 # (m) Usage errors exit 2 before any API call.

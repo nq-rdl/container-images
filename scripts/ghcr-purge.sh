@@ -41,8 +41,10 @@
 #   - with --apply, each package's tags are re-resolved right before its DELETEs, and the package
 #     is skipped if any tag was added, removed or moved since planning;
 #   - DELETEs go parents first; a version whose parent's DELETE failed is not deleted;
-#   - post-apply verify: every tag and repo pin of a package that lost versions must still
-#     resolve, with all its children; otherwise the restore commands are printed.
+#   - post-apply verify: the package's tags are listed and resolved again, and every tag present
+#     at planning must still exist; every current tag target, planned tagged root and repo pin
+#     must still resolve, with all its children and subjects; otherwise the restore commands are
+#     printed.
 # Deleted versions can be restored for 30 days:
 #   gh api -X POST /orgs/<org>/packages/container/<pkg>/versions/<id>/restore
 #
@@ -329,18 +331,35 @@ done
 # ---------------------------------------------------------------------------------------------
 # Apply
 # ---------------------------------------------------------------------------------------------
-# verify <pkg>: every kept tagged or pinned digest still resolves, recursively through its index
-# children. Prints what is missing; 1 if anything is.
+# verify <pkg>: after the package's DELETEs, everything a tag or a repo pin reaches must still
+# resolve. The tags are listed and resolved AGAIN, because a tag can move between the pre-delete
+# check and the DELETEs (e.g. to a new index that reuses a child that was just deleted). Walks,
+# through index children and .subject links: the planned tagged and pinned roots, and every
+# tag's CURRENT target. Fails (1) if the tags cannot be listed or resolved, if a tag from the
+# plan is gone, or if any digest it reaches does not resolve; prints each problem.
 verify() {
-  local pkg=$1 d="$WORK/$1" dig bad=0 queue=()
+  local pkg=$1 d="$WORK/$1" dig bad=0 queue=() line
   local -A seen=()
-  mapfile -t queue < <(jq -r '.keep[] | select(.why == "tagged" or .why == "pinned") | .digest' "$d/plan.json")
+  if resolve_tags "$pkg" "$d/tags.after.json"; then
+    while IFS= read -r line; do
+      echo "  VERIFY FAILED ${pkg}: tag ${line} is gone"
+      bad=1
+    done < <(jq -r --slurpfile now "$d/tags.after.json" \
+               'to_entries[] | .key as $t | select($now[0] | has($t) | not) | "\($t) (was \(.value))"' "$d/tags.json")
+    mapfile -t queue < <(jq -r '.[]' "$d/tags.after.json")
+  else
+    echo "  VERIFY FAILED ${pkg}: cannot re-list its tags: $(oneline "$WORK/crane.err" 200)"
+    bad=1
+  fi
+  mapfile -t -O "${#queue[@]}" queue \
+    < <(jq -r '.keep[] | select(.why == "tagged" or .why == "pinned") | .digest' "$d/plan.json")
   while [ "${#queue[@]}" -gt 0 ]; do
     dig=${queue[0]}; queue=("${queue[@]:1}")
     [ -z "${seen[$dig]:-}" ] || continue
     seen[$dig]=1
     if crane manifest "ghcr.io/${ORG}/${pkg}@${dig}" > "$d/v.json" 2> "$d/crane.err"; then
-      mapfile -t -O "${#queue[@]}" queue < <(jq -r '(.manifests // [])[]? | .digest // empty' "$d/v.json" 2> /dev/null)
+      mapfile -t -O "${#queue[@]}" queue \
+        < <(jq -r '((.manifests // [])[]? | .digest // empty), (.subject.digest? // empty)' "$d/v.json" 2> /dev/null)
     else
       echo "  VERIFY FAILED ${pkg}: ${dig}: $(oneline "$d/crane.err" 200)"
       bad=1

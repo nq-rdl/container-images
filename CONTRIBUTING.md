@@ -173,7 +173,11 @@ references a missing digest, the repo pins cannot be read, or more than 100
 versions would go. A repo pin the registry does not have at all only gets a note
 in the plan. The run is also skipped while a **Build Images** (`build.yml`) run
 is queued or in progress, and this is checked again before deleting. Each
-package's tags are re-checked just before its versions are deleted.
+package's tags are re-checked just before its versions are deleted. After the
+deletions, a post-delete verify lists the package's tags again: every tag the
+plan saw must still exist, and everything that a tag (where it points now), a
+kept tagged version or a repo pin reaches must still resolve. Otherwise the run
+fails and prints the restore commands.
 
 A digest pinned **outside this repo** (for example in a production manifest) is
 only guaranteed to survive while a tag points at it, for 30 days after it was
