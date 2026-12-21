@@ -638,6 +638,12 @@ test_plaintext_http_message_trims_trailing_text if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ENV uses plaintext http://example.com:8080; use https:// (DES: encryption in transit)"} with input as _env("CFG", "'{\"url\":\"http://example.com:8080\"}'")
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com/a; use https:// (DES: encryption in transit)"} with input as _run("echo '<url>http://example.com/a</url>' > /etc/x.xml")
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost:${PORT}; use https:// (DES: encryption in transit)"} with input as _run("curl http://localhost:${PORT}")
+
+	# A printf \n or \t ends the shown authority as whitespace does, unless the text after it is
+	# what makes the URL plaintext (then the whole authority is shown).
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com:8080; use https:// (DES: encryption in transit)"} with input as _run("printf 'url=http://example.com:8080\\nfoo=bar\\n' > /etc/x.conf")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com; use https:// (DES: encryption in transit)"} with input as _run("printf 'url=http://example.com\\tfoo\\n' > /etc/x.conf")
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost\\n@evil.example.com/; use https:// (DES: encryption in transit)"} with input as _run("printf 'url=http://localhost\\n@evil.example.com/\\n' > /etc/x.conf")
 }
 
 # The URL is read from the words a tool receives: quotes and escapes removed (in a RUN, an ENV

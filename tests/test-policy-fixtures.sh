@@ -40,6 +40,8 @@
 #     ending the loopback host only at / ? # or the end of the word fails
 #     transport-loopback-config-text, and accepting any text after it, or a "." after a host
 #     with no port, fails transport-loopback-config-lookalikes;
+#   - showing a URL's authority up to whitespace only (not a printf \n or \t) fails
+#     transport-plaintext-message-text;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
 #     transport-quoted-options, and letting the curl -k pattern read it too fails
@@ -577,6 +579,18 @@ RUN printf 'url=http://localhost%sevil.example.com/b\n' @ > /etc/b.conf
 RUN echo "url=http://localhost'.evil.example.com/c" > /etc/c.conf
 # expect: [no_plaintext_http]
 ENV CFG='{"url":"http://localhost:8080@evil.example.com"}'
+USER 1001
+EOF
+
+# A message shows the URL without the config text after it (a quote, a bracket, a printf \n or
+# \t), so these RUNs give one message: conftest reports an identical message once per file.
+run_case transport-plaintext-message-text policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_plaintext_http]
+RUN curl -fsS -o /tmp/a http://example.com:8080
+RUN printf 'url=http://example.com:8080\nfoo=bar\n' > /etc/a.conf
+RUN printf 'url=http://example.com:8080\tfoo\n' > /etc/b.conf
+RUN echo '{"url":"http://example.com:8080"}' > /etc/c.json
 USER 1001
 EOF
 

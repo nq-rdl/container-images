@@ -470,22 +470,23 @@ _url_candidates(t) := [[_text_before(schemes, pieces, k), concat("", [schemes[k]
 
 _text_before(schemes, pieces, k) := concat("", array.concat([concat("", [pieces[j], schemes[j]]) | some j, _ in schemes; j < k], [pieces[k]]))
 
-# A URL as a message shows it: its authority up to whitespace (or, when only the text past
-# whitespace makes it plaintext, the whole authority), then its path up to a character no URL
-# holds (whitespace < > " { } | \ ^ backtick), without trailing config text (quotes, brackets,
-# a printf \n): printf 'url=http://example.com:8080\n' shows http://example.com:8080.
+# A URL as a message shows it: its authority up to whitespace or a printf \n \t \r (or, when
+# only the text past that makes it plaintext, the whole authority), then its path up to a
+# character no URL holds (whitespace < > " { } | \ ^ backtick), without trailing config text
+# (quotes, brackets, a printf \n): printf 'url=http://example.com:8080\nfoo=bar\n' shows
+# http://example.com:8080.
 _url_shown(c) := _trim_url(concat("", [auth, _shown_path(substring(c, count(auth), -1))])) if {
 	auth := _shown_authority(c)
 }
 
+_short_authority(c) := regex.find_n(`^(?i:http)://(?:[^/?#\s\\]|\\[^ntr/?#\s])*`, c, 1)[0]
+
 _shown_authority(c) := a if {
-	a := regex.find_n(`^(?i:http)://[^/?#\s]*`, c, 1)[0]
+	a := _short_authority(c)
 	not regex.match(_loopback, a)
 }
 
-_shown_authority(c) := regex.find_n(`^(?i:http)://[^/?#]*`, c, 1)[0] if {
-	regex.match(_loopback, regex.find_n(`^(?i:http)://[^/?#\s]*`, c, 1)[0])
-}
+_shown_authority(c) := regex.find_n(`^(?i:http)://[^/?#]*`, c, 1)[0] if regex.match(_loopback, _short_authority(c))
 
 _shown_path(rest) := regex.find_n(`^[/?#][^\s<>"{}|\\^\x60]*`, rest, 1)[0] if regex.match(`^[/?#]`, rest)
 
