@@ -6,6 +6,7 @@
 #
 #   index_platforms              manifest JSON on stdin -> the index's runnable platforms
 #   missing_platforms HAVE P...  the wanted platforms P that HAVE does not cover
+#   canonical_platforms P...     the wanted platforms P, validated, in canonical form
 #
 # The manifest fixtures are trimmed from real registry answers (crane 0.21.6 manifest output):
 # ubi9/ubi:9.8 (Docker manifest list, arm64 with variant v8), ubi9/ubi-minimal:9.5 (OCI index, arm64
@@ -118,6 +119,12 @@ run_index() {
 run_missing() {
   local rc=0
   OUT=$(missing_platforms "$@" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
+# run_canonical <want>...: canonical_platforms; sets OUT, ERR, RC.
+run_canonical() {
+  local rc=0
+  OUT=$(canonical_platforms "$@" 2>"$ERRF") || rc=$?
   ERR=$(cat "$ERRF"); RC=$rc
 }
 
@@ -237,6 +244,9 @@ tool_err_has "index_platforms, jq not on PATH -> status 2" "cannot be checked: j
 rc=0; OUT=$(PATH="/nonexistent" missing_platforms linux/amd64 linux/amd64 2>"$ERRF") || rc=$?
 ERR=$(cat "$ERRF"); RC=$rc
 tool_err_has "missing_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
+rc=0; OUT=$(PATH="/nonexistent" canonical_platforms linux/amd64 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "canonical_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
 # A jq that exits non-zero (too old, crashing, broken install): its own error text is relayed.
 FAKEJQ="$TMPD/fake"
 mkdir -p "$FAKEJQ/bin" "$FAKEJQ/lib"
@@ -380,6 +390,19 @@ run_missing "$(printf 'linux/amd64\tlinux/arm64')" linux/arm64
 err_has "<have> entry with a tab -> error naming the index side" 'invalid index platform "linux/amd64\tlinux/arm64"'
 run_missing "linux/amd64 linux/arm/v7/x" linux/amd64
 err_has "<have> entry with a '/' in its variant -> error naming the index side" 'invalid index platform "linux/arm/v7/x"'
+
+echo ""
+echo "=== canonical_platforms: validate wanted platforms before any registry call ==="
+# The guard checks image.yaml's platforms with this before it probes the parent tag, so a
+# malformed entry fails even when the tag is unpublished (bootstrap skip).
+run_canonical linux/amd64 linux/aarch64 linux/arm64/v8 Linux/ARM linux/i386
+ok_is "canonical form, one per line, once, in the given order" "$(printf 'linux/amd64\nlinux/arm64\nlinux/arm/v7\nlinux/386')"
+run_canonical
+ok_is "no platforms: nothing printed" ""
+for bad in linux "" linux/ linux/arm/v7/x "linux/amd64 linux/arm64"; do
+  run_canonical linux/amd64 "$bad"
+  err_has "'$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
+done
 
 # ---------------------------------------------------------------------------
 echo ""

@@ -20,6 +20,7 @@
 # crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
+#   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -64,8 +65,9 @@ require_tool() {  # $1: tool name
 require_tool crane
 require_tool jq
 
-# index_platforms / missing_platforms: the platform extraction and variant-aware comparison
-# shared with validate-base-pins.yml and base-drift.yml (one implementation).
+# index_platforms / missing_platforms / canonical_platforms: the platform extraction, validation
+# and variant-aware comparison shared with validate-base-pins.yml and base-drift.yml (one
+# implementation).
 # shellcheck source=scripts/lib/platforms.sh disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.sh"
 
@@ -122,6 +124,12 @@ for cf in images/*/Containerfile; do
   # image.yaml present but with no platforms: key -> default linux/amd64 (matches the yq step's
   # `(.platforms // ["linux/amd64"])`).
   [ "${#WANT[@]}" -gt 0 ] || WANT=("linux/amd64")
+  # A malformed platform (e.g. `- linux`) is a repo error, not a bootstrap condition: reject it
+  # before the tag probe, whose bootstrap SKIP would otherwise hide it while the parent tag is
+  # unpublished. Coverage is still checked against the index below.
+  if ! bad=$(canonical_platforms "${WANT[@]}" 2>&1 >/dev/null); then
+    fail "$cf: platforms in ${yaml}: ${bad}"; continue
+  fi
 
   # 1) Tag existence probe (bootstrap detection). Capture stderr only:
   #    `2>&1 >/dev/null` order is intentional — point stderr at the $() capture first, THEN

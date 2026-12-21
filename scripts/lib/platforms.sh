@@ -8,7 +8,7 @@
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
 # only the functions below. Needs jq >= 1.6 on PATH.
 #
-# Exit status of both functions:
+# Exit status of all three functions:
 #   0  success (result on stdout, nothing on stderr)
 #   1  the input is bad: a verdict on the data (reason on stderr, nothing on stdout)
 #   2  the check could not run: jq is missing or failed (jq too old, a crash, a platforms.jq that
@@ -40,6 +40,12 @@
 #       Status 1 on a platform that is not os/arch[/variant] or has whitespace or a control
 #       character in a part; the reason says which side it came from: 'invalid wanted platform
 #       "..."' (a <want>) or 'invalid index platform "..."' (<have>), the platform shown as JSON.
+#
+#   canonical_platforms <want>...
+#       Validates wanted platforms without an index: prints each in canonical form, one per line
+#       and once, in the given order. Status 1 on a malformed one, as missing_platforms. Lets a
+#       caller reject a bad image.yaml platform before any registry call (the guard does, so its
+#       bootstrap skip cannot hide one).
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -79,6 +85,12 @@ index_platforms() {
         else error("is not a non-empty image index (not a single JSON document)") end
       | index_platforms | join(" ") | ("ok", .)
     ) catch ("error " + tostring)'
+}
+
+canonical_platforms() {
+  # With nothing on the index side, every wanted platform is missing: missing_platforms prints
+  # them all, canonical and de-duplicated, and validates them the same way.
+  missing_platforms "" "$@"
 }
 
 missing_platforms() {

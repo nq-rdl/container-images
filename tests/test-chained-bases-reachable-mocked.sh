@@ -29,6 +29,8 @@
 #                                                           -> (k3), (k4): SKIP, exit 0
 #   M3 the unreachable-digest `fail "..."` -> `skip "..."`  -> (c), (e1), (e2), (n2): exit 0
 #   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7)
+#   M5 `if ! bad=$(canonical_platforms ...)` -> `if false` (early image.yaml platform check)
+#                                                           -> (r5), (s1), (t1), (t2), (t3)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
@@ -43,6 +45,10 @@
 # (r9) an index architecture "amd64 linux/arm64" and (r10) an arm entry with variant 6 (a number)
 # PASSED (wrongly: the first read as two platforms, the second as arm/v7) until index_platforms
 # validated each platform component; both now FAIL, blamed on the index.
+# (t1) to (t3) a malformed image.yaml platform with the parent tag unpublished got the bootstrap
+# SKIP (exit 0, strict or not) until the guard validated its platforms (canonical_platforms)
+# before the tag probe; they FAILED first. (r5) and (s1) moved to that earlier check and now
+# assert no registry call; (s2) keeps a jq failure inside index_platforms covered.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -190,11 +196,13 @@ ok_parent() {
 # run_guard [strict]: run the real guard from the fake repo root (or $RUN_DIR) on $RUN_PATH
 # (default: stub crane + jq + coreutils). CHAINED_BASES_STRICT is set only when asked for.
 # Captures combined output in $OUTPUT, the exit code in $RC and the stub crane's misses (calls it
-# had no fixture for, one per line) in $MISSES. A miss fails the case unless EXPECT_MISS is set:
+# had no fixture for, one per line) in $MISSES; calls.log holds this run's calls only (see called).
+# A miss fails the case unless EXPECT_MISS is set:
 # the guard reports any crane failure as a FAIL, so a typo'd fixture would otherwise look like the
 # registry error a negative case expects.
 run_guard() {
   local strict="${1:-}" rc=0
+  : > "$STUB/calls.log"
   : > "$STUB/misses.log"
   OUTPUT=$(cd "${RUN_DIR:-$REPO}" && env -u CHAINED_BASES_STRICT ${strict:+CHAINED_BASES_STRICT=1} \
              PATH="${RUN_PATH:-$DEFAULT_PATH}" CRANE_STUB_DIR="$STUB" "$BASH" "$GUARD" </dev/null 2>&1) || rc=$?
@@ -244,7 +252,8 @@ contains() {
   fi
 }
 
-# called / not_called <label> <ref>: crane was / was not asked for exactly <ref>.
+# called / not_called <label> <ref>: in the last run_guard, crane was / was not asked for exactly
+# <ref>. no_calls <label>: crane was not called at all in the last run_guard.
 called() {
   if grep -qxF -- "$2" "$STUB/calls.log"; then pass_case "$1"
   else fail_case "$1: crane never asked for $2 (calls: $(tr '\n' ' ' < "$STUB/calls.log"))"; fi
@@ -519,8 +528,9 @@ make_yaml child linux
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
 run_guard
 expect "(r5) image.yaml platform 'linux': FAIL, invalid wanted platform" 1 \
-  "^FAIL: images/child/Containerfile: cannot check $R@$DG against images/child/image.yaml: invalid wanted platform \"linux\""
+  "^FAIL: images/child/Containerfile: platforms in images/child/image.yaml: invalid wanted platform \"linux\""
 refute "(r5) image.yaml platform 'linux': no PASS" '^PASS: '
+no_calls "(r5) image.yaml platform 'linux': checked before any registry call"
 make_yaml child linux/amd64
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7/x
 run_guard
@@ -564,13 +574,43 @@ echo "=== (s) jq on PATH but failing at run time -> FAIL with jq's error, not a 
 reset_case
 make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
-mkdir -p "$SANDBOX/badjqbin"
+mkdir -p "$SANDBOX/badjqbin" "$SANDBOX/badrawjqbin"
 printf '#!/bin/sh\necho "jq: error: simulated failure" >&2\nexit 5\n' > "$SANDBOX/badjqbin/jq"
-chmod +x "$SANDBOX/badjqbin/jq"
+# Fails only for index_platforms (the one jq call with --raw-input); any other call runs real jq.
+printf '#!/bin/sh\ncase " $* " in *" --raw-input "*) echo "jq: error: simulated failure" >&2; exit 5 ;; esac\nexec "%s" "$@"\n' \
+  "$JQ" > "$SANDBOX/badrawjqbin/jq"
+chmod +x "$SANDBOX/badjqbin/jq" "$SANDBOX/badrawjqbin/jq"
 RUN_PATH="$STUBBIN:$SANDBOX/badjqbin:$TOOLBIN" run_guard strict
-expect "(s) failing jq: FAIL, exit 1, jq's error reported" 1 \
+expect "(s1) failing jq: FAIL at the image.yaml platform check, exit 1, jq's error reported" 1 \
+  "^FAIL: images/child/Containerfile: platforms in images/child/image.yaml: cannot be checked: jq failed: jq: error: simulated failure"
+refute "(s1) failing jq: not blamed on image.yaml's data" 'invalid wanted platform'
+no_calls "(s1) failing jq: no registry call"
+RUN_PATH="$STUBBIN:$SANDBOX/badrawjqbin:$TOOLBIN" run_guard strict
+expect "(s2) jq failing in index_platforms: FAIL, exit 1, jq's error reported" 1 \
   "^FAIL: images/child/Containerfile: $R@$DG cannot be checked: jq failed: jq: error: simulated failure"
-refute "(s) failing jq: not blamed on the index" 'is not a non-empty image index'
+refute "(s2) jq failing in index_platforms: not blamed on the index" 'is not a non-empty image index'
+
+echo ""
+echo "=== (t) malformed image.yaml platform, parent tag unpublished -> FAIL, not a bootstrap SKIP ==="
+# A malformed declaration is a repo error, not a bootstrap condition: it fails with or without
+# CHAINED_BASES_STRICT, before the tag probe whose bootstrap SKIP used to hide it.
+while IFS='|' read -r label bad; do
+  reset_case
+  make_cf child "$R:1.0@$PH"; make_yaml child linux/amd64 "$bad"
+  stub "$R:1.0" 1 "" "$ABSENT_TAG"
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 \
+      "^FAIL: images/child/Containerfile: platforms in images/child/image.yaml: invalid wanted platform \"$bad\"" \
+      "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    refute "$label${strict:+, strict}: no bootstrap SKIP" '^SKIP: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(t1) platform 'linux'|linux
+(t2) platform 'linux//v7'|linux//v7
+(t3) platform 'linux/arm/v7/x'|linux/arm/v7/x
+TABLE
 
 # ---------------------------------------------------------------------------
 echo ""
