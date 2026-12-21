@@ -1,3 +1,3 @@
 kind: Added
-body: IS18 / Essential Eight Containerfile policy requires a non-root USER and denies TLS or signature bypass, plaintext HTTP, unpinned remote ADD and secrets in ENV/ARG
+body: Containerfile policy requires a non-root final USER (IS18 / Essential Eight); exceptions need a tracked waiver
 time: 2026-12-21T07:10:00.000000000Z
