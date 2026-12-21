@@ -1,0 +1,3 @@
+kind: Security
+body: Hadolint CI installs a pinned 2.17.0 binary checked against its published SHA-256 instead of the unverified latest release; the pixi/pre-commit hadolint is pinned to match
+time: 2026-12-21T09:45:00.000000000Z

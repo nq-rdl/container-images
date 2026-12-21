@@ -2,19 +2,37 @@ name: Hadolint
 
 on:
   pull_request:
-    paths: ['images/**/Containerfile']
+    # The workflow and config are listed so a change to hadolint's own install or
+    # rules is exercised on the PR that makes it, not on the next Containerfile PR.
+    paths:
+      - 'images/**/Containerfile'
+      - '.hadolint.yaml'
+      - '.github/workflows/hadolint.yml'
+
+permissions:
+  contents: read
 
 jobs:
   hadolint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Pinned, not releases/latest: a new hadolint release can add or widen rules
+      # (2.17.0 started applying DL3025 to HEALTHCHECK CMD) and fail every PR at once.
+      # Bump HADOLINT_VERSION and HADOLINT_SHA256 together, and keep the version in
+      # sync with hadolint-py in pyproject.toml (the pixi / pre-commit hadolint).
       - name: Install Hadolint
         run: |
-          curl -fsSL -o /usr/local/bin/hadolint \
-            "https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64"
-          chmod +x /usr/local/bin/hadolint
+          set -euo pipefail
+          HADOLINT_VERSION=2.17.0
+          # SHA-256 of hadolint-linux-x86_64 from the release's published `checksums.sha256`.
+          HADOLINT_SHA256=f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3
+          curl -fsSL -o "${RUNNER_TEMP}/hadolint" \
+            "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          echo "${HADOLINT_SHA256}  ${RUNNER_TEMP}/hadolint" | sha256sum -c -
+          install -m 0755 "${RUNNER_TEMP}/hadolint" /usr/local/bin/hadolint
+          hadolint --version
 
       - name: Run Hadolint
         run: find images -name Containerfile -exec hadolint --config .hadolint.yaml {} +

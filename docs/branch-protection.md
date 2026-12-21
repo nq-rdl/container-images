@@ -40,7 +40,7 @@ so the apply command below (which rewrites the *entire* required set) does not d
 | Check                    | Workflow                | Why not required                                                                                                 |
 | ------------------------ | ----------------------- | --------------------------------------------------------------------------------------------------------------- |
 | Build Images jobs        | `build.yml`             | **Workflow-level `paths: ['images/**', …]` filter.** A PR touching no image produces **no check** — requiring it would hang. |
-| `hadolint`               | `hadolint.yml`          | `paths: ['images/**/Containerfile']` — same path-filter trap.                                                    |
+| `hadolint`               | `hadolint.yml`          | `paths: ['images/**/Containerfile', '.hadolint.yaml', …]` — same path-filter trap.                               |
 | OPA policy jobs          | `policy.yml`            | `paths: ['images/**', 'policy/**', …]` — same trap.                                                              |
 | Validate Base Pins       | `validate-base-pins.yml`| `paths: ['images/**', …]` — same trap.                                                                           |
 | `check-changie-fragment` | `changelog-check.yml`   | Job-level `if:` skips on `skip-changelog` / dependabot. It reports `skipped` = pass, so requiring it is harmless but pointless. Besides requiring a fragment, it lints each fragment the PR *adds* against the 200-char body cap (`scripts/check_changie_length.py`). |
