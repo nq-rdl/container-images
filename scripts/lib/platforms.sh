@@ -103,7 +103,8 @@ missing_platforms() {
   # The wanted platforms are data, never jq options: jq still parses options after --args, so
   # '-r', '-c' or '--arg' would be taken as one (status 0 or 2 instead of the data verdict). The
   # '--' after --args ends option parsing, so every value lands in $ARGS.positional verbatim; it
-  # must come after the program, since jq 1.6 rejects a '--' before it (1.7 and 1.8 accept both).
+  # must come after the program: jq 1.6 and 1.7.0 reject a '--' before it (1.7.1 and later accept
+  # it there, but then treat everything after it as positional, --args included).
   # <have> is safe as it is: --arg takes its value verbatim.
   # shellcheck disable=SC2016  # $have and $ARGS are jq variables, not shell ones
   _platforms_jq --null-input --arg have "$have" '
