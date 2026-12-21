@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # GHCR publish lock (issue #64): mutual exclusion between the jobs that publish to GHCR and the
 # GHCR cleanup, built on the GitHub Actions API's view of which workflow runs are active. Both
-# sides call this script, so both use the same list of active run statuses.
+# sides call this script: the cleanup's check counts a build run in any active status, a
+# publisher's wait only a cleanup run in progress (why that is enough: Protocol, below).
 #
 # Usage:
 #   scripts/ghcr-publish-lock.sh check WORKFLOW...
@@ -10,16 +11,16 @@
 #       could not tell (stderr says why). No retry: the cleanup then deletes nothing, and its
 #       next run looks again.
 #   scripts/ghcr-publish-lock.sh wait [--timeout-minutes N] WORKFLOW...
-#       Before a GHCR push: poll until no run of any WORKFLOW is active (exit 0), backing off
-#       15 s, 30 s, 60 s, then 120 s between looks. An Actions API error (or an answer without
-#       a run count) is retried up to 3 times, with the same backoff; a look that gets an
-#       answer resets that count. Exit 1 at a 4th error in a row, or once N minutes (default
-#       90, longer than the cleanup job's 60-minute timeout) were spent waiting, retries
-#       included: never publish while a cleanup may be deleting. Each look first asks for
-#       in_progress runs only (one API call per workflow: the state a running cleanup is in, so
-#       a matrix of waiting jobs stays well inside the token's rate limit); only when that finds
-#       none does it make the full check, which alone, answered without an error, can let the
-#       push go ahead.
+#       Before a GHCR push: poll until no run of any WORKFLOW is in progress (exit 0), backing
+#       off 15 s, 30 s, 60 s, then 120 s between looks. Each look asks for in_progress runs
+#       only, one API call per workflow (so a matrix of waiting jobs stays well inside the
+#       token's rate limit); a run that is only requested, pending, waiting or queued does not
+#       hold the push (Protocol, below). An Actions API error (or an answer without a run
+#       count) is retried up to 3 times, with the same backoff; a look that gets an answer
+#       resets that count. Exit 1 at a 4th error in a row, or once N minutes (default 90,
+#       longer than the cleanup job's 60-minute timeout) were spent waiting, retries included:
+#       never publish while a cleanup may be deleting. Only a look whose every query answered,
+#       without an error, that no run is in progress lets the push go ahead.
 #   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo, or a WORKFLOW is not a file
 #   in this checkout's .github/workflows, so a typo cannot pass for "no runs").
 # WORKFLOW is a workflow file name in .github/workflows (e.g. build.yml). Needs GITHUB_REPOSITORY
@@ -34,26 +35,38 @@
 # for a listed workflow, or a list the API cannot give in full, is an error as usual.
 #
 # Protocol. A run is ACTIVE while its status is requested, pending, waiting, queued or
-# in_progress: from before its first step runs until its last job has ended.
+# in_progress: from before its first step runs until its last job has ended. It is IN PROGRESS
+# once a runner runs its job, and only then do its steps run (a cleanup's checks and DELETEs,
+# a publisher's wait and pushes).
 #   - Cleanup (.github/workflows/ghcr-cleanup.yml -> scripts/ghcr-purge.sh, with
-#     GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml): `check build.yml` before it lists anything, and
-#     again right before each package's first DELETE (after that package's tag re-check). An
-#     active build.yml run stops it: nothing more is deleted.
+#     GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml): `check build.yml`, all five active statuses,
+#     before it lists anything, and again right before each package's first DELETE (after that
+#     package's tag re-check). An active build.yml run stops it: nothing more is deleted.
 #   - Publisher (every build.yml job that pushes to GHCR): `wait ghcr-cleanup.yml` in a step
-#     before its first push.
+#     before its first push: it waits while a cleanup run is in progress.
 # Why a DELETE and a push can never overlap: take a DELETE by a cleanup run C, the check C made
-# right before it, and a publisher job P of a build.yml run B. C is active from before that
-# check until after its last DELETE; B is active from before P's wait until after P's last push.
+# right before it, and a publisher job P of a build.yml run B. C is in progress from before
+# that check until after its last DELETE (both are steps of its one job); B is active from
+# before P's wait until after P's last push (P is one of B's jobs).
 #   - If B was active at C's check, C saw it and made no DELETE after it.
 #   - Otherwise B became active after the check, so P's wait looked after the check too. C was
-#     then either still active, and P waited for it to end, or had ended already: either way
-#     P pushed only after C's last DELETE.
-# Either the cleanup backs off (a build is visible) or the publisher waits (a cleanup is
-# visible). The cleanup never waits, so there is no deadlock: a cleanup that sees a build stops
-# deleting and ends, and the build then goes ahead.
+#     then either still in progress, and P waited for it to end, or had ended already: either
+#     way P pushed only after C's last DELETE. C cannot have been merely queued (or requested,
+#     pending, waiting) at P's look: it was in progress at its check, before that look.
+# So a cleanup that is not yet in progress when a publisher looks has not checked yet and
+# cannot be deleting; any check it makes before that publisher's last push sees the build,
+# still active, and stops it before it deletes. The publisher therefore does not wait for it.
+# Waiting would deadlock: with every runner slot held by publishing jobs that wait, a queued
+# cleanup never gets a runner, and the builds wait until their timeout. The cleanup never
+# waits, so it cannot deadlock either: one that sees a build stops deleting and ends. It keeps
+# all five statuses: stopping for a build that is only queued just defers a cleanup, and it
+# also stops for a queued build whose older build.yml publishes without waiting (Residual
+# assumptions).
 # Residual assumptions:
-#   - Status freshness: the Actions API reports a run as active as soon as it is. The statuses
-#     are queried one by one, in lifecycle order, so a run that advances while they are queried
+#   - Status freshness: the Actions API reports a build.yml run as active as soon as it is, and
+#     a cleanup run as in progress by the time it makes its first check (it has then been in
+#     progress through its checkout, setup and pre-flight test). The check queries the five
+#     statuses one by one, in lifecycle order, so a run that advances while they are queried
 #     is still seen by a later query.
 #   - Every build.yml definition that can still run has the wait step. A workflow_dispatch from
 #     a branch that predates the lock, or a re-run of a run that predates it (GitHub allows
@@ -64,8 +77,8 @@
 #     makes this a prerequisite: deletion is enabled no sooner than 30 days after the lock
 #     reached the default branch, and only once no pre-lock branch is still built.
 # Cost: pull_request builds run the wait step too. They make Actions API calls and wait while a
-# cleanup run is active (e.g. the Sunday 03:17 UTC run), and any active build.yml run, a pull
-# request's included, stops a cleanup.
+# cleanup run is in progress (e.g. the Sunday 03:17 UTC run), and any active build.yml run, a
+# pull request's included, stops a cleanup.
 set -euo pipefail
 
 ACTIVE_STATUSES="requested pending waiting queued in_progress"
@@ -177,7 +190,7 @@ runs_in() {
   done
   return 1
 }
-# active WORKFLOW...: the full check, every ACTIVE status of every workflow. Returns as runs_in.
+# active WORKFLOW...: check's look, every ACTIVE status of every workflow. Returns as runs_in.
 active() {
   local wf rc
   for wf in "$@"; do
@@ -188,9 +201,8 @@ active() {
   done
   return 1
 }
-# probe WORKFLOW...: the cheap look (in_progress only). 0 means active for sure; 1 only means
-# "not in progress", which the full check must confirm.
-probe() {
+# running WORKFLOW...: wait's look, in_progress only (Protocol). Returns as runs_in.
+running() {
   local wf rc
   for wf in "$@"; do
     rc=0
@@ -210,19 +222,15 @@ if [ "$MODE" = check ]; then
   esac
 fi
 
-# wait. Only a look that ends in rc 1 (the full check answered: nothing active) publishes. An
+# wait. Only a look that ends in rc 1 (every query answered: nothing in progress) publishes. An
 # API error (rc 2) is retried like a busy look, up to RETRIES times in a row; any look that gets
-# an answer (rc 0: a run is active) resets the count.
+# an answer (rc 0: a run is in progress) resets the count.
 limit=$((TIMEOUT_MIN * 60)) waited=0 delay=15 errors=0
 while :; do
   rc=0
-  probe "$@" || rc=$?
-  if [ "$rc" -eq 1 ]; then
-    rc=0
-    active "$@" || rc=$?
-  fi
+  running "$@" || rc=$?
   case "$rc" in
-    1) echo "GHCR publish lock: no $* run is active; publishing."; exit 0 ;;
+    1) echo "GHCR publish lock: no $* run is in progress; publishing."; exit 0 ;;
     0) errors=0 ;;
     *) errors=$((errors + 1))
        if [ "$errors" -gt "$RETRIES" ]; then

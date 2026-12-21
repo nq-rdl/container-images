@@ -109,7 +109,7 @@ jobs:
       id-token: write
       attestations: write
       security-events: write
-      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is active
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     strategy:
       fail-fast: false
       matrix:
@@ -117,10 +117,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is active, since it
-      # may be deleting a version this push would reuse. A cleanup that starts later sees this
-      # run active and deletes nothing; one already active is waited for (90 min at most, then
-      # this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -314,14 +314,14 @@ jobs:
       id-token: write
       attestations: write
       security-events: write
-      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is active
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     steps:
       - uses: actions/checkout@v7
 
-      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is active, since it
-      # may be deleting a version this push would reuse. A cleanup that starts later sees this
-      # run active and deletes nothing; one already active is waited for (90 min at most, then
-      # this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -424,7 +424,7 @@ jobs:
       id-token: write
       attestations: write
       security-events: write
-      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is active
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     env:
       TAG: "2026.6.0"
       # Keep TAG/MINOR in sync with docker-bake.hcl and the image.yaml tags.
@@ -432,10 +432,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is active, since it
-      # may be deleting a version this push would reuse. A cleanup that starts later sees this
-      # run active and deletes nothing; one already active is waited for (90 min at most, then
-      # this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -828,7 +828,7 @@ jobs:
       id-token: write
       attestations: write
       security-events: write
-      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is active
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     env:
       # Keep in sync with docker-bake.hcl and the image.yaml tags.
       R_VERSION: "4.5.0"
@@ -838,10 +838,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is active, since it
-      # may be deleting a version this push would reuse. A cleanup that starts later sees this
-      # run active and deletes nothing; one already active is waited for (90 min at most, then
-      # this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

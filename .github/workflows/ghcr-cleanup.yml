@@ -41,21 +41,23 @@ permissions: {}
 
 # One cleanup at a time: a second trigger waits for the running one instead of cancelling it
 # mid-delete. Cleanup and publishing exclude each other through the GHCR publish lock
-# (scripts/ghcr-publish-lock.sh, one list of active run statuses for both sides):
+# (scripts/ghcr-publish-lock.sh):
 #   - this run deletes nothing more once any build.yml run is active (requested, pending,
 #     waiting, queued or in_progress): checked before listing and again right before each
 #     package's first DELETE (GHCR_CLEANUP_BUSY_WORKFLOWS below);
-#   - every build.yml job that pushes to GHCR first waits while any run of this workflow is
-#     active, report-only runs included (at most 90 minutes, then that job fails: it never
-#     pushes while a cleanup may be deleting).
-# Each run is active before it checks the other side, so a DELETE and a push cannot overlap:
-# a build that becomes active after this run's last check finds this run active and waits for
-# it to end, and a build active at that check stops the deletions. The residual assumptions
-# (the Actions API reports a run's status promptly; every build.yml that can still run, e.g. a
-# re-run of an older build, has the wait step) are in scripts/ghcr-publish-lock.sh. Behind
-# the lock: a min-age far longer than a build, a re-check of every tag right before a
-# package's deletions, parents-first deletion and a post-delete verify against the tags as
-# they are then.
+#   - every build.yml job that pushes to GHCR first waits while a run of this workflow is in
+#     progress, report-only runs included (at most 90 minutes, then that job fails: it never
+#     pushes while a cleanup may be deleting). A run that is only queued does not hold it.
+# This run deletes only while in progress, after its check; a build is active before its jobs
+# wait. So a DELETE and a push cannot overlap: a build active at this run's last check stops
+# the deletions, and a build that becomes active after it finds this run in progress and waits
+# for it to end. A run still queued when a build looks has not checked yet: its check will see
+# that build and stop it (and waiting for it could deadlock builds that hold every runner
+# slot). The residual assumptions (the Actions API reports a run's status promptly; every
+# build.yml that can still run, e.g. a re-run of an older build, has the wait step) are in
+# scripts/ghcr-publish-lock.sh. Behind the lock: a min-age far longer than a build, a re-check
+# of every tag right before a package's deletions, parents-first deletion and a post-delete
+# verify against the tags as they are then.
 concurrency:
   group: ghcr-cleanup
   cancel-in-progress: false

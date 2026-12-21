@@ -190,7 +190,8 @@ A cleanup must not delete a version while a build pushes an index that reuses
 it. The two sides exclude each other through the GHCR publish lock
 (`scripts/ghcr-publish-lock.sh`), using the run statuses the Actions API reports.
 A run counts as active while it is requested, pending, waiting, queued or in
-progress.
+progress. It is in progress once a runner runs its job; only then do its steps
+run.
 
 - The cleanup stops while any **Build Images** (`build.yml`) run is active. It
   checks before it lists anything, and again right before each package's first
@@ -199,12 +200,13 @@ progress.
 - Every `build.yml` job that pushes to GHCR (`build`, `publish-aliases`, `bake`,
   `bake-jamovi`) runs a **Wait for GHCR cleanup runs to finish** step right
   after its checkout, before it builds or pushes anything. That step waits
-  while any GHCR Cleanup run is active, report-only runs included. If a
-  cleanup is still active after 90 minutes, the job fails rather than push.
-  Re-run it once the cleanup has finished. An Actions API error is retried up
-  to 3 times, with the same backoff and within the same 90 minutes; a fourth
-  error in a row fails the job rather than push. Only a complete check that
-  finds no active cleanup lets the job push.
+  while a GHCR Cleanup run is in progress, report-only runs included. A
+  cleanup run that is only requested, pending, waiting or queued does not hold
+  it. If a cleanup is still in progress after 90 minutes, the job fails rather
+  than push. Re-run it once the cleanup has finished. An Actions API error is
+  retried up to 3 times, with the same backoff and within the same 90 minutes;
+  a fourth error in a row fails the job rather than push. Only a look in which
+  every query answered, and found no cleanup in progress, lets the job push.
 
 The repo pins are read once, from the default branch as the run checked it
 out. A merge to the default branch during the run could pin a version that the
@@ -218,16 +220,33 @@ lists), that package and the ones after it are not applied, with a notice, and
 the next run re-plans with the new pins. If the API cannot answer, they are not
 applied either, and the run fails.
 
-Each run is active before it checks the other side, so a deletion and a push
-cannot overlap. A build that starts after the cleanup's last check waits for the
-cleanup to end. A build that started earlier stops the deletions. `build.yml`
-has no `concurrency:` group, because GitHub would cancel older pending builds,
-and `build.yml` builds only the images changed by its push.
+A deletion and a push cannot overlap. A cleanup deletes only while it is in
+progress, and only after its own check for builds in all five statuses. A build
+is active before any of its jobs waits.
+
+- A build that is active at the cleanup's last check stops the deletions.
+- A build that becomes active after that check looks after it too. It finds the
+  cleanup in progress, because the cleanup has been in progress since before
+  the check, and waits for it to end. Or the cleanup has already ended.
+- A cleanup that is only queued when a build looks has not checked yet and
+  deletes nothing. When it starts, its check sees the build, which is still
+  active, and it stops before deleting.
+
+So the wait step does not wait for a queued cleanup. Waiting would deadlock: if
+publishing jobs that wait held every runner slot, a queued cleanup would never
+get a runner, and the builds would wait until their 90 minutes ran out. The
+cleanup never waits, so it cannot deadlock. It keeps all five statuses, because
+stopping for a queued build only defers the cleanup, and it also catches a
+queued build whose older `build.yml` has no wait step. `build.yml` has no
+`concurrency:` group, because GitHub would cancel older pending builds, and
+`build.yml` builds only the images changed by its push.
 
 The lock rests on these assumptions:
 
-- **The Actions API is fresh.** It reports a run as active as soon as the run
-  is active.
+- **The Actions API is fresh.** It reports a build as active as soon as the
+  build is active. It reports a cleanup run as in progress by the time the
+  cleanup first checks for builds; by then the cleanup has spent its checkout,
+  setup and pre-flight test in progress.
 - **Every `build.yml` that can still run has the wait step.** A manual run of
   **Build Images** from a branch that predates the lock, or a re-run of a build
   that predates it (GitHub allows re-runs for 30 days), uses that older
@@ -239,7 +258,7 @@ The lock rests on these assumptions:
   still run (the prerequisite in "Enabling deletion" below).
 
 Pull request builds run the wait step too. They query the Actions API and wait
-while a cleanup run is active, for example during the Sunday 03:17 UTC run.
+while a cleanup run is in progress, for example during the Sunday 03:17 UTC run.
 Any active `build.yml` run, a pull request's included, also stops a cleanup.
 
 GitHub registers `ghcr-cleanup.yml` only once it is on the default branch,

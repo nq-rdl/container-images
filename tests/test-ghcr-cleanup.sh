@@ -93,9 +93,13 @@
 # 404 as "none" without the workflow list, a first page of that list (or an empty list) as the
 # complete list, or dropping the local workflow-file check each fail a check of (y7)/(y8).
 # GHCR publish lock (scripts/ghcr-publish-lock.sh, review 4999468658). (y) tests the lock
-# script with the stub gh and a stub sleep: idle -> proceeds, a cleanup active for some polls ->
-# backs off 15s/30s/60s/120s then proceeds (one in_progress probe per look while it waits, the
-# full five-status check before it proceeds), an API error or an answer without total_count ->
+# script with the stub gh and a stub sleep: idle -> proceeds, a cleanup in progress for some
+# polls -> backs off 15s/30s/60s/120s then proceeds (one in_progress query per look), a cleanup
+# only requested, pending, waiting or queued -> proceeds at once while `check` still counts it
+# (review 5003343217: wait used to wait for those too, so publishing jobs holding every runner
+# slot could deadlock a queued cleanup until their timeout; against ae4f7b3 8 checks failed:
+# (y3)'s four waits, each still waiting at the 90-minute limit, exit 1, and the query sequences
+# of (y1), (y2) and (y4)'s two looks), an API error or an answer without total_count ->
 # retried up to 3 times with the same backoff, then fails (review 5002048875: (y4)'s retry
 # checks were added red, 12 of them failed when any error failed the wait at once), the
 # timeout -> fails (default 90 min), plus `check` (no retry) and usage errors. run_lock runs
@@ -1716,46 +1720,52 @@ if [ ! -f "$LOCK" ]; then
 else
   SWEEP=$(for st in $ALL_ST; do printf 'ghcr-cleanup.yml:%s ' "$st"; done | sed 's/ $//')
   run_lock wait ghcr-cleanup.yml
-  check "(y1) wait, no cleanup run active: exit 0 at once" "$RC $(sleeps)" "0 "
-  check "(y1) an in_progress probe, then all five active statuses in lifecycle order" "$(runs_queried)" \
-    "ghcr-cleanup.yml:in_progress ${SWEEP}"
+  check "(y1) wait, no cleanup run in progress: exit 0 at once" "$RC $(sleeps)" "0 "
+  check "(y1) wait: one in_progress query, nothing more (no other status holds a push)" "$(runs_queried)" \
+    "ghcr-cleanup.yml:in_progress"
   run_lock check ghcr-cleanup.yml
-  check "(y1) check: all five active statuses in lifecycle order (no probe)" "$(runs_queried)" "$SWEEP"
+  check "(y1) check: all five active statuses in lifecycle order" "$(runs_queried)" "$SWEEP"
 
   GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=2 run_lock wait ghcr-cleanup.yml
   check "(y2) wait, a cleanup in progress for two polls: exit 0 after backing off 15s, 30s" "$RC $(sleeps)" "0 15 30"
   check_grep "(y2) says what it waits for" "ghcr-cleanup\.yml: 1 run\(s\) in_progress"
-  check "(y2) one API call per look while the cleanup is in progress (rate limit), the full check at the end" \
-    "$(runs_queried)" "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ${SWEEP}"
+  check "(y2) one API call per look (rate limit), the last look's included" \
+    "$(runs_queried)" "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress"
   GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=6 run_lock wait ghcr-cleanup.yml
   check "(y2) the backoff grows to 120s and stays there" "$RC $(sleeps)" "0 15 30 60 120 120 120"
+  # (y3) A cleanup run that is not in progress yet (requested, pending, waiting, queued) cannot
+  #      be deleting, and its own checks will see this build: wait publishes at once (it never
+  #      ends for such a run here). Waiting for it could deadlock: with every runner slot held by
+  #      waiting publishers, a queued cleanup never starts. `check` still counts such a run.
   for st in requested pending waiting queued; do
-    GH_BUSY_STATUS=$st GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
-    check "(y3) wait, a cleanup run ${st} for one poll: waits once, then exit 0" "$RC $(sleeps)" "0 15"
+    GH_BUSY_STATUS=$st run_lock wait ghcr-cleanup.yml
+    check "(y3) wait, a cleanup run ${st} (never in progress): exit 0 at once" "$RC $(sleeps)" "0 "
+    GH_BUSY_STATUS=$st run_lock check ghcr-cleanup.yml
+    check "(y3) check still counts a ${st} run: exit 3, names it" "$RC|$OUTPUT" "3|ghcr-cleanup.yml: 1 run(s) ${st}"
   done
 
   # (y4) An Actions API error is never "free": wait retries it up to 3 times with the usual
   #      backoff, within the timeout; a 4th error in a row fails the job. A look that gets an
-  #      answer resets the count, and only a full five-status check without errors lets the
-  #      push go ahead.
+  #      answer resets the count, and only a look whose every query answered without an error
+  #      lets the push go ahead.
   PROBES4="ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress"
   GH_RUNS_FAIL=1 run_lock wait ghcr-cleanup.yml
   check "(y4) wait, the runs query keeps failing: 3 retries after 15s, 30s, 60s, then exit 1" "$RC $(sleeps)" "1 15 30 60"
-  check "(y4) ... four looks, each stopped by its failed in_progress probe" "$(runs_queried)" "$PROBES4"
+  check "(y4) ... four looks, each stopped by its failed in_progress query" "$(runs_queried)" "$PROBES4"
   check_grep "(y4) ... each retry is logged with gh's error" "HTTP 500.*[Rr]etry 3 of 3 in 60s"
   check_grep "(y4) ... then ::error:: with gh's error, naming the retries" "^::error::.*HTTP 500.*after 3 retries"
   GH_RUNS_BAD=1 run_lock wait ghcr-cleanup.yml
   check "(y4) wait, a runs answer without total_count: retried 3 times, then exit 1" "$RC $(sleeps)" "1 15 30 60"
   GH_RUNS_FAIL_AT=1 run_lock wait ghcr-cleanup.yml
   check "(y4) one API error, then clear: exit 0 after one retry (15s)" "$RC $(sleeps)" "0 15"
-  check "(y4) ... only after a full five-status check without errors" "$(runs_queried)" \
-    "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ${SWEEP}"
+  check "(y4) ... only after an in_progress query answered without an error" "$(runs_queried)" \
+    "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress"
   check_grep "(y4) ... the retry is logged with gh's error" "HTTP 502.*[Rr]etry 1 of 3 in 15s"
-  GH_RUNS_FAIL_AT=2 run_lock wait ghcr-cleanup.yml
-  check "(y4) an error in the full check (the probe found nothing in progress) is retried too: exit 0" \
+  GH_RUNS_FAIL_AT=2 run_lock wait build.yml ghcr-cleanup.yml
+  check "(y4) an error on a look's second workflow (the first found nothing in progress) is retried too: exit 0" \
     "$RC $(sleeps)" "0 15"
-  check "(y4) ... and the push waits for a full check without errors" "$(runs_queried)" \
-    "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:requested ghcr-cleanup.yml:in_progress ${SWEEP}"
+  check "(y4) ... and the push waits for a look whose every query answered" "$(runs_queried)" \
+    "build.yml:in_progress ghcr-cleanup.yml:in_progress build.yml:in_progress ghcr-cleanup.yml:in_progress"
   GH_RUNS_FAIL_AT=1 GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
   check "(y4) an error, then a cleanup in progress, then clear: exit 0 after 15s, 30s" "$RC $(sleeps)" "0 15 30"
   GH_RUNS_FAIL_AT="1 2 3 5 6 7" GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
@@ -1767,10 +1777,10 @@ else
   GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=1 GH_RUNS_FAIL='' run_lock wait ghcr-cleanup.yml
   check "(y4) control: the same wait without the error proceeds" "$RC" 0
 
-  GH_BUSY_STATUS=queued run_lock wait --timeout-minutes 1 ghcr-cleanup.yml
+  GH_BUSY_STATUS=in_progress run_lock wait --timeout-minutes 1 ghcr-cleanup.yml
   check "(y5) wait, --timeout-minutes 1, the cleanup never ends: exit 1 after 60s of backoff" "$RC $(sleeps)" "1 15 30 15"
   check_grep "(y5) ::error:: says it timed out and did not publish" "^::error::.*1 min"
-  GH_BUSY_STATUS=requested run_lock wait ghcr-cleanup.yml
+  GH_BUSY_STATUS=in_progress run_lock wait ghcr-cleanup.yml
   check "(y5) the default timeout is 90 minutes" \
     "$RC $(awk '{ s += $1 } END { print s }' "$STATE/sleep.log")" "1 5400"
 
