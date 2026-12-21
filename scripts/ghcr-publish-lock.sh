@@ -10,9 +10,12 @@
 #       could not tell (stderr says why).
 #   scripts/ghcr-publish-lock.sh wait [--timeout-minutes N] WORKFLOW...
 #       Before a GHCR push: poll until no run of any WORKFLOW is active (exit 0), backing off
-#       15 s, 30 s, then 60 s between looks. Exit 1 on an API error, or once N minutes
+#       15 s, 30 s, 60 s, then 120 s between looks. Exit 1 on an API error, or once N minutes
 #       (default 90, longer than the cleanup job's 60-minute timeout) were spent waiting: never
-#       publish while a cleanup may be deleting.
+#       publish while a cleanup may be deleting. Each look first asks for in_progress runs only
+#       (one API call per workflow: the state a running cleanup is in, so a matrix of waiting
+#       jobs stays well inside the token's rate limit); only when that finds none does it make
+#       the full check, which alone can let the push go ahead.
 #   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo).
 # WORKFLOW is a workflow file name in .github/workflows (e.g. build.yml). Needs GITHUB_REPOSITORY
 # and gh credentials (GH_TOKEN) with actions: read; plus jq.
@@ -25,15 +28,16 @@
 #     active build.yml run stops it: nothing more is deleted.
 #   - Publisher (every build.yml job that pushes to GHCR): `wait ghcr-cleanup.yml` in a step
 #     before its first push.
-# Why a DELETE and a push can never overlap: take a cleanup run C and a publisher job P (in
-# build.yml run B). C is active from before its last check until after its last DELETE; B is
-# active from before P's wait until after P's last push.
-#   - If B was active at C's last check, C saw it and deleted nothing more.
-#   - Otherwise B became active after that check, so P's wait looked after it too, while C was
-#     already active. P therefore waited until C had ended, i.e. until after C's last DELETE.
+# Why a DELETE and a push can never overlap: take a DELETE by a cleanup run C, the check C made
+# right before it, and a publisher job P of a build.yml run B. C is active from before that
+# check until after its last DELETE; B is active from before P's wait until after P's last push.
+#   - If B was active at C's check, C saw it and made no DELETE after it.
+#   - Otherwise B became active after the check, so P's wait looked after the check too. C was
+#     then either still active, and P waited for it to end, or had ended already: either way
+#     P pushed only after C's last DELETE.
 # Either the cleanup backs off (a build is visible) or the publisher waits (a cleanup is
-# visible). Neither side waits for the other while being waited for, so there is no deadlock:
-# a cleanup that sees a build ends at once, and the build then goes ahead.
+# visible). The cleanup never waits, so there is no deadlock: a cleanup that sees a build stops
+# deleting and ends, and the build then goes ahead.
 # Residual assumption: the Actions API reports a run as active as soon as it is (status
 # freshness). The statuses are queried one by one, in lifecycle order, so a run that advances
 # while they are queried is still seen by a later query.
@@ -81,24 +85,46 @@ for t in gh jq; do command -v "$t" > /dev/null 2>&1 || die "${t} not found on PA
 ERRF=$(mktemp "${TMPDIR:-/tmp}/ghcr-publish-lock.XXXXXX")
 trap 'rm -f "$ERRF"' EXIT
 
-# active WORKFLOW...: 0 and FOUND="<workflow>: <n> run(s) <status>" when a run is active; 1 when
-# none is; 2 when the API cannot tell (ERR says why). Any answer without a numeric total_count
-# is "cannot tell", never "none".
+# runs_in <workflow> <status>...: for each status in turn, count the workflow's runs
+# in it. 0 and FOUND="<workflow>: <n> run(s) <status>" at the first status with runs; 1 when
+# none has any; 2 when the API cannot tell (ERR says why). Any answer without a numeric
+# total_count is "cannot tell", never "none".
 FOUND="" ERR=""
+runs_in() {
+  local wf=$1 st out n
+  shift
+  for st in "$@"; do
+    if ! out=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?status=${st}&per_page=1" 2> "$ERRF"); then
+      ERR="cannot list ${wf} runs (status ${st}): $(tr '\n' ' ' < "$ERRF" | cut -c1-300)"
+      return 2
+    fi
+    if ! n=$(printf '%s\n' "$out" | jq -er '.total_count | numbers' 2> /dev/null); then
+      ERR="unexpected answer listing ${wf} runs (status ${st}): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+      return 2
+    fi
+    if [ "$n" -gt 0 ]; then FOUND="${wf}: ${n} run(s) ${st}"; return 0; fi
+  done
+  return 1
+}
+# active WORKFLOW...: the full check, every ACTIVE status of every workflow. Returns as runs_in.
 active() {
-  local wf st out n
+  local wf rc
   for wf in "$@"; do
-    for st in $ACTIVE_STATUSES; do
-      if ! out=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?status=${st}&per_page=1" 2> "$ERRF"); then
-        ERR="cannot list ${wf} runs (status ${st}): $(tr '\n' ' ' < "$ERRF" | cut -c1-300)"
-        return 2
-      fi
-      if ! n=$(printf '%s\n' "$out" | jq -er '.total_count | numbers' 2> /dev/null); then
-        ERR="unexpected answer listing ${wf} runs (status ${st}): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
-        return 2
-      fi
-      if [ "$n" -gt 0 ]; then FOUND="${wf}: ${n} run(s) ${st}"; return 0; fi
-    done
+    rc=0
+    # shellcheck disable=SC2086  # the status list is a space-separated word list
+    runs_in "$wf" $ACTIVE_STATUSES || rc=$?
+    [ "$rc" -eq 1 ] || return "$rc"
+  done
+  return 1
+}
+# probe WORKFLOW...: the cheap look (in_progress only). 0 means active for sure; 1 only means
+# "not in progress", which the full check must confirm.
+probe() {
+  local wf rc
+  for wf in "$@"; do
+    rc=0
+    runs_in "$wf" in_progress || rc=$?
+    [ "$rc" -eq 1 ] || return "$rc"
   done
   return 1
 }
@@ -117,7 +143,11 @@ fi
 limit=$((TIMEOUT_MIN * 60)) waited=0 delay=15
 while :; do
   rc=0
-  active "$@" || rc=$?
+  probe "$@" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    rc=0
+    active "$@" || rc=$?
+  fi
   case "$rc" in
     1) echo "GHCR publish lock: no $* run is active; publishing."; exit 0 ;;
     2) echo "::error::GHCR publish lock: ${ERR}. Not publishing: a GHCR cleanup could be deleting versions this push reuses."
@@ -132,5 +162,5 @@ while :; do
   sleep "$delay"
   waited=$((waited + delay))
   delay=$((delay * 2))
-  [ "$delay" -le 60 ] || delay=60
+  [ "$delay" -le 120 ] || delay=120
 done

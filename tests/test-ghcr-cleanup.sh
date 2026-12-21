@@ -58,8 +58,9 @@
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
 # GHCR publish lock (scripts/ghcr-publish-lock.sh, review 4999468658). (y) tests the lock
 # script with the stub gh and a stub sleep: idle -> proceeds, a cleanup active for some polls ->
-# backs off 15s/30s then proceeds, an API error or an answer without total_count -> fails, the
-# timeout -> fails (default 90 min), plus `check` and usage errors. (g2) was added red: the
+# backs off 15s/30s/60s/120s then proceeds (one in_progress probe per look while it waits, the
+# full five-status check before it proceeds), an API error or an answer without total_count ->
+# fails, the timeout -> fails (default 90 min), plus `check` and usage errors. (g2) was added red: the
 # busy guard looked once, before the first package's tag re-check, not right before each
 # package's first DELETE; (g3) was added red: a build starting after multi-ubi9's DELETEs did
 # not stop single and single-ubi9 (7 checks failed between them). (x) checks every workflow
@@ -1115,14 +1116,21 @@ ALL_ST="requested pending waiting queued in_progress"
 if [ ! -f "$LOCK" ]; then
   fail_case "(y) scripts/ghcr-publish-lock.sh missing"
 else
+  SWEEP=$(for st in $ALL_ST; do printf 'ghcr-cleanup.yml:%s ' "$st"; done | sed 's/ $//')
   run_lock wait ghcr-cleanup.yml
   check "(y1) wait, no cleanup run active: exit 0 at once" "$RC $(sleeps)" "0 "
-  check "(y1) all five active statuses queried, in lifecycle order" "$(runs_queried)" \
-    "$(for st in $ALL_ST; do printf 'ghcr-cleanup.yml:%s ' "$st"; done | sed 's/ $//')"
+  check "(y1) an in_progress probe, then all five active statuses in lifecycle order" "$(runs_queried)" \
+    "ghcr-cleanup.yml:in_progress ${SWEEP}"
+  run_lock check ghcr-cleanup.yml
+  check "(y1) check: all five active statuses in lifecycle order (no probe)" "$(runs_queried)" "$SWEEP"
 
   GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=2 run_lock wait ghcr-cleanup.yml
   check "(y2) wait, a cleanup in progress for two polls: exit 0 after backing off 15s, 30s" "$RC $(sleeps)" "0 15 30"
   check_grep "(y2) says what it waits for" "ghcr-cleanup\.yml: 1 run\(s\) in_progress"
+  check "(y2) one API call per look while the cleanup is in progress (rate limit), the full check at the end" \
+    "$(runs_queried)" "ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ghcr-cleanup.yml:in_progress ${SWEEP}"
+  GH_BUSY_STATUS=in_progress GH_BUSY_POLLS=6 run_lock wait ghcr-cleanup.yml
+  check "(y2) the backoff grows to 120s and stays there" "$RC $(sleeps)" "0 15 30 60 120 120 120"
   for st in requested pending waiting queued; do
     GH_BUSY_STATUS=$st GH_BUSY_POLLS=1 run_lock wait ghcr-cleanup.yml
     check "(y3) wait, a cleanup run ${st} for one poll: waits once, then exit 0" "$RC $(sleeps)" "0 15"
