@@ -31,7 +31,9 @@
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
-#   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
+#   - removing the *_proxy exemption in transport.rego fails transport-near-misses; reading
+#     only NAME=URL in one word (no option or config form) fails transport-proxy-settings, and
+#     accepting --proxy or a config key whatever the tool fails transport-proxy-lookalikes;
 #   - cutting a URL at a quote or backslash (as the URL pattern did before it read dequoted
 #     words) fails transport-loopback-quoting; cutting its authority at whitespace (reading
 #     only the words of a line inside one argument) fails transport-loopback-whitespace;
@@ -575,6 +577,42 @@ RUN printf 'url=http://localhost%sevil.example.com/b\n' @ > /etc/b.conf
 RUN echo "url=http://localhost'.evil.example.com/c" > /etc/c.conf
 # expect: [no_plaintext_http]
 ENV CFG='{"url":"http://localhost:8080@evil.example.com"}'
+USER 1001
+EOF
+
+# A proxy URL is http:// by design; set by an option that takes it or by a config command's
+# proxy key, it is exempt like a *_proxy= value.
+run_case transport-proxy-settings policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+RUN curl -fsS -x http://proxy.example.com:3128 -o /tmp/a https://example.com/a
+RUN curl --proxy http://proxy.example.com:3128 -o /tmp/b https://example.com/b
+RUN python3 -m pip install --proxy http://proxy.example.com:3128 requests
+RUN npm install --https-proxy http://proxy.example.com:3128 left-pad
+RUN git config --global http.proxy http://proxy.example.com:3128
+RUN git -c http.proxy=http://proxy.example.com:3128 clone https://example.com/r.git /tmp/r
+RUN npm config set proxy http://proxy.example.com:3128
+RUN pip config --user set global.proxy http://proxy.example.com:3128
+RUN printf '[main]\nproxy=http://proxy.example.com:3128\n' >> /etc/dnf/dnf.conf
+RUN dnf --setopt=proxy=http://proxy.example.com:3128 install -y tar && dnf clean all
+RUN ["curl", "-x", "http://proxy.example.com:3128", "-o", "/tmp/c", "https://example.com/c"]
+RUN sh -c "curl -x http://proxy.example.com:3128 -o /tmp/d https://example.com/d"
+USER 1001
+EOF
+
+# Only the proxy value, and only for the tools whose option takes one: wget --proxy is a switch
+# and wget -x is --force-directories, and config words given to curl set nothing.
+run_case transport-proxy-lookalikes policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_plaintext_http]
+RUN curl -x http://proxy.example.com:3128 -o /tmp/a http://example.com/a
+# expect: [no_plaintext_http]
+RUN wget --proxy http://example.com/b
+# expect: [no_plaintext_http]
+RUN wget -x http://example.com/c
+# expect: [no_plaintext_http]
+RUN curl git config http.proxy http://example.com/d
+# expect: [no_plaintext_http]
+RUN printf 'proxy=http://proxy.example.com:3128\nbaseurl=http://example.com/e\n' > /etc/yum.repos.d/e.repo
 USER 1001
 EOF
 

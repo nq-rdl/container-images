@@ -56,7 +56,7 @@ _fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_groups(ins
 # value or ARG default is a shell word to BuildKit, so it is read with its quotes removed
 # (ENV CURL_FLAGS="--insecure" holds --insecure), with either escape character
 # (helpers.shell_words: ENV CURL_FLAGS=--in`secure under "# escape=`"), and, last, as written.
-_fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[w] | some w in words]], {count(words)}] if {
+_fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[["", w]] | some w in words]], {count(words)}] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
@@ -66,13 +66,13 @@ _fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[w] | s
 	text := sprintf("%s=%s", [name, value])
 }
 
-_fetch_items contains [label, [instr, v], array.concat(helpers.shell_words(v), [v]), [[[w] | some w in helpers.shell_words(v)]], {count(helpers.shell_words(v))}] if {
+_fetch_items contains [label, [instr, v], array.concat(helpers.shell_words(v), [v]), [[[["", w]] | some w in helpers.shell_words(v)]], {count(helpers.shell_words(v))}] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
 }
 
-_fetch_items contains [label, [instr, k], words, [[[w] | some w in words]], set()] if {
+_fetch_items contains [label, [instr, k], words, [[[["", w]] | some w in words]], set()] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "add"
 	some k, src in array.slice(instr.Value, 0, count(instr.Value) - 1)
@@ -108,25 +108,44 @@ _run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
 	words := [_run_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
 }
 
-_run_url_groups(instr) := _url_groups(instr.Value) if _is_exec(instr)
+_run_url_groups(instr) := _url_groups([[_context(array.slice(instr.Value, 0, i)), w] | some i, w in instr.Value]) if _is_exec(instr)
 
-_run_url_groups(instr) := _url_groups([_run_word(t) | some t in _shell_tokens(concat(" ", instr.Value)); not _is_operator(t)]) if not _is_exec(instr)
+_run_url_groups(instr) := _url_groups(_token_entries(_shell_tokens(concat(" ", instr.Value)))) if not _is_exec(instr)
 
-# Each word as the command receives it. A word with whitespace or a shell operator in it is
-# either one argument (wget "http://localhost @evil.example.com/a", whose authority runs on past
-# the space) or a command line of its own (sh -c "...", "$(...)"); the policy cannot tell which,
-# so it reads it both ways: the words of that line, dequoted the same way, one level deep, then
-# the word whole. A deeper line stays one word: a quote or backslash left in it stays in the
-# URL, which the loopback test below then reads as part of the host (fail-closed).
-_url_groups(words) := [_url_readings(w) | some w in words]
+# Each word as the command receives it, as [context, word]: context is the words in front of
+# it in its simple command (from the last ; & | ( ) < > or backtick), which the proxy exemption
+# below reads. A word with whitespace or a shell operator in it is either one argument
+# (wget "http://localhost @evil.example.com/a", whose authority runs on past the space) or a
+# command line of its own (sh -c "...", "$(...)"); the policy cannot tell which, so it reads it
+# both ways: the words of that line, dequoted the same way, one level deep, then the word whole.
+# A deeper line stays one word: a quote or backslash left in it stays in the URL, which the
+# loopback test below then reads as part of the host (fail-closed).
+_url_groups(entries) := [_url_readings(e) | some e in entries]
 
-_url_readings(w) := [_word_leaves(w), [w]] if regex.match(`[\s;&|\x60]`, w)
+_url_readings([ctx, w]) := [_token_entries(_shell_tokens(w)), [[ctx, w]]] if regex.match(`[\s;&|\x60]`, w)
 
-_url_readings(w) := [[w]] if not regex.match(`[\s;&|\x60]`, w)
+_url_readings([ctx, w]) := [[[ctx, w]]] if not regex.match(`[\s;&|\x60]`, w)
 
-_word_leaves(w) := [_run_word(t) | some t in _shell_tokens(w); not _is_operator(t)] if regex.match(`[\s;&|\x60]`, w)
+_token_entries(tokens) := [[_context(_segment_before(tokens, ops, i)), _run_word(t)] |
+	some i, t in tokens
+	not _is_operator(t)
+] if {
+	ops := [j | some j, t in tokens; _is_operator(t)]
+}
 
-_word_leaves(w) := [w] if not regex.match(`[\s;&|\x60]`, w)
+# The dequoted words of a simple command in front of token i: its first three and its last six
+# (what the proxy forms below need), so a long command costs no more than a short one.
+_segment_before(tokens, ops, i) := [_run_word(t) | some t in _window(tokens, s, i)] if {
+	s := max(array.concat([0], [k | some j in ops; j < i; k := j + 1]))
+}
+
+_window(tokens, s, i) := array.slice(tokens, s, i) if i - s <= 9
+
+_window(tokens, s, i) := array.concat(array.slice(tokens, s, s + 3), array.slice(tokens, i - 6, i)) if i - s > 9
+
+_context(words) := "" if count(words) == 0
+
+_context(words) := concat("", [concat(" ", words), " "]) if count(words) > 0
 
 # Shell words (a quoted string, bash's $'...' included, or a backslash escape stays inside its
 # word) and runs of operator characters. A stray quote that never closes is skipped.
@@ -403,11 +422,11 @@ deny contains msg if {
 }
 
 # Plaintext http:// URLs, read from the dequoted words above. Exempt: loopback hosts
-# (localhost, 127.x.x.x, 0.0.0.0, [::1]), and the values of *_proxy variables (an HTTP proxy URL
-# is http:// by design; the traffic tunnelled through it is still TLS). Only the proxy value is
-# exempt: each NAME_proxy=value assignment (an ENV or ARG pair, or a word in a RUN, bare or
-# after `export` or `env`) is cut out before the URLs are read, so
-# `http_proxy=http://p:3128 curl http://x` still reports http://x.
+# (localhost, 127.x.x.x, 0.0.0.0, [::1]), and proxy URLs (an HTTP proxy URL is http:// by design;
+# the traffic tunnelled through it is still TLS), set by NAME=URL or a proxy option or config
+# command (_proxy_value, below). Only the proxy value is exempt, so
+# `http_proxy=http://p:3128 curl http://x` and `curl -x http://p:3128 http://x` still report
+# http://x.
 #
 # The exemption is by host. A URL's authority runs from http:// to the first / ? # or the end of
 # the word, whitespace included (wget reads "http://localhost @evil.example.com/" as userinfo
@@ -440,13 +459,16 @@ _after_host := `(?:[\s"'<>{}(),;|&]|\\[ntr])(?:[^/?#@$%\\\x60.\x{80}-\x{10FFFF}]
 
 _loopback := sprintf(`^(?i:http)://(?:[A-Za-z0-9._~%%!*+,;=:-]*@)?%s(?::[0-9]*%s|(?:%s)?)(?:[/?#]|$)`, [_loopback_host, _after_port, _after_host])
 
-# Each http:// in a text, with the text after it up to the next http:// or the end of the text
-# (which holds the whole authority: an authority that ran into the next http:// ends at its
-# first "/").
-_url_candidates(t) := [concat("", [schemes[k], pieces[k + 1]]) | some k, _ in schemes] if {
+# Each http:// in a text as [before, candidate]: the candidate is the http:// with the text after
+# it up to the next http:// or the end of the text (which holds the whole authority: an
+# authority that ran into the next http:// ends at its first "/"), before is all the text in
+# front of it.
+_url_candidates(t) := [[_text_before(schemes, pieces, k), concat("", [schemes[k], pieces[k + 1]])] | some k, _ in schemes] if {
 	schemes := regex.find_n(`(?i)http://`, t, -1)
 	pieces := regex.split(`(?i)http://`, t)
 }
+
+_text_before(schemes, pieces, k) := concat("", array.concat([concat("", [pieces[j], schemes[j]]) | some j, _ in schemes; j < k], [pieces[k]]))
 
 # A URL as a message shows it: its authority up to whitespace (or, when only the text past
 # whitespace makes it plaintext, the whole authority), then its path up to a character no URL
@@ -480,8 +502,49 @@ _trim_url(u) := concat("", [t, "}"]) if {
 	regex.match(`\$\{[^}]*$`, t)
 }
 
-# A proxy value ends at whitespace (or its closing quote, in a line one level deeper).
-_proxy_assignment := `(?i)\b[A-Za-z0-9_]*_proxy=(?:"[^"]*"|'[^']*'|\S+)`
+# A proxy URL is exempt where the text in front of it, in the same word (and, for the last two
+# forms, the words in front of that word in its simple command), sets a proxy:
+#
+#   - NAME=URL in one word, NAME being a *_proxy variable, proxy, http-proxy, https_proxy, or a
+#     dotted key ending in .proxy (git -c http.proxy=, pip global.proxy=), after the start of
+#     the word, whitespace, a quote, ( = - or a printf \n: http_proxy=URL, --proxy=URL,
+#     --setopt=proxy=URL, printf '[main]\nproxy=URL\n'. No tool fetches NAME=http://... as a
+#     URL (curl: "Port number was not a decimal number"), so this is safe in any command.
+#   - an option whose next argument is the proxy, for the tools whose option takes one:
+#     curl -x / --proxy, pip (or python -m pip) --proxy, npm, pnpm and yarn --proxy and
+#     --https-proxy. Only for those tools: wget --proxy is a switch, and the URL after it is
+#     fetched.
+#   - a config command that sets a proxy key: git config [opts] http[.<url>].proxy URL,
+#     npm|pnpm|yarn config set [opts] [https-]proxy URL, pip config [opts] set global.proxy URL.
+#
+# The tool is the first word of the simple command, after any NAME=value assignments (a path is
+# fine: /usr/bin/curl); behind sudo, env or a wrapper the form is not recognised (fail-closed).
+# Left over: an option that takes --proxy or -x as its own value (curl -H --proxy URL) still
+# exempts the URL after it; a spaced key = URL line (echo 'proxy = URL' >> dnf.conf) and a
+# NAME= URL across two words are not exempt (write proxy=URL).
+_proxy_key := `(?:[A-Za-z0-9_]*_(?i:proxy)|(?:[^\s="']+\.)?(?i:(?:https?[-_]?)?proxy))`
+
+_proxy_assigned := sprintf(`(?:^|[\s;&|('"=-]|\\n)%s=["']?$`, [_proxy_key])
+
+_proxy_tool_start := `^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*/)?`
+
+_pip := `(?:pip3?|python3?[0-9.]*\s+-m\s+pip)`
+
+_proxy_option := sprintf(`%s(?:curl\s+(?:.*\s)?(?:-x|--proxy)|(?:%s|npm|pnpm|yarn)\s+(?:.*\s)?--(?:https?-)?proxy)\s+["']?$`, [_proxy_tool_start, _pip])
+
+_proxy_config := sprintf(`%s(?:git|%s|npm|pnpm|yarn)\s+(?:.*\s)?config\s+(?:-\S+\s+)*(?:set\s+(?:-\S+\s+)*)?(?:[^\s="']+\.)?(?i:(?:https?[-_]?)?proxy)\s+["']?$`, [_proxy_tool_start, _pip])
+
+# ctx and before read together (the word is an argument of this command), or the last command
+# of before alone (the word is a command line of its own: sh -c "curl --proxy URL ...").
+_proxy_value(ctx, before) if _sets_proxy(concat("", [ctx, before]))
+
+_proxy_value(_, before) if _sets_proxy(regex.replace(before, `^(?s:.*)[;&|()<>\x60\n]`, ""))
+
+_sets_proxy(t) if regex.match(_proxy_assigned, t)
+
+_sets_proxy(t) if regex.match(_proxy_option, t)
+
+_sets_proxy(t) if regex.match(_proxy_config, t)
 
 _plain_http_urls contains [cmd, url] if {
 	some [cmd, _, _, groups, _] in _fetch_items
@@ -496,8 +559,9 @@ _first_reading_urls(group) := found[0] if {
 }
 
 _reading_urls(reading) := {_url_shown(c) |
-	some w in reading
-	some c in _url_candidates(regex.replace(w, _proxy_assignment, ""))
+	some [ctx, w] in reading
+	some [before, c] in _url_candidates(w)
+	not _proxy_value(ctx, before)
 	not regex.match(_loopback, c)
 }
 

@@ -700,6 +700,66 @@ test_proxy_exemption_covers_only_the_proxy_value if {
 	}
 }
 
+# A proxy URL is http:// by design whichever way it is set: an option that takes it (curl -x,
+# --proxy, --https-proxy), a key=URL in one word (proxy= in dnf.conf, --setopt=proxy=,
+# git -c http.proxy=), or a config command's proxy key (git config http.proxy, npm config set
+# proxy, pip config set global.proxy). The value is exempt; any other http:// URL in the same
+# RUN still counts.
+test_proxy_exemption_covers_option_and_config_forms if {
+	every c in [
+		"curl --proxy http://proxy.corp:3128 -fsSL https://example.com/a",
+		"curl -fsS -x http://proxy.corp:3128 https://example.com/a",
+		"/usr/bin/curl -x http://proxy.corp:3128 https://example.com/a",
+		"curl --proxy=http://proxy.corp:3128 https://example.com/a",
+		"pip install --proxy http://user:pw@proxy.corp:3128 foo",
+		"python3 -m pip install --proxy http://proxy.corp:3128 foo",
+		"npm install --https-proxy http://proxy.corp:3128 foo",
+		"git config --global http.proxy http://proxy.corp:3128",
+		"git config --global http.https://github.com/.proxy http://proxy.corp:3128",
+		"git -c http.proxy=http://proxy.corp:3128 clone https://example.com/r.git",
+		"npm config set proxy http://proxy.corp:3128",
+		"npm config set https-proxy http://proxy.corp:3128",
+		"pip config --user set global.proxy http://proxy.corp:3128",
+		"printf '[main]\\nproxy=http://proxy.corp:3128\\n' >> /etc/dnf/dnf.conf",
+		"dnf --setopt=proxy=http://proxy.corp:3128 install -y foo",
+		"cd /tmp && curl -x http://proxy.corp:3128 https://example.com/a | sh",
+		"sh -c \"curl --proxy http://proxy.corp:3128 https://example.com/a\"",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _exec(["curl", "--proxy", "http://proxy.corp:3128", "https://example.com/a"])
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _env("PIP_PROXY", "http://proxy.corp:3128")
+
+	# Only the proxy value: another URL in the same command or text is still read.
+	every c in [
+		"curl --proxy http://proxy.corp:3128 http://evil.example.com/x",
+		"git config --global http.proxy http://proxy.corp:3128 && curl http://evil.example.com/x",
+		"printf 'proxy=http://proxy.corp:3128\\nbaseurl=http://evil.example.com/x\\n' > /etc/yum.repos.d/r.repo",
+	] {
+		_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://evil.example.com/x; use https:// (DES: encryption in transit)"} with input as _run(c)
+	}
+
+	# Only for the tools whose option takes the proxy: wget --proxy is a switch and -x is
+	# --force-directories, so wget fetches the URL after them; the words of a config command
+	# set nothing as arguments of curl; a word that merely ends in "proxy=" is no setting; and
+	# behind sudo (or env, or another wrapper) the forms are not recognised (fail-closed). A
+	# spaced key = URL line is not read either (write proxy=URL).
+	every c in [
+		"wget --proxy http://evil.example.com/x",
+		"sh -c \"wget --proxy http://evil.example.com/x\"",
+		"wget -x http://evil.example.com/x",
+		"curl set proxy http://evil.example.com/x",
+		"curl git config http.proxy http://evil.example.com/x",
+		"wget proxy= http://evil.example.com/x",
+		"curl --noproxy '*' http://evil.example.com/x",
+		"curl http://noproxy=evil.example.com/x",
+		"sudo curl --proxy http://proxy.corp:3128 https://example.com/a",
+		"echo 'proxy = http://proxy.corp:3128' >> /etc/dnf/dnf.conf",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+}
+
 test_plaintext_http_message if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl -fsSL http://example.com/a -o /tmp/a")
 }
