@@ -7,7 +7,7 @@
 #   3. The action pins a SHA-256 for each runner arch it supports (X64, ARM64); every
 #      CRANE_SHA256* value is 64 lowercase hex.
 #   4. The action downloads releases/download/v${CRANE_VERSION}/, verifies the download with
-#      `sha256sum -c` and checks `crane version` after install.
+#      `sha256sum -c` and runs `$(crane version)` after install (non-comment lines only).
 #   5. No workflow uses a third-party *setup-crane action (they install an unpinned crane).
 #   6. Every workflow that runs a crane subcommand uses ./.github/actions/setup-crane.
 #
@@ -75,13 +75,17 @@ else
   if [ "$n" -gt 0 ]; then pass "${ACTION}: ${n} CRANE_SHA256 pin(s) checked"; fi
 
   # 4. The pin drives the download, which is verified, and the installed binary is checked.
+  # Matched against non-comment lines only, so the header's prose (or a comment left behind
+  # when the code is removed) cannot satisfy a check.
+  act_body=$(grep -vE '^[[:space:]]*#' "$ACTION" || true)
   # shellcheck disable=SC2016  # ${CRANE_VERSION} is matched literally, not expanded
-  grep -qF 'releases/download/v${CRANE_VERSION}/' "$ACTION" \
+  grep -qF 'releases/download/v${CRANE_VERSION}/' <<<"$act_body" \
     || fail "${ACTION}: download URL is not releases/download/v\${CRANE_VERSION}/ (the pin must drive the download)"
-  grep -qE 'sha256sum[[:space:]]+(-c|--check)' "$ACTION" \
+  grep -qE 'sha256sum[[:space:]]+(-c|--check)' <<<"$act_body" \
     || fail "${ACTION}: download is not checksum-verified (sha256sum -c)"
-  grep -qE 'crane[[:space:]]+version' "$ACTION" \
-    || fail "${ACTION}: installed crane is not checked with 'crane version'"
+  # The invocation itself, $(crane version): the words alone also occur in ::error:: messages.
+  grep -qE '\$\([[:space:]]*crane[[:space:]]+version[[:space:]]*\)' <<<"$act_body" \
+    || fail "${ACTION}: installed crane is not checked with 'crane version' (no \$(crane version) call)"
 fi
 
 # 5 + 6. Workflows. Comment lines are ignored so prose mentioning crane cannot trip (6).

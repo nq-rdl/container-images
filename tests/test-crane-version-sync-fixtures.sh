@@ -7,9 +7,12 @@
 # copy, so it also fails if the committed files drift apart. No network, no crane, no git.
 #
 # The check is new code, so these cases guard its own grep/sed logic against silent false
-# passes. Mutation evidence (temp copies of the check, not committed): dropping the comment
-# filter fails (e2); requiring the local action to be unquoted fails (d3); not requiring an
-# ARM64 pin fails (h); dropping the URL check fails (k).
+# passes. Mutation evidence (temp copies of the check, not committed): dropping the workflow
+# comment filter fails (e2); requiring the local action to be unquoted fails (d3); not
+# requiring an ARM64 pin fails (h); dropping the URL check fails (k1); also reading the
+# action's comment lines fails (g2, k2); matching the bare words "crane version" (which the
+# header and an ::error:: message contain) instead of the $(crane version) call, or dropping
+# that check, fails (m).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -153,7 +156,13 @@ echo "=== (g) download not checksum-verified -> exit 1 ==="
 reset_tree
 sed -i -E 's/sha256sum[[:space:]]+-c/cat/' "$ACTION"
 run_check
-expect "(g) no sha256sum -c" 1 "not checksum-verified (sha256sum -c)"
+expect "(g1) no sha256sum -c" 1 "not checksum-verified (sha256sum -c)"
+reset_tree
+# The verification is gone from the script but a comment still mentions it.
+sed -i -E 's/sha256sum[[:space:]]+-c/cat/; s/^([[:space:]]*)set -euo pipefail$/&\n\1# the download is checked with sha256sum -c below/' "$ACTION"
+grep -qE '^[[:space:]]*# .*sha256sum -c' "$ACTION" || fail_case "(g2) fixture setup: comment not inserted"
+run_check
+expect "(g2) sha256sum -c only in a comment" 1 "not checksum-verified (sha256sum -c)"
 
 echo ""
 echo "=== (h) no ARM64 pin -> exit 1 ==="
@@ -182,13 +191,36 @@ reset_tree
 # shellcheck disable=SC2016  # ${CRANE_VERSION} is the literal text being replaced
 sed -i "s|releases/download/v\${CRANE_VERSION}/|releases/download/v${lock_v}/|" "$ACTION"
 run_check
-expect "(k) URL not driven by CRANE_VERSION" 1 "the pin must drive the download"
+expect "(k1) URL not driven by CRANE_VERSION" 1 "the pin must drive the download"
+reset_tree
+# Same, but a comment still shows the CRANE_VERSION-driven URL.
+# shellcheck disable=SC2016  # ${CRANE_VERSION} is the literal text being replaced / written
+sed -i "s|releases/download/v\${CRANE_VERSION}/|releases/download/v${lock_v}/|" "$ACTION"
+# shellcheck disable=SC2016  # literal text written into the fixture
+sed -i -E 's|^([[:space:]]*)set -euo pipefail$|&\n\1# was: releases/download/v${CRANE_VERSION}/|' "$ACTION"
+grep -qF "# was: releases/download/v\${CRANE_VERSION}/" "$ACTION" || fail_case "(k2) fixture setup: comment not inserted"
+run_check
+expect "(k2) CRANE_VERSION URL only in a comment" 1 "the pin must drive the download"
 
 echo ""
 echo "=== (l) run from a directory without pixi.lock -> exit 1 ==="
 mkdir -p "$SANDBOX/elsewhere"
 run_check "$SANDBOX/elsewhere"
 expect "(l) repo-root guard" 1 "run from the repo root"
+
+echo ""
+echo "=== (m) installed crane not checked with \$(crane version) -> exit 1 ==="
+reset_tree
+# The version check is defeated, while the header comment and the ::error:: text still say
+# "crane version".
+# shellcheck disable=SC2016  # $(crane version) and $CRANE_VERSION are literal fixture text
+sed -i -E 's/got=\$\(crane version\)/got="$CRANE_VERSION"/' "$ACTION"
+# shellcheck disable=SC2016  # literal text
+if grep -qF 'got=$(crane version)' "$ACTION" || ! grep -qE 'crane[[:space:]]+version' "$ACTION"; then
+  fail_case "(m) fixture setup: expected the invocation gone and the prose still present"
+fi
+run_check
+expect "(m) no \$(crane version) invocation" 1 "not checked with 'crane version'"
 
 echo ""
 echo "=================================================================="
