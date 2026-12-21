@@ -132,8 +132,8 @@ for cf in images/*/Containerfile; do
   if [ "${#WANT[@]}" -eq 0 ] && grep -qE '^platforms:' "$yaml"; then
     fail "$cf: ${yaml} has a 'platforms:' key but none parsed (only block-sequence supported)"; continue
   fi
-  # image.yaml present but with no platforms: key -> default linux/amd64 (matches the yq step's
-  # `(.platforms // ["linux/amd64"])`).
+  # image.yaml present but with no platforms: key -> default linux/amd64 (matches declared_platforms
+  # in the workflows' yq steps).
   [ "${#WANT[@]}" -gt 0 ] || WANT=("linux/amd64")
   # A malformed platform (e.g. `- linux`) is a repo error, not a bootstrap condition: reject it
   # before the tag probe, whose bootstrap SKIP would otherwise hide it while the parent tag is

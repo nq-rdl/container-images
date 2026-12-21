@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Image-index platform helpers shared by the three base-pin checks:
+# Platform helpers (image index and image.yaml) shared by the three base-pin checks:
 # tests/test-chained-bases-reachable.sh, the FROM-pin step in
 # .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
 # The logic lives in scripts/lib/platforms.jq.
@@ -8,7 +8,7 @@
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
 # only the functions below. Needs jq >= 1.6 on PATH.
 #
-# Exit status of all three functions:
+# Exit status of all four functions:
 #   0  success (result on stdout, nothing on stderr)
 #   1  the input is bad: a verdict on the data (reason on stderr, nothing on stdout)
 #   2  the check could not run: jq is missing or failed (jq too old, a crash, a platforms.jq that
@@ -50,6 +50,18 @@
 #       and once, in the given order. Status 1 on a malformed one, as missing_platforms. Lets a
 #       caller reject a bad image.yaml platform before any registry call (the guard does, so its
 #       bootstrap skip cannot hide one).
+#
+#   declared_platforms
+#       Reads one image.yaml on stdin as JSON, as `yq -o=json '.' image.yaml` (yq v4) prints it, and
+#       prints its platforms one per line, each exactly as written: the .platforms list, or
+#       linux/amd64 when the document or .platforms is null. One YAML value is one platform: status
+#       1 when the input is not a single JSON document ("is not a single YAML document"), the
+#       document is not a mapping, .platforms is not a list or is an empty one ("has an invalid
+#       platforms value: ..."), or an item is not a string, is empty or contains a line feed or
+#       carriage return ("has an invalid platforms item at platforms[N]: ..."), so a multi-line
+#       value cannot be read as several platforms. The reason is worded to follow the image.yaml
+#       path. The values are not otherwise validated: pass them to canonical_platforms or
+#       missing_platforms, which judge them as written.
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -88,6 +100,18 @@ index_platforms() {
       | if length == 1 then .[0]
         else error("is not a non-empty image index (not a single JSON document)") end
       | index_platforms | join(" ") | ("ok", .)
+    ) catch ("error " + tostring)'
+}
+
+declared_platforms() {
+  # Read as text and parsed inside the program, as in index_platforms: a non-JSON input or a
+  # second document (a multi-document image.yaml) is a data error (status 1), not a jq failure.
+  _platforms_jq --raw-input --slurp '
+    include "platforms";
+    try (
+      [fromjson?]
+      | if length == 1 then .[0] else error("is not a single YAML document") end
+      | declared_platforms | ("ok", .[])
     ) catch ("error " + tostring)'
 }
 

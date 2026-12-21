@@ -7,6 +7,8 @@
 #   index_platforms              manifest JSON on stdin -> the index's runnable platforms
 #   missing_platforms HAVE P...  the wanted platforms P that HAVE does not cover
 #   canonical_platforms P...     the wanted platforms P, validated, in canonical form
+#   declared_platforms           image.yaml as `yq -o=json` prints it, on stdin -> its platforms,
+#                                one per YAML value (the two workflows' image.yaml reader)
 #
 # The manifest fixtures are trimmed from real registry answers (crane 0.21.6 manifest output):
 # ubi9/ubi:9.8 (Docker manifest list, arm64 with variant v8), ubi9/ubi-minimal:9.5 (OCI index, arm64
@@ -37,6 +39,11 @@
 # The specifier-alphabet cases ('$', '#', '*', '@', U+0085, U+00A0, an emoji, an os with '.', a
 # "." or ".." part, on either side) were added before component_problem checked containerd's
 # alphabet; 39 of them failed (accepted, or a reason without the offending part).
+# The declared_platforms cases and the static check that the workflows use it were added before
+# either existed; all 29 failed: the 27 declared_platforms cases with "command not found", and the
+# static check for each workflow on its `yq -r '(.platforms // ["linux/amd64"])[]'`, which with
+# yq 4.44.6 read a '- |-' or "linux/amd64\nlinux/arm64" item as two platforms and a mapping's
+# values as items (both steps passed such an image.yaml against a linux/amd64 + linux/arm64 index).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,6 +69,37 @@ else
   fail_case "static: platform strings built outside scripts/lib (use scripts/lib/platforms.sh):"
   printf '%s\n' "$hits" | sed 's/^/    | /'
 fi
+
+echo ""
+echo "=== static: the workflows read image.yaml platforms through declared_platforms ==="
+# `yq -r '(.platforms // ["linux/amd64"])[]'` printed each line of a multi-line YAML value as a
+# platform of its own, so one '- |-' item holding linux/amd64 and linux/arm64 counted as both.
+# Each workflow that checks platforms must hand yq's JSON for the whole image.yaml to
+# declared_platforms (one YAML value is one platform), fill WANT only from its output, and keep
+# .platforms out of its yq expressions.
+# shellcheck disable=SC2016  # the $(...), $doc, $yaml and $wants in the patterns are workflow text
+for wf in validate-base-pins.yml base-drift.yml; do
+  f="$REPO_ROOT/.github/workflows/$wf"
+  [ -f "$f" ] || { fail_case "static: $wf: not found"; continue; }
+  problems=""
+  # No yq expression picks .platforms apart (comment lines aside).
+  hits=$(grep -nE 'yq[^|]*platforms' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+  [ -z "$hits" ] || problems+=$'\n'"    | yq reads .platforms itself: $hits"
+  grep -qF "doc=\$(yq -o=json '.' \"\$yaml\")" "$f" \
+    || problems+=$'\n'"    | no doc=\$(yq -o=json '.' \"\$yaml\")"
+  grep -qF 'wants=$(declared_platforms <<<"$doc" 2>&1)' "$f" \
+    || problems+=$'\n''    | no wants=$(declared_platforms <<<"$doc" 2>&1)'
+  # WANT is filled in one place only, from declared_platforms' output.
+  hits=$(grep -nE '(^|[^[:alnum:]_])WANT(\+?=|[[:space:]]*<)|mapfile[^#]*WANT' "$f" \
+         | grep -vF 'mapfile -t WANT <<<"$wants"' || true)
+  [ -z "$hits" ] || problems+=$'\n'"    | WANT filled other than by mapfile -t WANT <<<\"\$wants\": $hits"
+  grep -qF 'mapfile -t WANT <<<"$wants"' "$f" || problems+=$'\n''    | no mapfile -t WANT <<<"$wants"'
+  if [ -z "$problems" ]; then
+    pass_case "static: $wf reads platforms with yq -o=json + declared_platforms"
+  else
+    fail_case "static: $wf reads platforms with yq -o=json + declared_platforms:$problems"
+  fi
+done
 
 [ -f "$LIB" ] || { echo "ERROR: library not found: $LIB"; exit 1; }
 # shellcheck source=scripts/lib/platforms.sh disable=SC1091
@@ -130,6 +168,13 @@ run_missing() {
 run_canonical() {
   local rc=0
   OUT=$(canonical_platforms "$@" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
+# run_declared <json>: declared_platforms on <json> (image.yaml as `yq -o=json` prints it); sets
+# OUT, ERR, RC.
+run_declared() {
+  local rc=0
+  OUT=$(declared_platforms <<<"$1" 2>"$ERRF") || rc=$?
   ERR=$(cat "$ERRF"); RC=$rc
 }
 
@@ -471,6 +516,61 @@ for bad in linux "" linux/ linux/arm/v7/x "linux/amd64 linux/arm64"; do
   run_canonical linux/amd64 "$bad"
   err_has "'$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
 done
+
+echo ""
+echo "=== declared_platforms: image.yaml (yq -o=json) -> one platform per YAML value ==="
+# The workflows used to run `yq -r '(.platforms // ["linux/amd64"])[]'` and take each output line
+# as a platform, so a multi-line value ('- |-' over two lines, or "linux/amd64\nlinux/arm64")
+# became two platforms and passed against an index with both, and a mapping's values counted as
+# items. declared_platforms takes yq's JSON for the whole document and keeps each value whole.
+# The values themselves are canonical_platforms' / missing_platforms' to judge, as written.
+run_declared 'null'
+ok_is "empty image.yaml (null document): default linux/amd64" "linux/amd64"
+run_declared '{"name":"t"}'
+ok_is "no platforms key: default linux/amd64" "linux/amd64"
+run_declared '{"name":"t","platforms":null}'
+ok_is "platforms: with no value (null): default linux/amd64" "linux/amd64"
+# Pretty-printed, as yq 4.44.6 prints it.
+run_declared "$(printf '{\n  "name": "t",\n  "platforms": [\n    "linux/amd64",\n    "linux/arm64"\n  ]\n}')"
+ok_is "two items: one per line, in order" "$(printf 'linux/amd64\nlinux/arm64')"
+run_declared '{"platforms":["Linux/AMD64"," linux/arm64","linux/amd 64","-r","--arg","linux","linux/amd64"]}'
+ok_is "values printed exactly as written (not trimmed, normalized, validated or de-duplicated)" \
+  "$(printf 'Linux/AMD64\n linux/arm64\nlinux/amd 64\n-r\n--arg\nlinux\nlinux/amd64')"
+# <label>|<image.yaml as JSON>|<reason>
+while IFS='|' read -r label json want; do
+  run_declared "$json"
+  err_has "$label" "$want"
+done <<'TABLE'
+literal block scalar (strip) over two lines -> error, not two platforms|{"name":"t","platforms":["linux/amd64\nlinux/arm64"]}|has an invalid platforms item at platforms[0]: "linux/amd64\nlinux/arm64" contains a line break
+double-quoted "linux/amd64\nlinux/arm64" after a valid item -> error naming its index|{"platforms":["linux/s390x","linux/amd64\nlinux/arm64"]}|has an invalid platforms item at platforms[1]: "linux/amd64\nlinux/arm64" contains a line break
+literal block scalar (clip: its trailing newline kept) -> error|{"platforms":["linux/amd64\n"]}|has an invalid platforms item at platforms[0]: "linux/amd64\n" contains a line break
+item with a trailing CR -> error|{"platforms":["linux/amd64","linux/arm64\r"]}|has an invalid platforms item at platforms[1]: "linux/arm64\r" contains a line break
+item with a CR inside -> error|{"platforms":["linux/amd64\rlinux/arm64"]}|has an invalid platforms item at platforms[0]: "linux/amd64\rlinux/arm64" contains a line break
+platforms a string -> error, not the default|{"platforms":"linux/amd64"}|has an invalid platforms value: "linux/amd64" is not a list
+platforms '-linux/amd64' (no space after '-': a string) -> error|{"platforms":"-linux/amd64"}|has an invalid platforms value: "-linux/amd64" is not a list
+platforms a mapping -> error, its values not taken as items|{"platforms":{"a":"linux/amd64","b":"linux/arm64"}}|has an invalid platforms value: {"a":"linux/amd64","b":"linux/arm64"} is not a list
+platforms false -> error, not the default|{"platforms":false}|has an invalid platforms value: false is not a list
+platforms an empty list -> error|{"platforms":[]}|has an invalid platforms value: [] is an empty list
+numeric item -> error|{"platforms":["linux/amd64",5]}|has an invalid platforms item at platforms[1]: 5 is not a string
+null item ('- ' with nothing after it) -> error|{"platforms":[null]}|has an invalid platforms item at platforms[0]: null is not a string
+nested list item -> error, not flattened|{"platforms":[["linux/amd64","linux/arm64"]]}|has an invalid platforms item at platforms[0]: ["linux/amd64","linux/arm64"] is not a string
+mapping item -> error|{"platforms":[{"os":"linux","architecture":"amd64"}]}|has an invalid platforms item at platforms[0]: {"os":"linux","architecture":"amd64"} is not a string
+empty item last (would vanish from the line-per-value output) -> error|{"platforms":["linux/amd64",""]}|has an invalid platforms item at platforms[1]: "" is empty
+document a string -> error|"linux/amd64"|is not a YAML mapping
+document a list -> error|["linux/amd64"]|is not a YAML mapping
+TABLE
+run_declared "$(printf '{"name":"t"}\n{"platforms":["linux/arm64"]}')"
+err_has "two YAML documents (yq prints two JSON values) -> error" "is not a single YAML document"
+run_declared ''
+err_has "no JSON at all (yq printed nothing) -> error, not the default" "is not a single YAML document"
+run_declared 'name: t'
+err_has "YAML instead of yq's JSON -> error" "is not a single YAML document"
+rc=0; OUT=$(PATH="/nonexistent" declared_platforms <<<'{"platforms":["linux/amd64"]}' 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "declared_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
+rc=0; OUT=$(PATH="$FAKEJQ/bin:$PATH" declared_platforms <<<'{"platforms":["linux/amd64"]}' 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "declared_platforms, jq exits non-zero -> status 2 with jq's error" "cannot be checked: jq failed: jq: error: simulated failure"
 
 echo ""
 echo "=== wanted / <have> values are data, never jq options ==="

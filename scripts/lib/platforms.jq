@@ -1,6 +1,6 @@
-# Image-index platform handling for the base-pin checks: the one implementation behind
-# scripts/lib/platforms.sh, used by tests/test-chained-bases-reachable.sh, the FROM-pin step in
-# .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
+# Platform handling (image index and image.yaml) for the base-pin checks: the one implementation
+# behind scripts/lib/platforms.sh, used by tests/test-chained-bases-reachable.sh, the FROM-pin
+# step in .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
 # Tests: tests/test-platforms-lib.sh. Needs jq >= 1.6 (include, $ARGS, IN); no regex builtins.
 
 # canonical: platform object {os, architecture, variant?} -> "os/arch[/variant]", spelled the way
@@ -89,6 +89,39 @@ def canonical_platform($side):
         | if $why == null then empty else bad("\($k) \(show) \($why)") end ]
       | {os: $p[0], architecture: $p[1], variant: ($p[2] // "")} | canonical
     end;
+
+# declared_platforms: an image.yaml document as `yq -o=json` prints it -> its platforms, each
+# exactly as written, in order: .platforms, or ["linux/amd64"] when the document or .platforms is
+# null (no image.yaml content, no platforms key, or `platforms:` with no value), the default every
+# base-pin check uses. One YAML value is one platform: callers pass the values on one per line, so
+# a value with a line break (a multi-line block or quoted scalar) would read as several platforms
+# and an empty one could vanish; both are refused here. The values are not otherwise validated:
+# canonical_platform does that (missing_platforms / canonical_platforms).
+# Errors (fail-closed, worded to follow the image.yaml path): a document that is not a mapping,
+# .platforms that is not a list or is an empty one, an item that is not a string, is empty or
+# contains a line feed or carriage return.
+def declared_platforms:
+  if . == null then ["linux/amd64"]
+  elif type != "object" then error("is not a YAML mapping")
+  else
+    .platforms
+    | if . == null then ["linux/amd64"]
+      elif type != "array" then error("has an invalid platforms value: \(show) is not a list")
+      elif length == 0 then error("has an invalid platforms value: [] is an empty list")
+      else
+        . as $l
+        | [ range(0; $l | length) as $i
+            | $l[$i]
+            | def bad($why):
+                error("has an invalid platforms item at platforms[\($i)]: \(show) \($why)");
+              if type != "string" then bad("is not a string")
+              elif . == "" then bad("is empty")
+              elif any(explode[]; . == 10 or . == 13) then
+                bad("contains a line break (one YAML value is one platform; write one"
+                    + " \"- os/arch[/variant]\" item per platform)")
+              else . end ]
+      end
+  end;
 
 # is_attestation: an index entry that is not a runnable image: buildx provenance/SBOM manifests,
 # listed as unknown/unknown and annotated vnd.docker.reference.type=attestation-manifest.
