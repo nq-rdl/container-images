@@ -41,7 +41,8 @@
 # busy statuses and (l2) a verify failure on a repo-pinned root and on its child: querying only
 # queued/in_progress, or verifying only tagged roots, used to pass. (r) was added red: a repo
 # pin missing from the versions listing was only a note, even while the registry still served
-# it (or answered UNAUTHORIZED), and the package's unprotected versions were deleted.
+# it (or answered UNAUTHORIZED), and the package's unprotected versions were deleted. (s) was
+# added red: a run SIGTERMed while rewriting the plan left it half-written (invalid JSON).
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -715,6 +716,48 @@ check "(r4) nothing deleted from single-ubi9" "$(deleted_ids single-ubi9)" ""
 check_grep "(r4) the abort names the pin and the error" "ABORT single-ubi9: .*$(D 299).*UNAUTHORIZED"
 rm -f "$FIX/single-ubi9/unauthorized" "$FIX/single-ubi9/manifests/$(hex "$(D 299)").json"
 mv "$STATE/docker-bake.hcl.orig" "$REPO/docker-bake.hcl"
+
+# ---------------------------------------------------------------------------
+# (s) A run killed while it rewrites the plan (SIGTERM, as for a cancelled or timed-out job)
+#     leaves the previous complete plan for the upload step, never an empty or half-written one.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (s) SIGTERM during a plan rewrite ==="
+JQKILL="$SANDBOX/jqkill"; mkdir -p "$JQKILL"
+cat > "$JQKILL/jq" <<'STUB'
+#!/usr/bin/env bash
+# Stub jq: plan write number $JQ_KILL_AT_PLAN_WRITE (the `jq -s ... --arg org` that builds the
+# plan file) prints the first half of its output, then SIGTERMs the script; anything else, and
+# every other plan write, is the real jq ($REAL_JQ).
+slurp=0 plan=0 prev=""
+for a in "$@"; do
+  if [ "$a" = -s ]; then slurp=1; fi
+  if [ "$prev" = --arg ] && [ "$a" = org ]; then plan=1; fi
+  prev=$a
+done
+if [ "$slurp$plan" = 11 ]; then
+  n=$(( $(cat "$STUB_STATE/count.planwrite" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_STATE/count.planwrite"
+  if [ "$n" = "${JQ_KILL_AT_PLAN_WRITE:-}" ]; then
+    out=$("$REAL_JQ" "$@"); printf '%s' "${out:0:$(( ${#out} / 2 ))}"
+    : > "$STUB_STATE/jq-killed"; kill -TERM "$PPID"; exit 143
+  fi
+fi
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$JQKILL/jq"
+rm -f "$STATE/jq-killed"
+# Plan writes: 1 after planning, 2 after multi-ubi9's deletions, 3 after single-ubi9's: kill in 3.
+REAL_JQ=$(type -P jq) JQ_KILL_AT_PLAN_WRITE=3 PATH="$JQKILL:$PATH" \
+  run_purge --apply --package multi-ubi9 --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+if [ -f "$STATE/jq-killed" ]; then pass_case "(s) the third plan write was killed mid-write"
+else fail_case "(s) the third plan write was killed mid-write (the jq stub never fired)"; fi
+check "(s) the run ends with SIGTERM's status" "$RC" 143
+if jq -e '.packages | length == 2' "$PLAN" > /dev/null 2>&1; then pass_case "(s) the plan file is complete JSON"
+else fail_case "(s) the plan file is complete JSON (got $(wc -c < "$PLAN" 2>/dev/null || echo no) bytes: $(head -c 80 "$PLAN" 2>/dev/null | tr '\n' ' '))"; fi
+check "(s) ... the previous write: multi-ubi9's 7 deletions recorded" \
+  "$(plan_field multi-ubi9 '.applied.deleted | length')" 7
+check "(s) no temp file left next to the plan" \
+  "$(find "$(dirname "$PLAN")" -maxdepth 1 -name "$(basename "$PLAN")?*" | wc -l | tr -d ' ')" 0
 
 # ---------------------------------------------------------------------------
 # (n) The real repo's GHCR pins are found: each ghcr.io/nq-rdl/<pkg>:<tag>@sha256 in

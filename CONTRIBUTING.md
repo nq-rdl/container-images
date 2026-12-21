@@ -244,8 +244,9 @@ you pass `--apply`. It also takes `--min-age-days`, `--keep-superseded`,
 
 GHCR keeps deleted versions restorable for 30 days, and the plan artifact is
 kept for 30 days too. Its `packages[].applied.deleted` lists the version ids each
-run deleted. The plan is rewritten after each package, so the artifact of a run
-that was cancelled or timed out still has them for every package it finished.
+run deleted. The plan is rewritten after each package, through a temp file
+renamed over it, so the artifact of a run that was cancelled or timed out is
+never half-written and still has them for every package it finished.
 A package cut off part-way has no `applied`: restore from its `delete` list,
 where ids that were never deleted just fail to restore. If the post-delete
 verify fails, the job log prints the restore commands for that package. To

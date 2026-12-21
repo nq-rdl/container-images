@@ -134,7 +134,8 @@ echo "GHCR cleanup for ghcr.io/${ORG}: ${MODE}; min-age ${MIN_AGE_DAYS}d, keep-s
 echo "Packages: ${TARGETS[*]:-(none)}"
 
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+PLAN_TMP=""
+trap 'rm -rf "$WORK"; if [ -n "$PLAN_TMP" ]; then rm -f "$PLAN_TMP"; fi' EXIT
 
 summary() { if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$@" >> "$GITHUB_STEP_SUMMARY"; fi; }
 
@@ -302,14 +303,20 @@ for pkg in "${TARGETS[@]}"; do
   print_plan "$pkg"
 done
 
+# write_plan: (re)write --plan-out atomically. jq writes a temp file next to it, which is then
+# renamed over it, so a run killed mid-write (cancelled, timed out) leaves the previous complete
+# plan for the workflow's upload step, never an empty or half-written one.
 write_plan() {
   [ -n "$PLAN_OUT" ] && [ "${#TARGETS[@]}" -gt 0 ] || return 0
   local files=() pkg
   for pkg in "${TARGETS[@]}"; do files+=("$WORK/$pkg/plan.json"); done
+  PLAN_TMP=$(mktemp "${PLAN_OUT}.XXXXXX")
   jq -s --arg org "$ORG" --arg mode "$MODE" --argjson now "$NOW" --argjson age "$MIN_AGE_DAYS" \
         --argjson ks "$KEEP_SUPERSEDED" --argjson max "$MAX_DELETE" \
         '{org: $org, mode: $mode, now: $now, min_age_days: $age, keep_superseded: $ks, max_delete: $max,
-          packages: .}' "${files[@]}" > "$PLAN_OUT"
+          packages: .}' "${files[@]}" > "$PLAN_TMP"
+  mv -f "$PLAN_TMP" "$PLAN_OUT"
+  PLAN_TMP=""
 }
 write_plan
 
