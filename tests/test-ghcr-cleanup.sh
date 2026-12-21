@@ -36,6 +36,8 @@
 # (p) was added red: when grep could not read a pin file the script planned without pins and
 # deleted pinned 112/113 (exit 0); it now aborts the package. (c)'s plan-snapshot check was
 # added red too: the plan file got `applied` only after the last package had been applied.
+# (q) pins the non-404 listing errors (403, 500): treating every listing error as a 404 SKIP
+# (exit 0) passed every other case; it fails 8 checks of (q).
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -230,6 +232,7 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
 #   GH_SNAPSHOT_PLAN=<file>  each DELETE first copies <file> to $STUB_STATE/plan-at-delete.<pkg>.<id>.json
+#   fixtures/<pkg>/versions.error  the versions listing fails: this file is gh's stderr, exit 1
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
 printf '%s\n' "$*" >> "$STATE/gh.log"
@@ -261,7 +264,11 @@ case "$method $path" in
     printf '{"total_count": %s, "workflow_runs": []}\n' "$n" ;;
   "GET orgs/"*"/packages/container/"*"/versions"*)
     rest="${path#orgs/}"; org="${rest%%/*}"; pkg="${rest#*/packages/container/}"; pkg="${pkg%%/*}"
-    [ "$org" = "$ORG" ] && [ -f "$FIX/$pkg/versions.json" ] || not_found
+    [ "$org" = "$ORG" ] || not_found
+    if [ -f "$FIX/$pkg/versions.error" ]; then
+      echo '{"message":"stub listing error"}'; cat "$FIX/$pkg/versions.error" >&2; exit 1
+    fi
+    [ -f "$FIX/$pkg/versions.json" ] || not_found
     # Two-plus pages of 4, as `gh api --paginate` would fetch them.
     if [ "$slurp" = 1 ]; then jq -c '[range(0; length; 4) as $i | .[$i:$i+4]]' "$FIX/$pkg/versions.json"
     else jq -c 'range(0; length; 4) as $i | .[$i:$i+4]' "$FIX/$pkg/versions.json"; fi ;;
@@ -602,6 +609,27 @@ check "(p) exit 1" "$RC" 1
 check "(p) multi-ubi9 aborts" "$(plan_field multi-ubi9 .status)" abort
 check "(p) nothing deleted (pinned 112/113 survive)" "$(wc -l < "$STATE/deleted.log" | tr -d ' ')" 0
 check_grep "(p) reason names the pins and the read error" "multi-ubi9.*pins.*Input/output error"
+
+# ---------------------------------------------------------------------------
+# (q) A versions listing that fails with anything but HTTP 404 (a token without access to the
+#     package, a server error) aborts that package and fails the run; it is not a 404 SKIP.
+#     The other packages are still planned and applied.
+# ---------------------------------------------------------------------------
+for err in "Resource not accessible by integration (HTTP 403)" "Server Error (HTTP 500)"; do
+  code=${err##*HTTP }; code=${code%)}
+  echo ""
+  echo "=== (q) versions listing fails with HTTP ${code} ==="
+  printf 'gh: %s\n' "$err" > "$FIX/single/versions.error"
+  run_purge --apply --package single --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+  check "(q) HTTP ${code}: exit 1" "$RC" 1
+  check "(q) HTTP ${code}: single aborts" "$(plan_field single .status)" abort
+  check "(q) HTTP ${code}: the abort reason is gh's error" "$(plan_field single .reason | sed 's/[[:space:]]*$//')" \
+    "cannot list versions: gh: ${err}"
+  check "(q) HTTP ${code}: nothing deleted from single" "$(deleted_ids single)" ""
+  check "(q) HTTP ${code}: no 404 ::warning:: for single" "$(grep -c '^::warning::single:' <<<"$OUTPUT" || true)" 0
+  check "(q) HTTP ${code}: single-ubi9 still planned and applied" "$(deleted_ids single-ubi9)" 202
+done
+rm -f "$FIX/single/versions.error"
 
 # ---------------------------------------------------------------------------
 # (n) The real repo's GHCR pins are found: each ghcr.io/nq-rdl/<pkg>:<tag>@sha256 in
