@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Offline, hermetic unit tests for scripts/lib/platforms.sh (+ scripts/lib/platforms.jq): the one
-# platform implementation shared by the three base-pin checks:
-# tests/test-chained-bases-reachable.sh, the FROM-pin step in
+# platform implementation shared by the base-pin checks:
+# tests/test-chained-bases-reachable.sh, scripts/repin-chained-base.sh, the FROM-pin step in
 # .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
 #
 #   index_platforms              manifest JSON on stdin -> the index's runnable platforms
 #   missing_platforms HAVE P...  the wanted platforms P that HAVE does not cover
+#   declared_platforms YAML      the platforms image.yaml declares (default linux/amd64)
 #
 # The manifest fixtures are trimmed from real registry answers (crane 0.21.6 manifest output):
 # ubi9/ubi:9.8 (Docker manifest list, arm64 with variant v8), ubi9/ubi-minimal:9.5 (OCI index, arm64
@@ -25,6 +26,8 @@
 # Mutation evidence (temporary copies of platforms.jq, not committed): dropping the variant from
 # index_platforms, dropping the attestation filter, mapping only arm variant "7" (not "") to v7,
 # or keeping arm64's v8 variant in canonical each turn this suite red.
+# declared_platforms moved here from the guard's read_platforms (#49, so the repin script reads
+# image.yaml the same way); its cases and the static awk-reader check failed (9 of 61) until it did.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,6 +51,17 @@ if [ -z "$hits" ]; then
   pass_case "static: no '.architecture' outside scripts/lib"
 else
   fail_case "static: platform strings built outside scripts/lib (use scripts/lib/platforms.sh):"
+  printf '%s\n' "$hits" | sed 's/^/    | /'
+fi
+# The same for image.yaml: the awk `platforms:` block reader lives only in declared_platforms.
+# (The workflows read image.yaml with yq, a separate tool, and are not matched here.)
+hits=$(cd "$REPO_ROOT" || exit 1
+       grep -rnF --include='*.sh' --include='*.yml' --include='*.yaml' \
+         --exclude="$(basename "$0")" '/^platforms:' .github tests scripts | grep -v '^scripts/lib/' || true)
+if [ -z "$hits" ]; then
+  pass_case "static: no awk image.yaml platforms reader outside scripts/lib"
+else
+  fail_case "static: image.yaml platforms parsed outside scripts/lib (use declared_platforms):"
   printf '%s\n' "$hits" | sed 's/^/    | /'
 fi
 
@@ -276,6 +290,40 @@ run_missing "linux/amd64 bogus" linux/amd64
 err_has "malformed <have> entry -> error naming the index side" 'invalid index platform "bogus"'
 run_missing "linux/amd64 linux/arm/v7/x" linux/amd64
 err_has "<have> entry with a '/' in its variant -> error naming the index side" 'invalid index platform "linux/arm/v7/x"'
+
+# ---------------------------------------------------------------------------
+# declared_platforms <image.yaml>: the platforms an image declares (the guard and
+# scripts/repin-chained-base.sh read image.yaml with it). Block sequence only; no key means the
+# linux/amd64 default; a key that yields nothing is an error, never a silent default.
+# run_declared <yaml text>: writes <yaml text> to a temp image.yaml and runs declared_platforms on it.
+YAML="$TMPD/image.yaml"
+run_declared() {
+  local rc=0
+  printf '%s' "$1" > "$YAML"
+  OUT=$(declared_platforms "$YAML" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
+
+echo ""
+echo "=== declared_platforms: block sequence, default, and parse errors ==="
+run_declared $'name: x\nplatforms:\n  - linux/amd64\n  - linux/arm64\ntags:\n  - "1.0"\n'
+ok_is "block sequence: items in order, block ends at the next top-level key" "$(printf 'linux/amd64\nlinux/arm64')"
+run_declared $'platforms: # build targets\n  # a comment line inside the block\n  - "linux/amd64"   # trailing comment\n  -   linux/arm/v7\n'
+ok_is "quotes, comments and extra spaces are stripped" "$(printf 'linux/amd64\nlinux/arm/v7')"
+# Valid YAML that the awk reader does not take: it fails loudly rather than defaulting.
+run_declared $'platforms:\n- linux/amd64\n'
+err_has "unindented '- item' lines -> error, not the default" "has a 'platforms:' key but none parsed"
+run_declared $'name: x\ntags:\n  - latest\n'
+ok_is "no platforms: key -> linux/amd64 default" "linux/amd64"
+run_declared $'name: x\nbuild:\n  platforms:\n    - linux/arm64\n'
+ok_is "an indented (nested) platforms: key is not the top-level key -> default" "linux/amd64"
+run_declared $'name: x\nplatforms: [linux/amd64, linux/arm64]\n'
+err_has "flow sequence -> error, not the default" "has a 'platforms:' key but none parsed (only block-sequence supported)"
+run_declared $'platforms:\nname: x\n'
+err_has "platforms: key with no items -> error" "has a 'platforms:' key but none parsed"
+rc=0; OUT=$(declared_platforms "$TMPD/does-not-exist.yaml" 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+err_has "missing file -> error" "not found"
 
 # ---------------------------------------------------------------------------
 echo ""

@@ -1,21 +1,23 @@
 # shellcheck shell=bash
-# Image-index platform helpers shared by the three base-pin checks:
-# tests/test-chained-bases-reachable.sh, the FROM-pin step in
-# .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
-# The logic lives in scripts/lib/platforms.jq.
+# Platform helpers shared by the base-pin checks: tests/test-chained-bases-reachable.sh,
+# scripts/repin-chained-base.sh, the FROM-pin step in .github/workflows/validate-base-pins.yml
+# and .github/workflows/base-drift.yml.
+# The index logic lives in scripts/lib/platforms.jq.
 # Tests: tests/test-platforms-lib.sh.
 #
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
-# only the functions below. Needs jq >= 1.6 on PATH.
+# only the functions below. index_platforms and missing_platforms need jq >= 1.6 on PATH;
+# declared_platforms needs only awk and grep.
 #
-# Exit status of both functions:
+# Exit status of every function:
 #   0  success (result on stdout, nothing on stderr)
 #   1  the input is bad: a verdict on the data (reason on stderr, nothing on stdout)
 #   2  the check could not run: jq is missing or failed (jq too old, a crash, a platforms.jq that
-#      does not compile). The reason ("cannot be checked: ...", with jq's own error text) is on
-#      stderr. Callers that act on a data verdict (base-drift skips the image) must fail on 2.
-# On failure the reason is worded to follow the image reference, so
-# `x=$(index_platforms <<<"$mf" 2>&1)` gives the platforms or the reason.
+#      does not compile), or awk/grep failed for declared_platforms. The reason ("cannot be
+#      checked: ...", with jq's own error text) is on stderr. Callers that act on a data verdict
+#      (base-drift skips the image) must fail on 2.
+# On failure the reason is worded to follow the image reference (the file path for
+# declared_platforms), so `x=$(index_platforms <<<"$mf" 2>&1)` gives the platforms or the reason.
 #
 #   index_platforms
 #       Reads one manifest (crane manifest output) on stdin. On success prints the runnable
@@ -32,6 +34,16 @@
 #       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
 #       Status 1 on a platform that is not os/arch[/variant]; the reason says which side it came
 #       from: 'invalid wanted platform "..."' (a <want>) or 'invalid index platform "..."' (<have>).
+#
+#   declared_platforms <image.yaml>
+#       Prints the platforms image.yaml declares, one per line, in file order: the items of the
+#       top-level `platforms:` block sequence (indented `- item` lines; quotes and comments
+#       stripped), or linux/amd64 when the file has no top-level `platforms:` key (the default
+#       every base-pin check uses). Status 1 when the file does not exist ("not found") or has
+#       a `platforms:` key from which no item parses: a flow sequence (`platforms: [a, b]`),
+#       unindented items or an empty list ("has a 'platforms:' key but none parsed ..."), so
+#       an unreadable declaration fails rather than silently checking linux/amd64 only.
+#       The workflows read image.yaml with yq (`(.platforms // ["linux/amd64"])[]`) instead.
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -85,4 +97,29 @@ missing_platforms() {
           ([]; if any(.[]; . == $m) then . else . + [$m] end)
       | ("ok", .[])
     ) catch ("error " + tostring)' --args "$@"
+}
+
+declared_platforms() {
+  local yaml=$1 out rc=0
+  if [ ! -f "$yaml" ]; then
+    printf '%s\n' "not found" >&2; return 1
+  fi
+  out=$(awk '
+    /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
+    inblk && /^[^[:space:]#]/  { inblk=0 }
+    inblk && /^[[:space:]]*-[[:space:]]*/ {
+      sub(/^[[:space:]]*-[[:space:]]*/, ""); sub(/#.*$/, ""); gsub(/["[:space:]]/, "")
+      if ($0 != "") print
+    }
+  ' "$yaml") || { printf '%s\n' "cannot be checked: awk failed" >&2; return 2; }
+  if [ -z "$out" ]; then
+    grep -qE '^platforms:' "$yaml" || rc=$?
+    case "$rc" in
+      0) printf '%s\n' "has a 'platforms:' key but none parsed (only block-sequence supported)" >&2
+         return 1 ;;
+      1) out="linux/amd64" ;;
+      *) printf '%s\n' "cannot be checked: grep failed" >&2; return 2 ;;
+    esac
+  fi
+  printf '%s\n' "$out"
 }

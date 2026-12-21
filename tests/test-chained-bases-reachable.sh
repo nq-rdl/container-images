@@ -13,8 +13,8 @@
 # via `pixi run policy-check-chained-bases-reachable`). In CI this script runs in
 # .github/workflows/validate-base-pins.yml, where crane is provided by the local
 # ./.github/actions/setup-crane (pinned to the pixi.lock version) and jq is ensured by an
-# explicit step. Platforms are parsed from image.yaml with awk to avoid a
-# yq-flavour dependency; image.yaml uses a simple top-level `platforms:` block list.
+# explicit step. Platforms are read from image.yaml by declared_platforms (scripts/lib/platforms.sh,
+# awk, no yq dependency); image.yaml uses a simple top-level `platforms:` block list.
 #
 # Offline tests: tests/test-chained-bases-reachable-mocked.sh runs this script against a stub
 # crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
@@ -64,8 +64,9 @@ require_tool() {  # $1: tool name
 require_tool crane
 require_tool jq
 
-# index_platforms / missing_platforms: the platform extraction and variant-aware comparison
-# shared with validate-base-pins.yml and base-drift.yml (one implementation).
+# declared_platforms / index_platforms / missing_platforms: the image.yaml reader, the platform
+# extraction and the variant-aware comparison shared with scripts/repin-chained-base.sh,
+# validate-base-pins.yml and base-drift.yml (one implementation).
 # shellcheck source=scripts/lib/platforms.sh disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.sh"
 
@@ -74,21 +75,6 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.s
 # (verified against ghcr.io/nq-rdl); anything else (DENIED, auth, network) falls through to FAIL.
 is_absent_error() {
   grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404|: 404' <<<"$1"
-}
-
-# Read a simple top-level `platforms:` block list from an image.yaml (no yq dependency).
-# Only block-sequence syntax is supported (a `platforms:` line followed by `- value` items);
-# inline flow-sequence (`platforms: [a, b]`) is NOT parsed. The caller fails loudly when a
-# `platforms:` key is present but nothing parses, rather than silently under-checking.
-read_platforms() {
-  awk '
-    /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
-    inblk && /^[^[:space:]#]/  { inblk=0 }
-    inblk && /^[[:space:]]*-[[:space:]]*/ {
-      sub(/^[[:space:]]*-[[:space:]]*/, ""); sub(/#.*$/, ""); gsub(/["[:space:]]/, "")
-      if ($0 != "") print
-    }
-  ' "$1"
 }
 
 shopt -s nullglob
@@ -112,16 +98,14 @@ for cf in images/*/Containerfile; do
   if [ ! -f "$yaml" ]; then
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
-  WANT=()
-  mapfile -t WANT < <(read_platforms "$yaml")
-  # Fail loudly if image.yaml declares platforms we could not parse (e.g. flow-sequence syntax)
-  # instead of silently defaulting to linux/amd64 and under-checking coverage.
-  if [ "${#WANT[@]}" -eq 0 ] && grep -qE '^platforms:' "$yaml"; then
-    fail "$cf: ${yaml} has a 'platforms:' key but none parsed (only block-sequence supported)"; continue
+  # Block-sequence `platforms:` items, or linux/amd64 when there is no key (matches the yq step's
+  # `(.platforms // ["linux/amd64"])`). A key that parses to nothing (e.g. flow-sequence syntax)
+  # fails loudly instead of silently defaulting to linux/amd64 and under-checking coverage.
+  if ! want=$(declared_platforms "$yaml" 2>&1); then
+    fail "$cf: ${yaml} ${want}"; continue
   fi
-  # image.yaml present but with no platforms: key -> default linux/amd64 (matches the yq step's
-  # `(.platforms // ["linux/amd64"])`).
-  [ "${#WANT[@]}" -gt 0 ] || WANT=("linux/amd64")
+  WANT=()
+  mapfile -t WANT <<<"$want"
 
   # 1) Tag existence probe (bootstrap detection). Capture stderr only:
   #    `2>&1 >/dev/null` order is intentional — point stderr at the $() capture first, THEN
