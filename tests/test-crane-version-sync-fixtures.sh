@@ -13,6 +13,12 @@
 # action's comment lines fails (g2, k2); matching the bare words "crane version" (which the
 # header and an ::error:: message contain) instead of the $(crane version) call, or dropping
 # that check, fails (m).
+#
+# Portable to macOS's bash 3.2 and BSD userland as well as GNU/Linux CI: fixtures are edited
+# with `perl -pi -e` (see edit below), never GNU-only `sed -i`, `0,/re/` or `\U`.
+#
+# The perl programs passed to edit are single-quoted on purpose ($1, $& and $ENV{...} are perl's):
+# shellcheck disable=SC2016
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -40,6 +46,17 @@ reset_tree() {
   cp "$REPO_ROOT/pixi.lock" "$TREE/pixi.lock"
   cp "$REPO_ROOT/.github/actions/setup-crane/action.yml" "$ACTION"
   cp "$REPO_ROOT"/.github/workflows/*.yml "$WF/"
+}
+
+# edit <file> <perl code>: edit <file> in place with `perl -pi -e <code>` (portable, unlike
+# GNU `sed -i`). A fixture edit that changes nothing is recorded as a failure: otherwise the case
+# would silently test the unmodified file.
+edit() {
+  cp "$1" "$SANDBOX/before-edit"
+  perl -pi -e "$2" "$1"
+  if cmp -s "$1" "$SANDBOX/before-edit"; then
+    fail_case "fixture setup: perl -pi -e '$2' changed nothing in ${1#"$TREE"/}"
+  fi
 }
 
 # add_workflow <file> <steps...>: a one-job workflow whose steps are the given lines (6-space
@@ -77,8 +94,12 @@ expect() {
   fi
 }
 
-lock_v=$(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' "$REPO_ROOT/pixi.lock" | head -1 | sed -E 's#^/crane-##; s#-$##')
+# awk, not `head -1`: under pipefail, grep can die of SIGPIPE when head exits early (seen with
+# busybox grep), which would abort the suite.
+lock_v=$(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' "$REPO_ROOT/pixi.lock" \
+         | awk 'NR == 1 { sub(/^\/crane-/, ""); sub(/-$/, ""); print }')
 [ -n "$lock_v" ] || { echo "ERROR: no crane version in $REPO_ROOT/pixi.lock"; exit 1; }
+export LOCK_V="$lock_v"  # read by perl edits below as $ENV{LOCK_V}
 LOCAL_USE='      - uses: ./.github/actions/setup-crane'
 RUN_CRANE='      - run: crane digest registry.access.redhat.com/ubi9/ubi-minimal:9.5'
 
@@ -92,18 +113,19 @@ expect "(a) real tree" 0 "CRANE_VERSION ${lock_v} == pixi.lock crane ${lock_v}" 
 echo ""
 echo "=== (b) action CRANE_VERSION != pixi.lock -> exit 1 ==="
 reset_tree
-sed -i -E 's/^([[:space:]]*CRANE_VERSION:).*/\1 "99.0.0"/' "$ACTION"
+edit "$ACTION" 's/^([[:space:]]*CRANE_VERSION:).*/$1 "99.0.0"/'
 run_check
 expect "(b) version drift" 1 "CRANE_VERSION 99.0.0 != pixi.lock crane ${lock_v}"
 
 echo ""
 echo "=== (c) pixi.lock with two crane versions -> exit 1 ==="
 reset_tree
-sed -i -E '0,/\/crane-[0-9.]+-/s//\/crane-99.0.0-/' "$TREE/pixi.lock"
+# Only the first crane package URL in the file changes.
+edit "$TREE/pixi.lock" '$done ||= s{/crane-[0-9.]+-}{/crane-99.0.0-}'
 run_check
 expect "(c) split lock" 1 "expected one crane version across platforms"
 reset_tree
-sed -i -E 's#/crane-[0-9.]+-#/notcrane-0-#g' "$TREE/pixi.lock"
+edit "$TREE/pixi.lock" 's{/crane-[0-9.]+-}{/notcrane-0-}g'
 run_check
 expect "(c2) no crane in lock" 1 "pixi.lock: no crane package found"
 
@@ -143,23 +165,23 @@ fi
 echo ""
 echo "=== (f) malformed SHA-256 pins -> exit 1 ==="
 reset_tree
-sed -i -E 's/^([[:space:]]*CRANE_SHA256_X64:[[:space:]]*[0-9a-f]{63})[0-9a-f]/\1/' "$ACTION"
+edit "$ACTION" 's/^([[:space:]]*CRANE_SHA256_X64:[[:space:]]*[0-9a-f]{63})[0-9a-f]/$1/'
 run_check
 expect "(f1) 63-char SHA" 1 "is not 64 lowercase hex"
 reset_tree
-sed -i -E '/CRANE_SHA256_ARM64:/s/[a-f]/\U&/g' "$ACTION"
+edit "$ACTION" 'tr/a-f/A-F/ if /CRANE_SHA256_ARM64:/'
 run_check
 expect "(f2) uppercase SHA" 1 "is not 64 lowercase hex"
 
 echo ""
 echo "=== (g) download not checksum-verified -> exit 1 ==="
 reset_tree
-sed -i -E 's/sha256sum[[:space:]]+-c/cat/' "$ACTION"
+edit "$ACTION" 's/sha256sum[[:space:]]+-c/cat/'
 run_check
 expect "(g1) no sha256sum -c" 1 "not checksum-verified (sha256sum -c)"
 reset_tree
 # The verification is gone from the script but a comment still mentions it.
-sed -i -E 's/sha256sum[[:space:]]+-c/cat/; s/^([[:space:]]*)set -euo pipefail$/&\n\1# the download is checked with sha256sum -c below/' "$ACTION"
+edit "$ACTION" 's/sha256sum[[:space:]]+-c/cat/; s/^([[:space:]]*)set -euo pipefail$/$&\n$1# the download is checked with sha256sum -c below/'
 grep -qE '^[[:space:]]*# .*sha256sum -c' "$ACTION" || fail_case "(g2) fixture setup: comment not inserted"
 run_check
 expect "(g2) sha256sum -c only in a comment" 1 "not checksum-verified (sha256sum -c)"
@@ -167,7 +189,7 @@ expect "(g2) sha256sum -c only in a comment" 1 "not checksum-verified (sha256sum
 echo ""
 echo "=== (h) no ARM64 pin -> exit 1 ==="
 reset_tree
-sed -i -E '/CRANE_SHA256_ARM64:/d' "$ACTION"
+edit "$ACTION" '$_ = "" if /CRANE_SHA256_ARM64:/'
 run_check
 expect "(h) missing CRANE_SHA256_ARM64" 1 "no CRANE_SHA256_ARM64 pinned"
 
@@ -181,23 +203,20 @@ expect "(i) no local action" 1 ".github/actions/setup-crane/action.yml missing"
 echo ""
 echo "=== (j) two CRANE_VERSION definitions -> exit 1 ==="
 reset_tree
-sed -i -E "s/^([[:space:]]*)(CRANE_VERSION:.*)/\1\2\n\1CRANE_VERSION: \"${lock_v}\"/" "$ACTION"
+edit "$ACTION" 's/^([[:space:]]*)(CRANE_VERSION:.*)/${1}${2}\n${1}CRANE_VERSION: "$ENV{LOCK_V}"/'
 run_check
 expect "(j) duplicate CRANE_VERSION" 1 "expected exactly one CRANE_VERSION definition, got 2"
 
 echo ""
 echo "=== (k) download URL hard-codes the version -> exit 1 ==="
 reset_tree
-# shellcheck disable=SC2016  # ${CRANE_VERSION} is the literal text being replaced
-sed -i "s|releases/download/v\${CRANE_VERSION}/|releases/download/v${lock_v}/|" "$ACTION"
+edit "$ACTION" 's|releases/download/v\$\{CRANE_VERSION\}/|releases/download/v$ENV{LOCK_V}/|'
 run_check
 expect "(k1) URL not driven by CRANE_VERSION" 1 "the pin must drive the download"
 reset_tree
 # Same, but a comment still shows the CRANE_VERSION-driven URL.
-# shellcheck disable=SC2016  # ${CRANE_VERSION} is the literal text being replaced / written
-sed -i "s|releases/download/v\${CRANE_VERSION}/|releases/download/v${lock_v}/|" "$ACTION"
-# shellcheck disable=SC2016  # literal text written into the fixture
-sed -i -E 's|^([[:space:]]*)set -euo pipefail$|&\n\1# was: releases/download/v${CRANE_VERSION}/|' "$ACTION"
+edit "$ACTION" 's|releases/download/v\$\{CRANE_VERSION\}/|releases/download/v$ENV{LOCK_V}/|'
+edit "$ACTION" 's|^([[:space:]]*)set -euo pipefail$|$&\n$1# was: releases/download/v\${CRANE_VERSION}/|'
 grep -qF "# was: releases/download/v\${CRANE_VERSION}/" "$ACTION" || fail_case "(k2) fixture setup: comment not inserted"
 run_check
 expect "(k2) CRANE_VERSION URL only in a comment" 1 "the pin must drive the download"
@@ -213,8 +232,7 @@ echo "=== (m) installed crane not checked with \$(crane version) -> exit 1 ==="
 reset_tree
 # The version check is defeated, while the header comment and the ::error:: text still say
 # "crane version".
-# shellcheck disable=SC2016  # $(crane version) and $CRANE_VERSION are literal fixture text
-sed -i -E 's/got=\$\(crane version\)/got="$CRANE_VERSION"/' "$ACTION"
+edit "$ACTION" 's/got=\$\(crane version\)/got="\$CRANE_VERSION"/'
 # shellcheck disable=SC2016  # literal text
 if grep -qF 'got=$(crane version)' "$ACTION" || ! grep -qE 'crane[[:space:]]+version' "$ACTION"; then
   fail_case "(m) fixture setup: expected the invocation gone and the prose still present"
@@ -225,13 +243,13 @@ expect "(m) no \$(crane version) invocation" 1 "not checked with 'crane version'
 echo ""
 echo "=== (n) download not retried / not time-bounded per attempt -> exit 1 ==="
 reset_tree
-sed -i -E 's/[[:space:]]--retry[[:space:]]+[0-9]+//' "$ACTION"
+edit "$ACTION" 's/[[:space:]]--retry[[:space:]]+[0-9]+//'
 run_check
 expect "(n1) curl without --retry" 1 "download is not retried (curl --retry N)"
 reset_tree
 # Without a per-attempt cap, a transfer that stalls after connecting hangs the job instead of
 # failing and being retried.
-sed -i -E 's/[[:space:]]--max-time[[:space:]]+[0-9]+//' "$ACTION"
+edit "$ACTION" 's/[[:space:]]--max-time[[:space:]]+[0-9]+//'
 run_check
 expect "(n2) curl without --max-time" 1 "download attempt is not time-bounded (curl --max-time)"
 

@@ -17,6 +17,9 @@
 # only the action's own `sha256sum -c` in CI catches it). The action header has the steps.
 # (6) is checked per workflow file, not per job.
 # Hermetic cases: tests/test-crane-version-sync-fixtures.sh.
+#
+# Portable to macOS's bash 3.2 and BSD userland (osx-arm64 is a declared pixi platform), as well
+# as GNU/Linux CI: no mapfile/readarray, associative arrays or GNU-only grep/sed options.
 set -euo pipefail
 
 # Must run from the repo root: every path below is repo-root-relative.
@@ -36,8 +39,10 @@ yaml_values() {
 }
 
 # 1. pixi.lock: one crane version (package URLs look like .../linux-64/crane-0.21.6-<build>.conda).
-mapfile -t lock_versions < <(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' pixi.lock \
-                              | sed -E 's#^/crane-##; s#-$##' | sort -u)
+# Arrays are filled with while-read loops: bash 3.2 has no mapfile.
+lock_versions=()
+while IFS= read -r v; do lock_versions+=("$v"); done \
+  < <(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' pixi.lock | sed -E 's#^/crane-##; s#-$##' | sort -u)
 lock_v=""
 if [ "${#lock_versions[@]}" -eq 1 ]; then
   lock_v="${lock_versions[0]}"
@@ -52,7 +57,8 @@ if [ ! -f "$ACTION" ]; then
   fail "${ACTION} missing (the pinned, checksum-verified crane installer CI must use)"
 else
   # 2. One CRANE_VERSION, equal to the lock.
-  mapfile -t act_versions < <(yaml_values 'CRANE_VERSION' "$ACTION")
+  act_versions=()
+  while IFS= read -r v; do act_versions+=("$v"); done < <(yaml_values 'CRANE_VERSION' "$ACTION")
   if [ "${#act_versions[@]}" -ne 1 ]; then
     fail "${ACTION}: expected exactly one CRANE_VERSION definition, got ${#act_versions[@]}: ${act_versions[*]:-}"
   elif [ -z "$lock_v" ]; then
