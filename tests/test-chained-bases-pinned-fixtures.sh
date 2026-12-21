@@ -71,6 +71,8 @@
 #       too (fail-closed). conftest reads them all as strings, so lint-all passed them.
 #   (x) a plain key of more than 1024 characters (x1)-(x3), which PyYAML rejects; and more than 100
 #       nested blocks (x4), (x5), fail-closed below the depth at which PyYAML fails (about 490).
+# (u8) pins a message: without cmp (diffutils; ubi9 and ubi-minimal lack it) every chained image
+# FAILed as "has a NUL byte". It still FAILs (fail-closed), and now says cmp is not installed.
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -1235,6 +1237,22 @@ yaml_case "(u5) invalid UTF-8" u-badutf8 1.0 1 \
 yaml_case "(u6) UTF-8 text" u-utf8 1.0 0 "PASS: images/u-utf8/Containerfile" < "$IN"
 { printf '\357\273\277name: u-bom\n'; good_tail; } > "$IN"
 yaml_case "(u7) a leading UTF-8 byte order mark" u-bom 1.0 0 "PASS: images/u-bom/Containerfile" < "$IN"
+# read_base looks for a NUL byte with tr and cmp, and cmp is in diffutils, which ubi9 and
+# ubi-minimal images do not have. Without cmp a good image.yaml FAILs (fail-closed); the message
+# must say why, not that the file has a NUL byte. PATH holds every other tool the check runs.
+nocmp="$SANDBOX/nocmp"; mkdir -p "$nocmp"
+for t in awk dirname grep sed tail tr; do ln -s "$(command -v "$t")" "$nocmp/$t"; done
+reset_images
+make_chained u-nocmp "ghcr.io/nq-rdl/p:1.0@${D1}"
+std_yaml u-nocmp ghcr.io nq-rdl/p 1.0
+RC=0; OUTPUT=$(cd "$SANDBOX" && PATH="$nocmp" "$BASH" "$CHECK" 2>&1) || RC=$?
+expect "(u8) no cmp to look for a NUL byte with" 1 \
+  "FAIL: images/u-nocmp/Containerfile: images/u-nocmp/image.yaml cannot be checked for NUL bytes: cmp (diffutils) is not installed"
+if grep -q 'NUL byte, which\|command not found' <<<"$OUTPUT"; then
+  fail_case "(u8) the output names a NUL byte or a missing command"
+else
+  pass_case "(u8) no NUL-byte message"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

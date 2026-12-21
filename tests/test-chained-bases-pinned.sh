@@ -93,6 +93,8 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #   - an unquoted base.version: YAML types it (1.10 is the number 1.1, yes is true), so it must
 #     be "quoted" or 'quoted' to be the ARG tag string.
 read_base() {
+  # cmp is in diffutils, which ubi9 and ubi-minimal lack: say so, rather than "has a NUL byte".
+  command -v cmp >/dev/null || { echo "cannot be checked for NUL bytes: cmp (diffutils) is not installed"; return 2; }
   # A NUL byte: awks disagree on it (some end the line there), so look for it here.
   # shellcheck disable=SC2094  # tr and cmp only read "$1"; nothing writes it
   if ! LC_ALL=C tr -d '\000' < "$1" | cmp -s - "$1"; then
