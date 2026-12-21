@@ -39,6 +39,15 @@ test_denies_credential_like_env_names if {
 	count(_sec(deny)) == 1 with input as [_sec_from, {"Cmd": "env", "Value": ["DB_PASSWORD", "x", ""]}]
 }
 
+# A trigger runs in every build FROM the image, so ENV and ARG triggers count too.
+test_denies_credential_like_onbuild_names if {
+	_sec(deny) == {"[no_secret_env_arg] ONBUILD ARG GITHUB_TOKEN looks like a credential: ENV values persist in the image config and ARG values in its build history; use RUN --mount=type=secret instead (credential handling)"} with input as [_sec_from, {"Cmd": "onbuild", "SubCmd": "ARG", "Value": ["GITHUB_TOKEN"]}]
+	count(_sec(deny)) == 1 with input as [
+		_sec_from,
+		{"Cmd": "onbuild", "SubCmd": "ENV", "Value": ["LANG", "C.UTF-8", "=", "DB_PASSWORD", "x", "="]},
+	]
+}
+
 # Whole-token matching: public-key material and look-alike names are not credentials.
 test_allows_non_credential_names if {
 	every n in [

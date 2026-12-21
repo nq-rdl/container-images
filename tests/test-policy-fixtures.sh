@@ -26,7 +26,9 @@
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
-#     register-remove-waiver (a compile error, not a test failure).
+#     register-remove-waiver (a compile error, not a test failure);
+#   - reading plain instructions only (no ONBUILD unwrapping in helpers.build_steps) fails
+#     onbuild-triggers.
 #
 # Usage: bash tests/test-policy-fixtures.sh   (needs conftest and jq on PATH; pixi provides both)
 set -euo pipefail
@@ -241,6 +243,23 @@ RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/h https://example.com/h
 ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
 FROM ${UBI}
 HEALTHCHECK CMD curl -fsS http://example.com/ || exit 1
+USER 1001
+EOF
+
+# ONBUILD triggers run in every build FROM the image. The parser drops their flags, so even a
+# --checksum on ONBUILD ADD is invisible and the remote ADD is denied (fail-closed).
+run_case onbuild-triggers policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_tls_bypass]
+ONBUILD RUN curl -k -o /tmp/a https://example.com/a
+# expect: [no_remote_add]
+ONBUILD ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
+# expect: [no_plaintext_http]
+ONBUILD ENV MIRROR=http://mirror.example.com/pub
+# expect: [no_secret_env_arg]
+ONBUILD ARG NPM_TOKEN
+ONBUILD ENV https_proxy=http://proxy.example.com:3128
+ONBUILD COPY files /tmp/files
 USER 1001
 EOF
 

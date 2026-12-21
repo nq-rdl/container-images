@@ -260,6 +260,31 @@ test_remote_add_message if {
 	]
 }
 
+# --- ONBUILD triggers ------------------------------------------------------------------
+
+_onbuild(sub, value) := [_ubi_from, {"Cmd": "onbuild", "SubCmd": sub, "Flags": [], "Value": value}]
+
+# A trigger runs in every build FROM the image, so ENV, ARG and ADD triggers are read like
+# their plain forms (ONBUILD RUN is covered above).
+test_onbuild_triggers_are_inspected if {
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _onbuild("ENV", ["GIT_SSL_NO_VERIFY", "1", "="])
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _onbuild("ARG", ["PIP_TRUSTED_HOST=pypi.org"])
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ONBUILD ENV uses plaintext http://mirror.example.com/x; use https:// (DES: encryption in transit)"} with input as _onbuild("ENV", ["MIRROR", "http://mirror.example.com/x", "="])
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _onbuild("ADD", ["http://example.com/a.tgz", "/tmp/"])
+
+	# The *_proxy exemption applies to trigger pairs too.
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _onbuild("ENV", ["https_proxy", "http://proxy.corp:3128", "="])
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _onbuild("ARG", ["HTTP_PROXY=http://proxy.corp:3128"])
+}
+
+# The dockerfile parser drops a trigger's flags (Flags is always empty), so a --checksum on
+# ONBUILD ADD cannot be seen: a remote ONBUILD ADD is denied whatever it says (fail-closed).
+test_onbuild_remote_add_is_denied if {
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ONBUILD ADD https://example.com/a.tgz has no --checksum the policy can see (the parser drops ONBUILD flags); download with curl and verify with sha256sum -c in an ONBUILD RUN (supply-chain integrity)"} with input as _onbuild("ADD", ["https://example.com/a.tgz", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _onbuild("ADD", ["files/a.tgz", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _onbuild("COPY", ["https://example.com/a.tgz", "/tmp/"])
+}
+
 # --- waivers ---------------------------------------------------------------------------
 
 # Every transport rule honours policy_waivers (none are registered today).

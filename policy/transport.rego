@@ -1,5 +1,7 @@
 package main
 
+import data.helpers
+
 # Transport and integrity rules (docs/is18-controls.md):
 #
 #   [no_tls_bypass]        DES "Encryption in transit" (ISM-0469, ISM-1552): no build step
@@ -9,46 +11,42 @@ package main
 #   [no_remote_add]        a remote ADD carries --checksum.
 #
 # They apply to EVERY stage: a builder stage that fetches over an unverified channel
-# poisons the final image just as surely. Inspected text, one entry each: every RUN and
-# ONBUILD RUN command (JSON-form arguments joined with spaces), every ENV pair as
-# "NAME=value", every ARG as "NAME[=default]", and every ADD source. HEALTHCHECK, CMD and
+# poisons the final image just as surely. ONBUILD triggers count as well, as they run in
+# every build FROM the image (helpers.build_steps). Inspected text, one entry each: every RUN
+# command (JSON-form arguments joined with spaces), every ENV pair as "NAME=value", every ARG
+# as "NAME[=default]", and every ADD source, plain or ONBUILD. HEALTHCHECK, CMD and
 # ENTRYPOINT are runtime, not build-time fetches, and are not inspected. Limitation: the
 # rules read Containerfile text only. Heredoc RUN bodies (the parser drops them) and scripts
 # COPY'd into the build are not seen.
 
-_fetch_text contains ["RUN", concat(" ", instr.Value)] if {
-	some instr in input
-	instr.Cmd == "run"
-}
-
-_fetch_text contains ["ONBUILD RUN", concat(" ", instr.Value)] if {
-	some instr in input
-	instr.Cmd == "onbuild"
-	upper(instr.SubCmd) == "RUN"
+_fetch_text contains [label, concat(" ", instr.Value)] if {
+	some [kind, label, instr] in helpers.build_steps
+	kind == "run"
 }
 
 # ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form).
-_fetch_text contains ["ENV", sprintf("%s=%s", [name, instr.Value[j + 1]])] if {
-	some instr in input
-	instr.Cmd == "env"
+_fetch_text contains [label, sprintf("%s=%s", [name, instr.Value[j + 1]])] if {
+	some [kind, label, instr] in helpers.build_steps
+	kind == "env"
 	some j, name in instr.Value
 	j % 3 == 0
 }
 
-_fetch_text contains ["ARG", v] if {
-	some instr in input
-	instr.Cmd == "arg"
+_fetch_text contains [label, v] if {
+	some [kind, label, instr] in helpers.build_steps
+	kind == "arg"
 	some v in instr.Value
 }
 
-_fetch_text contains ["ADD", src] if {
-	some src in _add_sources[_]
+_fetch_text contains [label, src] if {
+	some [label, _, src] in _add_sources
 }
 
-# ADD sources: every argument but the last (the destination), per ADD instruction index.
-_add_sources[i] := array.slice(instr.Value, 0, count(instr.Value) - 1) if {
-	some i, instr in input
-	instr.Cmd == "add"
+# ADD sources: every argument but the last (the destination), as [label, instruction, source].
+_add_sources contains [label, instr, src] if {
+	some [kind, label, instr] in helpers.build_steps
+	kind == "add"
+	some src in array.slice(instr.Value, 0, count(instr.Value) - 1)
 }
 
 # The part of the text that matched, for the message, without the leading separator the
@@ -132,7 +130,7 @@ _plain_http_urls contains [cmd, url] if {
 }
 
 _is_proxy_pair(cmd, text) if {
-	cmd in {"ENV", "ARG"}
+	cmd in {"ENV", "ARG", "ONBUILD ENV", "ONBUILD ARG"}
 	regex.match(_proxy_pair, text)
 }
 
@@ -143,15 +141,19 @@ deny contains msg if {
 }
 
 # A remote ADD bypasses the repo's download idiom (curl + sha256sum -c) unless it pins the
-# content with --checksum.
+# content with --checksum. The parser drops ONBUILD flags, so a remote ONBUILD ADD never shows
+# a --checksum and is always denied (fail-closed).
 deny contains msg if {
-	some i, sources in _add_sources
-	some src in sources
+	some [label, instr, src] in _add_sources
 	regex.match(`(?i)^(?:https?://|git://|git@|ssh://)`, src)
-	not _has_checksum(input[i])
+	not _has_checksum(instr)
 	not waived("no_remote_add")
-	msg := sprintf("[no_remote_add] ADD %s has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)", [src])
+	msg := sprintf("[no_remote_add] %s %s %s (supply-chain integrity)", [label, src, _remote_add_fix(label)])
 }
+
+_remote_add_fix("ADD") := "has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c"
+
+_remote_add_fix("ONBUILD ADD") := "has no --checksum the policy can see (the parser drops ONBUILD flags); download with curl and verify with sha256sum -c in an ONBUILD RUN"
 
 _has_checksum(instr) if {
 	some f in instr.Flags
