@@ -63,7 +63,9 @@
 # fails, the timeout -> fails (default 90 min), plus `check` and usage errors. (g2) was added red: the
 # busy guard looked once, before the first package's tag re-check, not right before each
 # package's first DELETE; (g3) was added red: a build starting after multi-ubi9's DELETEs did
-# not stop single and single-ubi9 (7 checks failed between them). (x) checks every workflow
+# not stop single and single-ubi9 (7 checks failed between them). (h2) pins the fail-closed
+# branch of that last look: with its "cannot tell" case removed (an Actions API error there falls
+# through to the DELETEs), 5 of its 7 checks fail (exit 0, 8 versions deleted). (x) checks every workflow
 # statically: each job with a GHCR-publishing step waits for ghcr-cleanup.yml runs in a step
 # of its own before that step, with actions: read; it was added red (8 checks failed on
 # build.yml's four publishing jobs, and 2 on ghcr-purge.sh's own status list). Mutation
@@ -270,6 +272,7 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_BUSY_POLLS=<n>        ...but only for the first <n> queries for that status
 #   GH_BUSY_WORKFLOW=<file>  ...but only for runs of that workflow file
 #   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
+#   GH_RUNS_FAIL_AFTER_PLAN=1  ...but only once a package versions listing has been requested
 #   GH_RUNS_BAD=1            workflow-runs queries succeed with a body that has no total_count
 # Every call is also appended to $STUB_STATE/calls.log ("gh ..."), interleaved with crane's.
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
@@ -300,6 +303,9 @@ case "$method $path" in
   "GET user") echo stub-user ;;
   "GET repos/"*"/actions/workflows/"*"/runs?"*)
     if [ -n "${GH_RUNS_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    if [ -n "${GH_RUNS_FAIL_AFTER_PLAN:-}" ] && grep -q '/versions' "$STATE/gh.log"; then
+      echo "gh: Server Error (HTTP 500)" >&2; exit 1
+    fi
     if [ -n "${GH_RUNS_BAD:-}" ]; then echo '{"message":"stub: no total_count"}'; exit 0; fi
     st="${path##*status=}"; st="${st%%&*}"; n=0
     wf="${path#*/actions/workflows/}"; wf="${wf%%/*}"
@@ -629,6 +635,28 @@ GH_RUNS_FAIL=1 GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/
   run_purge --apply --package multi-ubi9 --plan-out "$PLAN"
 if [ "$RC" -ne 0 ]; then pass_case "(h) non-zero exit ($RC)"; else fail_case "(h) expected non-zero exit"; fi
 check "(h) no package listed" "$(grep -c '/packages/' "$STATE/gh.log" || true)" 0
+
+# (h2) The Actions API fails only after planning, at the busy guard's last look right before a
+#      package's DELETEs: fail closed there too. Nothing is deleted, every package is recorded
+#      as not applied (naming why), the summary is still written, exit 1.
+echo ""
+echo "=== (h2) busy-guard query failure right before the DELETEs fails closed ==="
+rm -f "$STATE/summary.md"
+GITHUB_STEP_SUMMARY="$STATE/summary.md" GH_RUNS_FAIL_AFTER_PLAN=1 GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml \
+  GITHUB_REPOSITORY=test-org/test-repo \
+  run_purge --apply --package multi-ubi9 --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(h2) exit 1" "$RC" 1
+check "(h2) planned before the failure" "$(sorted "$(plan_delete multi-ubi9)")|$(plan_delete single-ubi9)" "${MULTI_DEL}|202"
+check "(h2) nothing deleted" "$(wc -l < "$STATE/deleted.log" | tr -d ' ')" 0
+for p in multi-ubi9 single-ubi9; do
+  check "(h2) ${p}: not applied, saying the busy guard could not tell" \
+    "$(plan_field "$p" '[(.applied == null), (.not_applied // "" | test("could not tell"))] | map(tostring) | join(" ")')" \
+    "true true"
+done
+check_grep "(h2) gh's error is reported" "busy guard \(build\.yml\):.*HTTP 500"
+if grep -qE '^\| multi-ubi9 \| ok \|.*\| 0 \(not applied\) \|' "$STATE/summary.md" 2>/dev/null; then
+  pass_case "(h2) summary written, multi-ubi9 row says not applied"
+else fail_case "(h2) summary written, multi-ubi9 row says not applied"; fi
 
 # ---------------------------------------------------------------------------
 # (i) Circuit breaker.
