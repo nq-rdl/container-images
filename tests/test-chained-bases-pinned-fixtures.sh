@@ -15,8 +15,12 @@
 #   (g) image.yaml base: as a flow mapping / no base: block / incomplete base: block (a
 #       version: outside the block must not count)
 #   (j2) two ARG BASE_CONTAINER lines, the LAST one mismatching image.yaml (only it counts)
-#   (k) runtime.version / nested version decoys must not stand in for base.version
+#   (k) runtime.version / nested version decoys must not stand in for base.version, and a
+#       base: mapping nested under another key must not stand in for the top-level base:
 #   (l) one mismatching image among matching ones fails the run
+#
+# Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
+# check's `base:` match makes (k3) fail.
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -311,6 +315,24 @@ base:
 EOF
 run_check
 expect "(k2) nested version decoy inside the base block" 1 "FAIL: images/k-nested/Containerfile" "base.version '2.7.29'"
+reset_images
+# A nested base: mapping under another top-level key, matching the ARG in every field, precedes
+# the top-level base: block, whose version does not match -> only the top-level base: counts.
+make_chained k-nestedbase "ghcr.io/nq-rdl/p:2.7.30@${D1}"
+make_yaml k-nestedbase <<'EOF'
+name: k-nestedbase
+build:
+  base:
+    registry: ghcr.io
+    repository: nq-rdl/p
+    version: "2.7.30"
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "2.7.29"
+EOF
+run_check
+expect "(k3) nested base: mapping under another key" 1 "FAIL: images/k-nestedbase/Containerfile" "base.version '2.7.29'"
 
 # ---------------------------------------------------------------------------
 echo ""
