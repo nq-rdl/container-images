@@ -50,6 +50,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="${GUARD:-$REPO_ROOT/tests/test-chained-bases-reachable.sh}"
 [ -f "$GUARD" ] || { echo "ERROR: guard not found: $GUARD"; exit 1; }
+# Absolute, because each case runs the guard from inside the sandbox (GUARD=tests/... works too).
+GUARD="$(cd "$(dirname "$GUARD")" && pwd)/$(basename "$GUARD")"
 JQ=$(type -P jq) || { echo "ERROR: jq not on PATH (the guard under test needs it; run 'pixi install')"; exit 1; }
 
 SANDBOX=$(mktemp -d)
