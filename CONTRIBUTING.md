@@ -44,10 +44,12 @@ so the digest in `ARG BASE_CONTAINER` is only used when building a single image 
 (e.g. a standalone `docker build`).
 
 A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
-a block mapping: `base.registry` (`ghcr.io`), `base.repository` (`nq-rdl/<parent>`) and
-`base.version` (the ARG tag). `pixi run policy-check-chained-bases` (also run in CI by
-`validate-base-pins.yml`) fails on a missing `@sha256:` digest or any mismatch, so a tag bump
-updates both files in the same PR.
+a block mapping of one-line values: `base.registry` (`ghcr.io`), `base.repository`
+(`nq-rdl/<parent>`) and `base.version` (the ARG tag). `pixi run policy-check-chained-bases`
+(also run in CI by `validate-base-pins.yml`) fails on a missing `@sha256:` digest or any
+mismatch, so a tag bump updates both files in the same PR. Set the `ARG BASE_CONTAINER` default
+once, before the first `FROM`: the check fails a default set inside a stage (which cannot change
+`FROM ${BASE_CONTAINER}`); a bare `ARG BASE_CONTAINER` in a stage is fine.
 
 **Bootstrap placeholder.** A brand-new chain ships with an all-zeros digest:
 

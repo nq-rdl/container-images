@@ -11,12 +11,21 @@
 #      `$(crane version)` after install (non-comment lines only).
 #   5. No workflow uses a third-party *setup-crane action (they install an unpinned crane).
 #   6. Every workflow that runs a crane subcommand uses ./.github/actions/setup-crane.
+#   7. .github/workflows/validate-base-pins.yml, which runs this check in CI, triggers on every
+#      input of it: its on.pull_request.paths and on.push.paths each list .github/workflows/**,
+#      .github/actions/setup-crane/**, pixi.lock and tests/** (this script). (5) and (6) scan
+#      EVERY workflow, so a narrower filter would let a PR that changes only another workflow
+#      (e.g. build.yml adding a third-party setup-crane) skip the check. Only block-sequence
+#      `paths:` lists under a block `on:` mapping are parsed; anything else FAILs loudly.
 #
 # A crane bump in pixi.lock (e.g. after `pixi update`) therefore fails here until the action's
 # CRANE_VERSION is bumped in the same PR, with both SHA-256s (a stale SHA-256 is well-formed, so
 # only the action's own `sha256sum -c` in CI catches it). The action header has the steps.
 # (6) is checked per workflow file, not per job.
 # Hermetic cases: tests/test-crane-version-sync-fixtures.sh.
+#
+# Portable to macOS's bash 3.2 and BSD userland (osx-arm64 is a declared pixi platform), as well
+# as GNU/Linux CI: no mapfile/readarray, associative arrays or GNU-only grep/sed options.
 set -euo pipefail
 
 # Must run from the repo root: every path below is repo-root-relative.
@@ -36,8 +45,10 @@ yaml_values() {
 }
 
 # 1. pixi.lock: one crane version (package URLs look like .../linux-64/crane-0.21.6-<build>.conda).
-mapfile -t lock_versions < <(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' pixi.lock \
-                              | sed -E 's#^/crane-##; s#-$##' | sort -u)
+# Arrays are filled with while-read loops: bash 3.2 has no mapfile.
+lock_versions=()
+while IFS= read -r v; do lock_versions+=("$v"); done \
+  < <(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' pixi.lock | sed -E 's#^/crane-##; s#-$##' | sort -u)
 lock_v=""
 if [ "${#lock_versions[@]}" -eq 1 ]; then
   lock_v="${lock_versions[0]}"
@@ -52,7 +63,8 @@ if [ ! -f "$ACTION" ]; then
   fail "${ACTION} missing (the pinned, checksum-verified crane installer CI must use)"
 else
   # 2. One CRANE_VERSION, equal to the lock.
-  mapfile -t act_versions < <(yaml_values 'CRANE_VERSION' "$ACTION")
+  act_versions=()
+  while IFS= read -r v; do act_versions+=("$v"); done < <(yaml_values 'CRANE_VERSION' "$ACTION")
   if [ "${#act_versions[@]}" -ne 1 ]; then
     fail "${ACTION}: expected exactly one CRANE_VERSION definition, got ${#act_versions[@]}: ${act_versions[*]:-}"
   elif [ -z "$lock_v" ]; then
@@ -111,6 +123,50 @@ for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
     fi
   fi
 done
+
+# 7. The workflow that runs this check triggers on each of its inputs.
+# on_paths <workflow>: print "<event> <path>" for each item of a block-sequence
+# on.<event>.paths list (quotes and a trailing comment stripped). A flow-style `on:` or `paths:`
+# prints nothing, which the caller reports as a missing filter entry (fail-closed).
+on_paths() {
+  awk '
+    { sub(/\r$/, "") }
+    /^[^[:space:]#]/ { inon = ($0 ~ /^["\047]?on["\047]?:[[:space:]]*(#.*)?$/); evind = -1; next }
+    !inon { next }
+    /^[[:space:]]*(#.*)?$/ { next }           # blank and comment lines
+    {
+      match($0, /^[[:space:]]*/); cur = RLENGTH; line = substr($0, cur + 1)
+      if (evind < 0) evind = cur
+      if (cur <= evind) {                     # an event: pull_request:, push:, ...
+        ev = line; sub(/:.*/, "", ev); keyind = -1; inpaths = 0; next
+      }
+      if (keyind < 0) keyind = cur
+      if (cur == keyind && line !~ /^-/) {    # a key of the event: paths:, branches:, ...
+        inpaths = (line ~ /^paths:[[:space:]]*(#.*)?$/); next
+      }
+      if (inpaths && line ~ /^-/) {
+        v = line; sub(/^-[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v)
+        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+        print ev " " v
+      }
+    }' "$1"
+}
+VALIDATE_WF=.github/workflows/validate-base-pins.yml
+if [ ! -f "$VALIDATE_WF" ]; then
+  fail "${VALIDATE_WF} missing (the workflow that runs this check)"
+else
+  wf_paths=$(on_paths "$VALIDATE_WF")
+  for ev in pull_request push; do
+    ok=1
+    for p in '.github/workflows/**' '.github/actions/setup-crane/**' 'pixi.lock' 'tests/**'; do
+      if ! grep -qxF -- "$ev $p" <<<"$wf_paths"; then
+        fail "${VALIDATE_WF}: on.${ev}.paths lacks '${p}' (this check reads it; a PR changing only it would skip the check)"
+        ok=0
+      fi
+    done
+    if [ "$ok" -eq 1 ]; then pass "${VALIDATE_WF}: on.${ev}.paths includes every input of this check"; fi
+  done
+fi
 
 echo ""
 if [ "$FAILURES" -gt 0 ]; then
