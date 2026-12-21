@@ -16,6 +16,9 @@
 # explicit step. Platforms are parsed from image.yaml with awk to avoid a
 # yq-flavour dependency; image.yaml uses a simple top-level `platforms:` block list.
 #
+# Offline tests: tests/test-chained-bases-reachable-mocked.sh runs this script against a stub
+# crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
+#
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)

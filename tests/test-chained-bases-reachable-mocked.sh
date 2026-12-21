@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+# Offline, hermetic test suite for tests/test-chained-bases-reachable.sh (the network guard that
+# asserts every chained ARG BASE_CONTAINER pin resolves in GHCR and covers the platforms declared
+# in the sibling image.yaml).
+#
+# Design mirrors tests/test-repin-chained-base.sh: each case builds a small images/ tree in a
+# temporary sandbox and runs the REAL guard from inside it, with a stub `crane` on a curated PATH.
+# No network, no real crane.
+#
+#   * Stub crane: fixture-driven. `crane manifest <ref>` appends <ref> to calls.log, then replays
+#     <key>.out to stdout, <key>.err to stderr and exits with <key>.rc, where <key> is <ref> with
+#     '/', ':' and '@' replaced by '_' (written by the stub() helper below). A ref with no fixture
+#     exits 99 with "stub crane: no fixture for <ref>", so an unexpected registry call fails its
+#     case loudly instead of being answered. Any other subcommand exits 98.
+#   * Curated PATH: the guard sees only stubbin/ (crane), jqbin/ (jq) and toolbin/ (bash, grep,
+#     sed, awk, tail, dirname, mktemp, rm, cat, tr). Those tools are resolved from /usr/bin:/bin
+#     first, so a wrapper earlier on the caller's PATH is not picked up, and a real crane (from
+#     setup-crane or pixi) is never visible. Dropping stubbin/ or jqbin/ simulates a missing tool.
+#   * jq is the caller's jq (pixi's locally, the runner's in CI). This suite errors out, rather
+#     than skipping, when there is none.
+#
+# These are characterization tests: the guard already behaves this way, so they passed on their
+# first run. Mutation evidence: each sed mutant below, applied to a temporary copy of the guard and
+# run with GUARD=<copy> (not committed), turns this suite red:
+#   M1 add DENIED to is_absent_error's pattern              -> (d1): SKIP, exit 0
+#   M2 require_tool's `if [ -n "${CHAINED_BASES_STRICT:-}" ]` -> `if false`
+#                                                           -> (k3), (k4): SKIP, exit 0
+#   M3 the unreachable-digest `fail "..."` -> `skip "..."`  -> (c), (e1), (e2), (n2): exit 0
+#   M4 the platform test `grep -qw "$p" <<<"$have"` -> `true` -> (g), (l4): PASS, exit 0
+#
+# Usage:
+#   bash tests/test-chained-bases-reachable-mocked.sh      (pixi run test-chained-bases-reachable-mocked)
+#   GUARD=/tmp/mutant.sh bash tests/test-chained-bases-reachable-mocked.sh
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GUARD="${GUARD:-$REPO_ROOT/tests/test-chained-bases-reachable.sh}"
+[ -f "$GUARD" ] || { echo "ERROR: guard not found: $GUARD"; exit 1; }
+JQ=$(type -P jq) || { echo "ERROR: jq not on PATH (the guard under test needs it; run 'pixi install')"; exit 1; }
+
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+
+REPO="$SANDBOX/repo"          # fake repo root: cwd of the guard; holds only images/
+STUB="$SANDBOX/stub"          # fixtures + calls.log for the stub crane
+STUBBIN="$SANDBOX/stubbin"    # stub crane
+JQBIN="$SANDBOX/jqbin"        # jq
+TOOLBIN="$SANDBOX/toolbin"    # everything else the guard (and the stub) runs
+mkdir -p "$REPO" "$STUB" "$STUBBIN" "$JQBIN" "$TOOLBIN" "$SANDBOX/not-a-repo"
+
+for t in bash grep sed awk tail dirname mktemp rm cat tr; do
+  p=$(PATH=/usr/bin:/bin type -P "$t" || type -P "$t") || { echo "ERROR: '$t' not found"; exit 1; }
+  ln -s "$p" "$TOOLBIN/$t"
+done
+ln -s "$JQ" "$JQBIN/jq"
+
+cat > "$STUBBIN/crane" <<'STUBEOF'
+#!/usr/bin/env bash
+# Stub crane (tests/test-chained-bases-reachable-mocked.sh): replays per-ref fixtures.
+[ "${1:-}" = manifest ] && [ "$#" -eq 2 ] || { echo "stub crane: unsupported call: crane $*" >&2; exit 98; }
+printf '%s\n' "$2" >> "$CRANE_STUB_DIR/calls.log"
+key=$(printf '%s' "$2" | tr '/:@' '___')
+[ -f "$CRANE_STUB_DIR/$key.rc" ] || { echo "stub crane: no fixture for $2" >&2; exit 99; }
+cat "$CRANE_STUB_DIR/$key.out"
+cat "$CRANE_STUB_DIR/$key.err" >&2
+exit "$(cat "$CRANE_STUB_DIR/$key.rc")"
+STUBEOF
+chmod +x "$STUBBIN/crane"
+
+DEFAULT_PATH="$STUBBIN:$JQBIN:$TOOLBIN"
+
+R="ghcr.io/nq-rdl/parent-ubi9"   # the parent every chained fixture points at
+R2="ghcr.io/nq-rdl/other-ubi9"
+R3="ghcr.io/nq-rdl/third-ubi9"
+PH="sha256:0000000000000000000000000000000000000000000000000000000000000000"
+DG="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+DG2="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+# Real crane 0.21.6 error text, captured from ghcr.io/nq-rdl.
+ABSENT_TAG="Error: fetching manifest $R:1.0: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: MANIFEST_UNKNOWN: manifest unknown"
+ABSENT_DIGEST="Error: fetching manifest $R@$PH: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/$PH: MANIFEST_UNKNOWN: manifest unknown"
+NOCRED='2026/12/21 07:30:29 No matching credentials were found for "ghcr.io"'
+
+PASS_COUNT=0
+FAIL_COUNT=0
+pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+# reset_case: empty images/ tree, no fixtures, empty calls.log.
+reset_case() {
+  rm -rf "$REPO/images" "$STUB"
+  mkdir -p "$REPO/images" "$STUB"
+  : > "$STUB/calls.log"
+}
+
+# stub <ref> <rc> [<stdout>] [<stderr>]: fixture for `crane manifest <ref>`.
+stub() {
+  local key
+  key=$(printf '%s' "$1" | tr '/:@' '___')
+  printf '%s' "$2" > "$STUB/$key.rc"
+  printf '%s' "${3:-}" > "$STUB/$key.out"
+  if [ -n "${4:-}" ]; then printf '%s\n' "$4" > "$STUB/$key.err"; else : > "$STUB/$key.err"; fi
+}
+
+# make_cf <name> <ARG value> [<trailing text on the ARG line>]: a chained Containerfile.
+make_cf() {
+  local dir="$REPO/images/$1"
+  mkdir -p "$dir"
+  {
+    printf '# syntax=docker/dockerfile:1.7\n'
+    printf 'ARG BASE_CONTAINER=%s%s\n' "$2" "${3:-}"
+    printf '# hadolint ignore=DL3026\n'
+    # shellcheck disable=SC2016  # literal ${BASE_CONTAINER} is intentional: Containerfile syntax
+    printf 'FROM ${BASE_CONTAINER}\n'
+  } > "$dir/Containerfile"
+}
+
+# make_yaml <name> [<platform>...]: image.yaml with a block-list `platforms:` (none: no key).
+make_yaml() {
+  local dir="$REPO/images/$1" p
+  shift
+  mkdir -p "$dir"
+  {
+    printf 'name: test\n'
+    if [ "$#" -gt 0 ]; then
+      printf 'platforms:\n'
+      for p in "$@"; do printf '  - %s\n' "$p"; done
+    fi
+  } > "$dir/image.yaml"
+}
+
+# index_json <os/arch[/variant]>...: an OCI image index. unknown/unknown entries carry the
+# attestation-manifest annotation, as buildx writes them (and as our GHCR images have).
+index_json() {
+  local p os arch variant sep="" entries=""
+  for p in "$@"; do
+    IFS=/ read -r os arch variant <<<"$p"
+    entries+="${sep}{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$DG2\",\"size\":1"
+    entries+=",\"platform\":{\"os\":\"$os\",\"architecture\":\"$arch\"${variant:+,\"variant\":\"$variant\"}}"
+    if [ "$os/$arch" = "unknown/unknown" ]; then
+      entries+=",\"annotations\":{\"vnd.docker.reference.type\":\"attestation-manifest\"}"
+    fi
+    entries+="}"
+    sep=","
+  done
+  printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[%s]}' "$entries"
+}
+
+# ok_parent <tag ref> <digest ref> <platform>...: tag probe succeeds, digest resolves to an index.
+ok_parent() {
+  local tag_ref="$1" digest_ref="$2"
+  shift 2
+  stub "$tag_ref" 0 "$(index_json "$@")"
+  stub "$digest_ref" 0 "$(index_json "$@")"
+}
+
+# run_guard [strict]: run the real guard from the fake repo root (or $RUN_DIR) on $RUN_PATH
+# (default: stub crane + jq + coreutils). CHAINED_BASES_STRICT is set only when asked for.
+# Captures combined output in $OUTPUT and the exit code in $RC.
+run_guard() {
+  local strict="${1:-}" rc=0
+  OUTPUT=$(cd "${RUN_DIR:-$REPO}" && env -u CHAINED_BASES_STRICT ${strict:+CHAINED_BASES_STRICT=1} \
+             PATH="${RUN_PATH:-$DEFAULT_PATH}" CRANE_STUB_DIR="$STUB" "$BASH" "$GUARD" </dev/null 2>&1) || rc=$?
+  RC=$rc
+}
+
+# show_output: the guard's output, indented, with '::' broken so a captured ::warning:: line does
+# not turn into a real workflow annotation.
+show_output() { printf '%s\n' "$OUTPUT" | sed 's/::/: :/g; s/^/    | /'; }
+
+# expect <label> <exit code> [<ERE>...]: assert the last run_guard result.
+expect() {
+  local label="$1" want_rc="$2" re ok=1
+  shift 2
+  if [ "$RC" -ne "$want_rc" ]; then
+    fail_case "$label: expected exit $want_rc, got $RC"; ok=0
+  fi
+  for re in "$@"; do
+    if ! grep -qE -- "$re" <<<"$OUTPUT"; then
+      fail_case "$label: output lacks /$re/"; ok=0
+    fi
+  done
+  if [ "$ok" -eq 1 ]; then pass_case "$label"; else show_output; fi
+}
+
+# refute <label> <ERE>: the last run_guard output must NOT match.
+refute() {
+  if grep -qE -- "$2" <<<"$OUTPUT"; then
+    fail_case "$1: output unexpectedly matches /$2/"; show_output
+  else
+    pass_case "$1"
+  fi
+}
+
+# called / not_called <label> <ref>: crane was / was not asked for exactly <ref>.
+called() {
+  if grep -qxF -- "$2" "$STUB/calls.log"; then pass_case "$1"
+  else fail_case "$1: crane never asked for $2 (calls: $(tr '\n' ' ' < "$STUB/calls.log"))"; fi
+}
+not_called() {
+  if grep -qxF -- "$2" "$STUB/calls.log"; then fail_case "$1: crane was asked for $2"
+  else pass_case "$1"; fi
+}
+no_calls() {
+  if [ -s "$STUB/calls.log" ]; then fail_case "$1: crane was called: $(tr '\n' ' ' < "$STUB/calls.log")"
+  else pass_case "$1"; fi
+}
+
+# ---------------------------------------------------------------------------
+echo "=== (a) tag not published yet -> bootstrap SKIP, exit 0, digest never probed ==="
+while IFS='|' read -r label err; do
+  reset_case
+  make_cf child "$R:1.0@$PH"; make_yaml child linux/amd64
+  stub "$R:1.0" 1 "" "$err"
+  run_guard
+  expect "$label: SKIP, exit 0" 0 "^SKIP: images/child/Containerfile: $R:1.0 not published yet" "^No chained bases verified \(1 skipped"
+  not_called "$label: pinned digest not probed after the skip" "$R@$PH"
+  refute "$label: no ::warning:: outside strict mode" '^::warning::'
+done <<TABLE
+(a1) MANIFEST_UNKNOWN|$ABSENT_TAG
+(a2) NAME_UNKNOWN|Error: fetching manifest $R:1.0: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: NAME_UNKNOWN: repository name not known to registry
+(a3) HEAD 404|HEAD https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: unexpected status code 404 Not Found (HEAD responses have no body, use GET for details)
+TABLE
+
+echo ""
+echo "=== (b) every chained base skipped under CHAINED_BASES_STRICT -> ::warning::, exit 0 ==="
+reset_case
+make_cf child "$R:1.0@$PH"; make_yaml child linux/amd64
+stub "$R:1.0" 1 "" "$ABSENT_TAG"
+run_guard strict
+expect "(b) strict all-skip: warning annotation, exit 0" 0 '^::warning::No chained bases verified \(1 skipped'
+
+echo ""
+echo "=== (c) tag published, pinned digest unreachable -> FAIL, exit 1 ==="
+reset_case
+make_cf child "$R:1.0@$PH"; make_yaml child linux/amd64
+stub "$R:1.0" 0 "$(index_json linux/amd64)"
+stub "$R@$PH" 1 "" "$ABSENT_DIGEST"
+run_guard
+expect "(c) unreachable digest: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: pinned digest $PH unreachable in $R" \
+  "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+run_guard strict
+expect "(c) unreachable digest under strict: still FAIL, exit 1" 1 "^FAIL: .*pinned digest $PH unreachable"
+
+echo ""
+echo "=== (d) tag probe auth / rate-limit / network / server errors -> FAIL (fail-closed), exit 1 ==="
+while IFS='|' read -r label err; do
+  reset_case
+  make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+  stub "$R:1.0" 1 "" "$err"
+  run_guard
+  expect "$label: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: querying $R:1.0 failed: "
+  not_called "$label: pinned digest not probed" "$R@$DG"
+done <<TABLE
+(d1) DENIED|Error: fetching manifest $R:1.0: GET https://ghcr.io/token?scope=repository%3Anq-rdl%2Fparent-ubi9%3Apull&service=ghcr.io: DENIED: requested access to the resource is denied
+(d2) UNAUTHORIZED|Error: fetching manifest $R:1.0: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: UNAUTHORIZED: authentication required
+(d3) TOOMANYREQUESTS|Error: fetching manifest $R:1.0: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: TOOMANYREQUESTS: retry-after: 60
+(d4) HTTP 429|Error: fetching manifest $R:1.0: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: unexpected status code 429 Too Many Requests
+(d5) DNS failure|Error: fetching manifest $R:1.0: Get "https://ghcr.io/v2/": dial tcp: lookup ghcr.io: no such host
+(d6) connection refused|Error: fetching manifest $R:1.0: Get "https://ghcr.io/v2/": dial tcp 140.82.112.33:443: connect: connection refused
+(d7) HTTP 500|Error: fetching manifest $R:1.0: GET https://ghcr.io/v2/nq-rdl/parent-ubi9/manifests/1.0: unexpected status code 500 Internal Server Error
+TABLE
+
+echo ""
+echo "=== (e) tag published, digest probe denied / network error -> FAIL, exit 1 ==="
+while IFS='|' read -r label err; do
+  reset_case
+  make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+  stub "$R:1.0" 0 "$(index_json linux/amd64)"
+  stub "$R@$DG" 1 "" "Error: fetching manifest $R@$DG: $err"
+  run_guard
+  expect "$label: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: pinned digest $DG unreachable"
+done <<TABLE
+(e1) digest probe DENIED|DENIED: requested access to the resource is denied
+(e2) digest probe connection reset|read tcp 10.0.0.2:41234->140.82.112.33:443: read: connection reset by peer
+TABLE
+
+echo ""
+echo "=== (f) required platform present -> PASS, exit 0; addressed by repo@digest ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 unknown/unknown
+run_guard
+expect "(f) amd64 + attestation index, want amd64: PASS, exit 0" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64$" \
+  "^All 1 chained base\(s\) reachable and platform-covered \(0 skipped\)"
+called "(f) tag probe uses repo:tag" "$R:1.0"
+called "(f) digest probe uses repo@digest" "$R@$DG"
+not_called "(f) never repo:tag@digest (crane rejects it)" "$R:1.0@$DG"
+run_guard strict
+expect "(f) under strict: PASS, exit 0, no warning" 0 "^PASS: "
+refute "(f) under strict: no ::warning:: when something was verified" '^::warning::'
+
+echo ""
+echo "=== (g) required platform missing -> FAIL, exit 1 ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64 linux/arm64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+run_guard
+expect "(g) want amd64+arm64, index amd64: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: $R@$DG missing linux/arm64"
+refute "(g) amd64 is not reported missing" 'missing linux/amd64'
+refute "(g) no PASS line for the image" '^PASS: '
+
+echo ""
+echo "=== (h) pinned digest is not a non-empty image index -> FAIL, exit 1 ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+stub "$R:1.0" 0 "{}"
+stub "$R@$DG" 0 '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[]}'
+run_guard
+expect "(h1) single-platform manifest: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: $R@$DG is not a non-empty image index"
+stub "$R@$DG" 0 '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}'
+run_guard
+expect "(h2) empty index: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: $R@$DG is not a non-empty image index"
+stub "$R@$DG" 0 'not json'
+run_guard
+expect "(h3) non-JSON output: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: $R@$DG is not a non-empty image index"
+
+echo ""
+echo "=== (i) stderr noise on a successful digest probe stays out of the JSON -> PASS ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+stub "$R:1.0" 0 "$(index_json linux/amd64)" "$NOCRED"
+stub "$R@$DG" 0 "$(index_json linux/amd64 unknown/unknown)" "$NOCRED"
+run_guard
+expect "(i) crane warning on stderr: PASS, exit 0" 0 "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64"
+
+echo ""
+echo "=== (j) multi-platform image covered -> PASS ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64 linux/arm64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown unknown/unknown
+run_guard
+expect "(j) want amd64+arm64, index has both: PASS, exit 0" 0 "^PASS: .*resolves and covers linux/amd64 linux/arm64$"
+
+echo ""
+echo "=== (k) crane / jq absent -> SKIP (exit 0); under CHAINED_BASES_STRICT -> ERROR (exit 1) ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+RUN_PATH="$JQBIN:$TOOLBIN" run_guard
+expect "(k1) crane absent: SKIP, exit 0" 0 "^SKIP: 'crane' not on PATH"
+RUN_PATH="$STUBBIN:$TOOLBIN" run_guard
+expect "(k2) jq absent: SKIP, exit 0" 0 "^SKIP: 'jq' not on PATH"
+no_calls "(k2) jq absent: crane never called"
+RUN_PATH="$JQBIN:$TOOLBIN" run_guard strict
+expect "(k3) crane absent, strict: ERROR, exit 1" 1 "^ERROR: 'crane' not on PATH and CHAINED_BASES_STRICT is set"
+RUN_PATH="$STUBBIN:$TOOLBIN" run_guard strict
+expect "(k4) jq absent, strict: ERROR, exit 1" 1 "^ERROR: 'jq' not on PATH and CHAINED_BASES_STRICT is set"
+no_calls "(k4) jq absent, strict: crane never called"
+
+echo ""
+echo "=== (l) image.yaml: missing, flow-sequence platforms, default linux/amd64 ==="
+reset_case
+make_cf child "$R:1.0@$DG"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+run_guard
+expect "(l1) missing image.yaml: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: missing sibling image.yaml"
+no_calls "(l1) missing image.yaml: no registry call"
+printf 'name: test\nplatforms: [linux/amd64]\n' > "$REPO/images/child/image.yaml"
+run_guard
+expect "(l2) flow-sequence platforms: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: .*has a 'platforms:' key but none parsed"
+no_calls "(l2) flow-sequence platforms: no registry call"
+make_yaml child
+run_guard
+expect "(l3) no platforms: key, index amd64: PASS (default linux/amd64)" 0 "^PASS: .*resolves and covers linux/amd64$"
+ok_parent "$R:1.0" "$R@$DG" linux/arm64
+run_guard
+expect "(l4) no platforms: key, index arm64 only: FAIL (default is checked)" 1 "^FAIL: .*missing linux/amd64"
+
+echo ""
+echo "=== (m) ARG BASE_CONTAINER parsing ==="
+reset_case
+make_cf child "$R:1.0"; make_yaml child linux/amd64
+run_guard
+expect "(m1) tag-only pin: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: BASE_CONTAINER='$R:1.0' is not digest-pinned"
+no_calls "(m1) tag-only pin: no registry call"
+make_cf child "$R:1.0@$DG" "   # repinned by scripts/repin-chained-base.sh"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+run_guard
+expect "(m2) trailing '# comment' after the value: PASS" 0 "^PASS: images/child/Containerfile: $R@$DG resolves"
+{
+  printf 'ARG BASE_CONTAINER=%s\n' "$R:0.9"
+  printf 'ARG BASE_CONTAINER=%s\n' "$R:1.0@$DG"
+  # shellcheck disable=SC2016  # literal ${BASE_CONTAINER} is intentional: Containerfile syntax
+  printf 'FROM ${BASE_CONTAINER}\n'
+} > "$REPO/images/child/Containerfile"
+run_guard
+expect "(m3) two ARG lines: the last one counts" 0 "^PASS: images/child/Containerfile: $R@$DG resolves"
+
+echo ""
+echo "=== (n) mixed results: summary line and exit code ==="
+reset_case
+make_cf a-pass "$R:1.0@$DG"; make_yaml a-pass linux/amd64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+make_cf b-skip "$R2:2.0@$PH"; make_yaml b-skip linux/amd64
+stub "$R2:2.0" 1 "" "Error: fetching manifest $R2:2.0: GET https://ghcr.io/v2/nq-rdl/other-ubi9/manifests/2.0: MANIFEST_UNKNOWN: manifest unknown"
+run_guard strict
+expect "(n1) one PASS + one SKIP: exit 0" 0 "^PASS: images/a-pass/" "^SKIP: images/b-skip/" \
+  "^All 1 chained base\(s\) reachable and platform-covered \(1 skipped\)"
+refute "(n1) one PASS + one SKIP under strict: no ::warning::" '^::warning::'
+make_cf b-fail "$R3:3.0@$DG2"; make_yaml b-fail linux/amd64
+stub "$R3:3.0" 0 "$(index_json linux/amd64)"
+stub "$R3@$DG2" 1 "" "Error: fetching manifest $R3@$DG2: MANIFEST_UNKNOWN: manifest unknown"
+run_guard
+expect "(n2) one PASS + one SKIP + one FAIL: exit 1" 1 "^PASS: images/a-pass/" "^FAIL: images/b-fail/" \
+  "^1 chained base\(s\) FAILED reachability/platform check \(1 passed, 1 skipped\)"
+
+echo ""
+echo "=== (o) no chained images -> exit 0, nothing asserted, no registry call ==="
+reset_case
+mkdir -p "$REPO/images/plain"
+printf 'FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@%s\n' "$DG" > "$REPO/images/plain/Containerfile"
+make_yaml plain linux/amd64
+run_guard strict
+expect "(o) FROM-only Containerfile: exit 0" 0 "^No chained bases verified \(0 skipped"
+refute "(o) no ::warning:: when nothing was skipped" '^::warning::'
+no_calls "(o) no registry call"
+
+echo ""
+echo "=== (p) run outside the repo root -> exit 1 (no silent pass) ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+RUN_DIR="$SANDBOX/not-a-repo" run_guard
+expect "(p) cwd without images/: exit 1" 1 "^ERROR: run from the repo root"
+
+echo ""
+echo "=== (q) harness self-check: a crane call with no fixture fails loudly ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+run_guard
+expect "(q) unexpected crane call: FAIL, exit 1" 1 "^FAIL: .*stub crane: no fixture for $R:1.0"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=================================================================="
+echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+echo "=================================================================="
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  exit 1
+fi
+exit 0

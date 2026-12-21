@@ -79,7 +79,7 @@ for cf in "${CFS[@]}"; do
   # Probe the tag — capture stderr only (order matters: `2>&1 >/dev/null` directs stderr into
   # the command-substitution capture first, THEN sends stdout to /dev/null; reversing this would
   # discard the error text before we can classify it). This matches the documented pattern in
-  # tests/test-chained-bases-reachable.sh lines 116-124.
+  # tests/test-chained-bases-reachable.sh (its tag existence probe).
   if ! err=$(crane digest "$repo_tag" 2>&1 >/dev/null); then
     if is_absent_error "$err"; then
       echo "SKIP: $cf — ${repo_tag} not published yet (bootstrap); rerun after the chain publishes"
