@@ -10,8 +10,10 @@
 #   * Stub crane: fixture-driven. `crane manifest <ref>` appends <ref> to calls.log, then replays
 #     <key>.out to stdout, <key>.err to stderr and exits with <key>.rc, where <key> is <ref> with
 #     '/', ':' and '@' replaced by '_' (written by the stub() helper below). A ref with no fixture
-#     exits 99 with "stub crane: no fixture for <ref>", so an unexpected registry call fails its
-#     case loudly instead of being answered. Any other subcommand exits 98.
+#     exits 99 with "stub crane: no fixture for <ref>"; any other subcommand exits 98. Both are
+#     also appended to misses.log, and run_guard fails the case when that log is not empty: the
+#     guard turns a crane failure into a FAIL line, so a negative case would otherwise pass on a
+#     missing or typo'd fixture. Only the self-check (q) expects a miss (EXPECT_MISS=1).
 #   * Curated PATH: the guard sees only stubbin/ (crane), jqbin/ (jq) and toolbin/ (bash, grep,
 #     sed, awk, tail, dirname, mktemp, rm, cat, tr). Those tools are resolved from /usr/bin:/bin
 #     first, so a wrapper earlier on the caller's PATH is not picked up, and a real crane (from
@@ -26,7 +28,10 @@
 #   M2 require_tool's `if [ -n "${CHAINED_BASES_STRICT:-}" ]` -> `if false`
 #                                                           -> (k3), (k4): SKIP, exit 0
 #   M3 the unreachable-digest `fail "..."` -> `skip "..."`  -> (c), (e1), (e2), (n2): exit 0
-#   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7)
+#   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7),
+#                                                              (u1), (u2), (u3)
+#   M5 `if ! bad=$(canonical_platforms ...)` -> `if false` (early image.yaml platform check)
+#                                                           -> (r5), (s1), (t1), (t2), (t3)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
@@ -38,14 +43,27 @@
 # (s) a jq that is on PATH but fails at run time is reported as a jq failure; it FAILED while the
 # library turned any jq failure into "is not a non-empty image index". (r8) a malformed index entry
 # is blamed on the index; it FAILED while every malformed platform was reported as image.yaml's.
-# (t) quoted / spaced platforms keys and an anchored list (PR #123 review): against the reader
-# that knew only a plain `platforms:` key, (t1)-(t3) PASSED an index without the declared
-# linux/arm64 (the key was read as absent, so only the linux/amd64 default was checked) and (t4)
+# (r9) an index architecture "amd64 linux/arm64" and (r10) an arm entry with variant 6 (a number)
+# PASSED (wrongly: the first read as two platforms, the second as arm/v7) until index_platforms
+# validated each platform component; both now FAIL, blamed on the index.
+# (t1) to (t3) a malformed image.yaml platform with the parent tag unpublished got the bootstrap
+# SKIP (exit 0, strict or not) until the guard validated its platforms (canonical_platforms)
+# before the tag probe; they FAILED first. (r5) and (s1) moved to that earlier check and now
+# assert no registry call; (s2) keeps a jq failure inside index_platforms covered.
+# (u) quoted / spaced platforms keys and an anchored list (PR #123 review): against the reader
+# that knew only a plain `platforms:` key, (u1)-(u3) PASSED an index without the declared
+# linux/arm64 (the key was read as absent, so only the linux/amd64 default was checked) and (u4)
 # failed without naming the line: 79 passed, 10 failed.
-# (t5) image.yaml layouts the reader does not follow (second PR #123 review: an anchor or tag on the
+# (u5) image.yaml layouts the reader does not follow (second PR #123 review: an anchor or tag on the
 # key, a flow mapping on the `---` line, an indented root mapping, an escaped quoted key, an LS line
 # break, a multi-line quoted value): against the reader that only knew more key spellings the guard
 # PASSED all seven against an index lacking a platform yq reads: 86 passed, 28 failed.
+#
+# Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
+# a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
+# Renaming the (d) table's tag fixture, the (e) table's digest fixture or (n2)'s b-fail digest
+# fixture in a temporary copy of this harness left it green (78 passed); each now fails both the
+# misses.log check in run_guard and the case's verbatim-error (`contains`) assertion.
 #
 # The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
 # temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
@@ -66,7 +84,7 @@ SANDBOX=$(mktemp -d)
 trap 'rm -rf "$SANDBOX"' EXIT
 
 REPO="$SANDBOX/repo"          # fake repo root: cwd of the guard; holds only images/
-STUB="$SANDBOX/stub"          # fixtures + calls.log for the stub crane
+STUB="$SANDBOX/stub"          # fixtures, calls.log and misses.log for the stub crane
 STUBBIN="$SANDBOX/stubbin"    # stub crane
 JQBIN="$SANDBOX/jqbin"        # jq
 TOOLBIN="$SANDBOX/toolbin"    # everything else the guard (and the stub) runs
@@ -81,10 +99,16 @@ ln -s "$JQ" "$JQBIN/jq"
 cat > "$STUBBIN/crane" <<'STUBEOF'
 #!/usr/bin/env bash
 # Stub crane (tests/test-chained-bases-reachable-mocked.sh): replays per-ref fixtures.
-[ "${1:-}" = manifest ] && [ "$#" -eq 2 ] || { echo "stub crane: unsupported call: crane $*" >&2; exit 98; }
+if [ "${1:-}" != manifest ] || [ "$#" -ne 2 ]; then
+  printf 'unsupported call: crane %s\n' "$*" >> "$CRANE_STUB_DIR/misses.log"
+  echo "stub crane: unsupported call: crane $*" >&2; exit 98
+fi
 printf '%s\n' "$2" >> "$CRANE_STUB_DIR/calls.log"
 key=$(printf '%s' "$2" | tr '/:@' '___')
-[ -f "$CRANE_STUB_DIR/$key.rc" ] || { echo "stub crane: no fixture for $2" >&2; exit 99; }
+if [ ! -f "$CRANE_STUB_DIR/$key.rc" ]; then
+  printf 'no fixture for %s\n' "$2" >> "$CRANE_STUB_DIR/misses.log"
+  echo "stub crane: no fixture for $2" >&2; exit 99
+fi
 cat "$CRANE_STUB_DIR/$key.out"
 cat "$CRANE_STUB_DIR/$key.err" >&2
 exit "$(cat "$CRANE_STUB_DIR/$key.rc")"
@@ -109,11 +133,12 @@ FAIL_COUNT=0
 pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
 fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 
-# reset_case: empty images/ tree, no fixtures, empty calls.log.
+# reset_case: empty images/ tree, no fixtures, empty calls.log and misses.log.
 reset_case() {
   rm -rf "$REPO/images" "$STUB"
   mkdir -p "$REPO/images" "$STUB"
   : > "$STUB/calls.log"
+  : > "$STUB/misses.log"
 }
 
 # stub <ref> <rc> [<stdout>] [<stderr>]: fixture for `crane manifest <ref>`.
@@ -179,12 +204,23 @@ ok_parent() {
 
 # run_guard [strict]: run the real guard from the fake repo root (or $RUN_DIR) on $RUN_PATH
 # (default: stub crane + jq + coreutils). CHAINED_BASES_STRICT is set only when asked for.
-# Captures combined output in $OUTPUT and the exit code in $RC.
+# Captures combined output in $OUTPUT, the exit code in $RC and the stub crane's misses (calls it
+# had no fixture for, one per line) in $MISSES; calls.log holds this run's calls only (see called).
+# A miss fails the case unless EXPECT_MISS is set:
+# the guard reports any crane failure as a FAIL, so a typo'd fixture would otherwise look like the
+# registry error a negative case expects.
 run_guard() {
   local strict="${1:-}" rc=0
+  : > "$STUB/calls.log"
+  : > "$STUB/misses.log"
   OUTPUT=$(cd "${RUN_DIR:-$REPO}" && env -u CHAINED_BASES_STRICT ${strict:+CHAINED_BASES_STRICT=1} \
              PATH="${RUN_PATH:-$DEFAULT_PATH}" CRANE_STUB_DIR="$STUB" "$BASH" "$GUARD" </dev/null 2>&1) || rc=$?
   RC=$rc
+  MISSES=$(cat "$STUB/misses.log")
+  if [ -n "$MISSES" ] && [ -z "${EXPECT_MISS:-}" ]; then
+    fail_case "harness: unexpected stub crane call(s): $(printf '%s' "$MISSES" | tr '\n' '|') (a missing or typo'd stub() fixture; the assertions that follow are not trustworthy)"
+    show_output
+  fi
 }
 
 # show_output: the guard's output, indented, with '::' broken so a captured ::warning:: line does
@@ -215,7 +251,18 @@ refute() {
   fi
 }
 
-# called / not_called <label> <ref>: crane was / was not asked for exactly <ref>.
+# contains <label> <string>: the last run_guard output contains <string> verbatim (a fixed string:
+# registry error text is full of regex metacharacters).
+contains() {
+  if grep -qF -- "$2" <<<"$OUTPUT"; then
+    pass_case "$1"
+  else
+    fail_case "$1: output lacks [$2]"; show_output
+  fi
+}
+
+# called / not_called <label> <ref>: in the last run_guard, crane was / was not asked for exactly
+# <ref>. no_calls <label>: crane was not called at all in the last run_guard.
 called() {
   if grep -qxF -- "$2" "$STUB/calls.log"; then pass_case "$1"
   else fail_case "$1: crane never asked for $2 (calls: $(tr '\n' ' ' < "$STUB/calls.log"))"; fi
@@ -262,6 +309,8 @@ stub "$R@$PH" 1 "" "$ABSENT_DIGEST"
 run_guard
 expect "(c) unreachable digest: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: pinned digest $PH unreachable in $R" \
   "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+contains "(c) unreachable digest: crane's MANIFEST_UNKNOWN relayed" \
+  "FAIL: images/child/Containerfile: pinned digest $PH unreachable in $R (placeholder/stale): $ABSENT_DIGEST"
 run_guard strict
 expect "(c) unreachable digest under strict: still FAIL, exit 1" 1 "^FAIL: .*pinned digest $PH unreachable"
 
@@ -273,6 +322,7 @@ while IFS='|' read -r label err; do
   stub "$R:1.0" 1 "" "$err"
   run_guard
   expect "$label: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: querying $R:1.0 failed: "
+  contains "$label: crane's own error relayed" "FAIL: images/child/Containerfile: querying $R:1.0 failed: $err"
   not_called "$label: pinned digest not probed" "$R@$DG"
 done <<TABLE
 (d1) DENIED|Error: fetching manifest $R:1.0: GET https://ghcr.io/token?scope=repository%3Anq-rdl%2Fparent-ubi9%3Apull&service=ghcr.io: DENIED: requested access to the resource is denied
@@ -293,6 +343,8 @@ while IFS='|' read -r label err; do
   stub "$R@$DG" 1 "" "Error: fetching manifest $R@$DG: $err"
   run_guard
   expect "$label: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: pinned digest $DG unreachable"
+  contains "$label: crane's own error relayed" \
+    "FAIL: images/child/Containerfile: pinned digest $DG unreachable in $R (placeholder/stale): Error: fetching manifest $R@$DG: $err"
 done <<TABLE
 (e1) digest probe DENIED|DENIED: requested access to the resource is denied
 (e2) digest probe connection reset|read tcp 10.0.0.2:41234->140.82.112.33:443: read: connection reset by peer
@@ -428,6 +480,8 @@ stub "$R3@$DG2" 1 "" "Error: fetching manifest $R3@$DG2: MANIFEST_UNKNOWN: manif
 run_guard
 expect "(n2) one PASS + one SKIP + one FAIL: exit 1" 1 "^PASS: images/a-pass/" "^FAIL: images/b-fail/" \
   "^1 chained base\(s\) FAILED reachability/platform check \(1 passed, 1 skipped\)"
+contains "(n2) b-fail fails on its unreachable digest" \
+  "FAIL: images/b-fail/Containerfile: pinned digest $DG2 unreachable in $R3 (placeholder/stale): Error: fetching manifest $R3@$DG2: MANIFEST_UNKNOWN: manifest unknown"
 
 echo ""
 echo "=== (o) no chained images -> exit 0, nothing asserted, no registry call ==="
@@ -448,11 +502,17 @@ RUN_DIR="$SANDBOX/not-a-repo" run_guard
 expect "(p) cwd without images/: exit 1" 1 "^ERROR: run from the repo root"
 
 echo ""
-echo "=== (q) harness self-check: a crane call with no fixture fails loudly ==="
+echo "=== (q) harness self-check: a crane call with no fixture fails loudly and is recorded ==="
+# The only case that expects a miss. Every other run_guard fails its case on one (see run_guard).
 reset_case
 make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
-run_guard
+EXPECT_MISS=1 run_guard
 expect "(q) unexpected crane call: FAIL, exit 1" 1 "^FAIL: .*stub crane: no fixture for $R:1.0"
+if [ "$MISSES" = "no fixture for $R:1.0" ]; then
+  pass_case "(q) the miss is recorded for run_guard to catch"
+else
+  fail_case "(q) the miss is recorded for run_guard to catch: misses.log is [$MISSES], want [no fixture for $R:1.0]"
+fi
 
 echo ""
 echo "=== (r) platform variants and attestation entries (scripts/lib/platforms.sh) ==="
@@ -477,13 +537,14 @@ make_yaml child linux
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
 run_guard
 expect "(r5) image.yaml platform 'linux': FAIL, invalid wanted platform" 1 \
-  "^FAIL: images/child/Containerfile: cannot check $R@$DG against images/child/image.yaml: invalid wanted platform \"linux\""
+  "^FAIL: images/child/Containerfile: platforms in images/child/image.yaml: invalid wanted platform \"linux\""
 refute "(r5) image.yaml platform 'linux': no PASS" '^PASS: '
+no_calls "(r5) image.yaml platform 'linux': checked before any registry call"
 make_yaml child linux/amd64
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7/x
 run_guard
 expect "(r8) index entry with a '/' in its variant: FAIL, blamed on the index" 1 \
-  "^FAIL: images/child/Containerfile: cannot check $R@$DG against images/child/image.yaml: invalid index platform \"linux/arm/v7/x\""
+  "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[1\]: variant \"v7/x\" contains \"/\""
 refute "(r8) index entry with a '/' in its variant: image.yaml not blamed" 'invalid wanted platform'
 make_yaml child linux/arm
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v6
@@ -493,22 +554,75 @@ make_yaml child linux/arm/v6
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7
 run_guard
 expect "(r7) want arm/v6, index arm/v7: FAIL" 1 "^FAIL: .*missing linux/arm/v6 "
+# one_entry_index <platform JSON>: an index with a single entry whose platform is given verbatim
+# (index_json cannot write a malformed one).
+one_entry_index() {
+  printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[%s]}' \
+    "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$DG2\",\"size\":1,\"platform\":$1}"
+}
+# One entry must not count as two platforms: architecture "amd64 linux/arm64" used to come out as
+# "linux/amd64 linux/arm64", which covered both wanted platforms.
+make_yaml child linux/amd64 linux/arm64
+stub "$R:1.0" 0 "$(one_entry_index '{"os":"linux","architecture":"amd64 linux/arm64"}')"
+stub "$R@$DG" 0 "$(one_entry_index '{"os":"linux","architecture":"amd64 linux/arm64"}')"
+run_guard strict
+expect "(r9) index architecture 'amd64 linux/arm64': FAIL, blamed on the index" 1 \
+  "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[0\]: architecture \"amd64 linux/arm64\" contains whitespace"
+refute "(r9) index architecture 'amd64 linux/arm64': no PASS" '^PASS: '
+# A non-string variant must not vanish: arm with variant 6 (a number) used to read as arm = arm/v7.
+make_yaml child linux/arm/v7
+stub "$R:1.0" 0 "$(one_entry_index '{"os":"linux","architecture":"arm","variant":6}')"
+stub "$R@$DG" 0 "$(one_entry_index '{"os":"linux","architecture":"arm","variant":6}')"
+run_guard strict
+expect "(r10) index arm with variant 6 (a number), want arm/v7: FAIL, blamed on the index" 1 \
+  "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[0\]: variant 6 is not a string"
+refute "(r10) index arm with variant 6 (a number): no PASS" '^PASS: '
 
 echo ""
 echo "=== (s) jq on PATH but failing at run time -> FAIL with jq's error, not a data verdict ==="
 reset_case
 make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
-mkdir -p "$SANDBOX/badjqbin"
+mkdir -p "$SANDBOX/badjqbin" "$SANDBOX/badrawjqbin"
 printf '#!/bin/sh\necho "jq: error: simulated failure" >&2\nexit 5\n' > "$SANDBOX/badjqbin/jq"
-chmod +x "$SANDBOX/badjqbin/jq"
+# Fails only for index_platforms (the one jq call with --raw-input); any other call runs real jq.
+printf '#!/bin/sh\ncase " $* " in *" --raw-input "*) echo "jq: error: simulated failure" >&2; exit 5 ;; esac\nexec "%s" "$@"\n' \
+  "$JQ" > "$SANDBOX/badrawjqbin/jq"
+chmod +x "$SANDBOX/badjqbin/jq" "$SANDBOX/badrawjqbin/jq"
 RUN_PATH="$STUBBIN:$SANDBOX/badjqbin:$TOOLBIN" run_guard strict
-expect "(s) failing jq: FAIL, exit 1, jq's error reported" 1 \
+expect "(s1) failing jq: FAIL at the image.yaml platform check, exit 1, jq's error reported" 1 \
+  "^FAIL: images/child/Containerfile: platforms in images/child/image.yaml: cannot be checked: jq failed: jq: error: simulated failure"
+refute "(s1) failing jq: not blamed on image.yaml's data" 'invalid wanted platform'
+no_calls "(s1) failing jq: no registry call"
+RUN_PATH="$STUBBIN:$SANDBOX/badrawjqbin:$TOOLBIN" run_guard strict
+expect "(s2) jq failing in index_platforms: FAIL, exit 1, jq's error reported" 1 \
   "^FAIL: images/child/Containerfile: $R@$DG cannot be checked: jq failed: jq: error: simulated failure"
-refute "(s) failing jq: not blamed on the index" 'is not a non-empty image index'
+refute "(s2) jq failing in index_platforms: not blamed on the index" 'is not a non-empty image index'
 
 echo ""
-echo "=== (t) image.yaml: quoted or spaced platforms keys are read; unparseable ones FAIL ==="
+echo "=== (t) malformed image.yaml platform, parent tag unpublished -> FAIL, not a bootstrap SKIP ==="
+# A malformed declaration is a repo error, not a bootstrap condition: it fails with or without
+# CHAINED_BASES_STRICT, before the tag probe whose bootstrap SKIP used to hide it.
+while IFS='|' read -r label bad; do
+  reset_case
+  make_cf child "$R:1.0@$PH"; make_yaml child linux/amd64 "$bad"
+  stub "$R:1.0" 1 "" "$ABSENT_TAG"
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 \
+      "^FAIL: images/child/Containerfile: platforms in images/child/image.yaml: invalid wanted platform \"$bad\"" \
+      "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    refute "$label${strict:+, strict}: no bootstrap SKIP" '^SKIP: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(t1) platform 'linux'|linux
+(t2) platform 'linux//v7'|linux//v7
+(t3) platform 'linux/arm/v7/x'|linux/arm/v7/x
+TABLE
+
+echo ""
+echo "=== (u) image.yaml: quoted or spaced platforms keys are read; unparseable ones FAIL ==="
 # Each spelling is the top-level platforms key to YAML (and to yq in build.yml). Read as "no key",
 # the declared linux/arm64 would become the linux/amd64 default, which an amd64-only index passes.
 while IFS='|' read -r label key; do
@@ -521,21 +635,21 @@ while IFS='|' read -r label key; do
     "^FAIL: images/child/Containerfile: $R@$DG missing linux/arm64 \(has: linux/amd64\)$"
   refute "$label: no PASS" '^PASS: '
 done <<'TABLE'
-(t1) "platforms": (double-quoted key)|"platforms":
-(t2) 'platforms': (single-quoted key)|'platforms':
-(t3) platforms : (space before the colon)|platforms :
+(u1) "platforms": (double-quoted key)|"platforms":
+(u2) 'platforms': (single-quoted key)|'platforms':
+(u3) platforms : (space before the colon)|platforms :
 TABLE
 reset_case
 make_cf child "$R:1.0@$DG"
 printf 'name: test\nplatforms: &p\n  - linux/amd64\n  - linux/arm64\n' > "$REPO/images/child/image.yaml"
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
 run_guard
-expect "(t4) anchored platforms list: FAIL, exit 1" 1 \
+expect "(u4) anchored platforms list: FAIL, exit 1" 1 \
   "^FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' key but none parsed .*: line 2: platforms: &p$"
-no_calls "(t4) anchored platforms list: no registry call"
+no_calls "(u4) anchored platforms list: no registry call"
 
 echo ""
-echo "=== (t5) an image.yaml layout the reader does not follow: FAIL before any registry call ==="
+echo "=== (u5) an image.yaml layout the reader does not follow: FAIL before any registry call ==="
 # YAML (and yq in build.yml) reads linux/amd64 + linux/arm64 from the first six files, and the
 # linux/amd64 default from the rest (the platforms: line is inside a multi-line quoted value or
 # [ ] list; the last four rows came with the fourth review). The index covers only what a reader
@@ -548,10 +662,10 @@ while IFS='|' read -r label index body re; do
   # shellcheck disable=SC2086  # $index is a space-separated platform list, split on purpose
   ok_parent "$R:1.0" "$R@$DG" $index
   run_guard
-  expect "(t5) $label: FAIL, exit 1" 1 \
+  expect "(u5) $label: FAIL, exit 1" 1 \
     "^FAIL: images/child/Containerfile: images/child/image\.yaml uses an unsupported image\.yaml layout \($re"
-  refute "(t5) $label: no PASS" '^PASS: '
-  no_calls "(t5) $label: no registry call"
+  refute "(u5) $label: no PASS" '^PASS: '
+  no_calls "(u5) $label: no registry call"
 done <<'TABLE'
 anchor on the key|linux/amd64 unknown/unknown|name: test\n&k platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: &k platforms:\)
 tag on the key|linux/amd64 unknown/unknown|name: test\n!!str platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: !!str platforms:\)

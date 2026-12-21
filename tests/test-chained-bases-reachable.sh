@@ -22,6 +22,7 @@
 # crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
+#   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -66,9 +67,10 @@ require_tool() {  # $1: tool name
 require_tool crane
 require_tool jq
 
-# declared_platforms / index_platforms / missing_platforms: the image.yaml reader, the platform
-# extraction and the variant-aware comparison shared with scripts/repin-chained-base.sh,
-# validate-base-pins.yml and base-drift.yml (one implementation).
+# declared_platforms / canonical_platforms / index_platforms / missing_platforms: the image.yaml
+# reader, the platform validation, the platform extraction and the variant-aware comparison shared
+# with scripts/repin-chained-base.sh, validate-base-pins.yml and base-drift.yml (one
+# implementation).
 # shellcheck source=scripts/lib/platforms.sh disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.sh"
 
@@ -107,9 +109,17 @@ for cf in images/*/Containerfile; do
   if ! want=$(declared_platforms "$yaml" 2>&1); then
     fail "$cf: ${yaml} ${want}"; continue
   fi
-  # One platform per line (never empty here). A read loop, not mapfile: bash 3.2 has no mapfile.
+  # One platform per line (never empty: no key reads as linux/amd64). A read loop, not mapfile:
+  # bash 3.2 has no mapfile.
   WANT=()
   while IFS= read -r plat; do WANT+=("$plat"); done <<<"$want"
+  # A malformed platform (e.g. `- linux`: declared_platforms reads it, it does not validate it)
+  # is a repo error, not a bootstrap condition: reject it before the tag probe, whose bootstrap
+  # SKIP would otherwise hide it while the parent tag is unpublished. Coverage is still checked
+  # against the index below.
+  if ! bad=$(canonical_platforms "${WANT[@]}" 2>&1 >/dev/null); then
+    fail "$cf: platforms in ${yaml}: ${bad}"; continue
+  fi
 
   # 1) Tag existence probe (bootstrap detection). Capture stderr only:
   #    `2>&1 >/dev/null` order is intentional — point stderr at the $() capture first, THEN

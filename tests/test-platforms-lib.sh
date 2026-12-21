@@ -6,6 +6,7 @@
 #
 #   index_platforms              manifest JSON on stdin -> the index's runnable platforms
 #   missing_platforms HAVE P...  the wanted platforms P that HAVE does not cover
+#   canonical_platforms P...     the wanted platforms P, validated, in canonical form
 #   declared_platforms YAML      the platforms image.yaml declares (default linux/amd64)
 #
 # The manifest fixtures are trimmed from real registry answers (crane 0.21.6 manifest output):
@@ -26,6 +27,12 @@
 # Mutation evidence (temporary copies of platforms.jq, not committed): dropping the variant from
 # index_platforms, dropping the attestation filter, mapping only arm variant "7" (not "") to v7,
 # or keeping arm64's v8 variant in canonical each turn this suite red.
+# The malformed-component cases (a space, tab, newline, CR or "/" inside os, architecture or
+# variant; a non-string or half-set platform; a non-object entry) were added before
+# component_problem/entry_platform and failed against the version that joined whatever strings it
+# found: architecture "amd64 linux/arm64" came out as two platforms, a numeric variant vanished.
+# The containerd alias cases (i386, armhf, armel, arm64 9/9.0/v9.0, macos) were added before
+# canonical knew those aliases; 16 of them failed.
 # declared_platforms moved here from the guard's read_platforms (#49, so the repin script reads
 # image.yaml the same way); its cases and the static awk-reader check failed (9 of 61) until it did.
 set -euo pipefail
@@ -244,6 +251,12 @@ run_missing() {
   OUT=$(missing_platforms "$@" 2>"$ERRF") || rc=$?
   ERR=$(cat "$ERRF"); RC=$rc
 }
+# run_canonical <want>...: canonical_platforms; sets OUT, ERR, RC.
+run_canonical() {
+  local rc=0
+  OUT=$(canonical_platforms "$@" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
 
 # ok_is <label> <expected stdout>: last call succeeded, printed exactly that, nothing on stderr.
 ok_is() {
@@ -289,10 +302,16 @@ run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"an
 ok_is "attestation-manifest annotation alone drops the entry" "linux/amd64"
 run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"platform":{"os":"unknown","architecture":"unknown"}}]}'
 ok_is "unknown/unknown alone (no annotation) drops the entry" "linux/amd64"
-run_index '{"manifests":[{"digest":"x"},{"platform":null},{"platform":{"os":"","architecture":"arm64"}},{"platform":{"os":"linux","architecture":"amd64"}}]}'
-ok_is "platform-less and incomplete entries are skipped" "linux/amd64"
+# Platform-less: no platform, a null one, or neither os nor architecture set (missing, null or "",
+# which is how Go's encoding/json writes an unset field: {"architecture":"","os":""}).
+run_index '{"manifests":[{"digest":"x"},{"platform":null},{"platform":{}},{"platform":{"os":"","architecture":""}},{"platform":{"os":null,"architecture":null,"variant":"v8"}},{"platform":{"os":"linux","architecture":"amd64"}}]}'
+ok_is "platform-less entries are skipped" "linux/amd64"
 run_index '{"manifests":[{"platform":{"os":"linux","architecture":"arm64","variant":""}}]}'
 ok_is "empty variant is no variant" "linux/arm64"
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"arm64","variant":null}}]}'
+ok_is "null variant is no variant" "linux/arm64"
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"annotations":{"vnd.docker.reference.type":"attestation-manifest"},"platform":{"os":"unknown","architecture":"unknown","variant":7}}]}'
+ok_is "attestation entry is dropped before its platform is validated" "linux/amd64"
 
 echo ""
 echo "=== index_platforms: fail-closed on anything that is not a usable image index ==="
@@ -312,6 +331,42 @@ run_index "$GHCR_INDEX $GHCR_INDEX"
 err_has "two JSON documents -> error" "is not a non-empty image index"
 
 echo ""
+echo "=== index_platforms: fail-closed on a malformed platform component (blamed on the index) ==="
+# Each component that is set must be a non-empty string without whitespace, control characters or
+# '/'. Otherwise one entry could be read as several platforms: architecture "amd64 linux/arm64"
+# used to come out as "linux/amd64 linux/arm64", which missing_platforms splits into two covered
+# platforms. A non-string variant used to vanish, so arm with variant 6 read as arm (= arm/v7).
+index_with() { printf '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},%s]}' "$1"; }
+while IFS='|' read -r label entry want; do
+  run_index "$(index_with "$entry")"
+  err_has "$label" "has an invalid index platform at manifests[1]: $want"
+done <<'TABLE'
+architecture with a space smuggling a second platform -> error|{"platform":{"os":"linux","architecture":"amd64 linux/arm64"}}|architecture "amd64 linux/arm64" contains whitespace or a control character
+architecture with a tab -> error|{"platform":{"os":"linux","architecture":"amd64\tx"}}|architecture "amd64\tx" contains whitespace or a control character
+os with a newline -> error|{"platform":{"os":"linux\nwindows","architecture":"amd64"}}|os "linux\nwindows" contains whitespace or a control character
+variant with a carriage return -> error|{"platform":{"os":"linux","architecture":"arm64","variant":"v8\r"}}|variant "v8\r" contains whitespace or a control character
+architecture with a '/' -> error|{"platform":{"os":"linux","architecture":"arm/v7"}}|architecture "arm/v7" contains "/"
+variant with a '/' -> error|{"platform":{"os":"linux","architecture":"arm","variant":"v7/x"}}|variant "v7/x" contains "/"
+numeric variant -> error, not dropped|{"platform":{"os":"linux","architecture":"arm","variant":6}}|variant 6 is not a string
+boolean variant -> error|{"platform":{"os":"linux","architecture":"arm64","variant":true}}|variant true is not a string
+numeric os -> error, not skipped|{"platform":{"os":5,"architecture":"amd64"}}|os 5 is not a string
+array architecture -> error, not skipped|{"platform":{"os":"linux","architecture":["amd64"]}}|architecture ["amd64"] is not a string
+os without an architecture -> error, not skipped|{"platform":{"os":"linux"}}|architecture is missing or empty (platform {"os":"linux"})
+architecture without an os -> error, not skipped|{"platform":{"os":"","architecture":"arm64"}}|os is missing or empty (platform {"os":"","architecture":"arm64"})
+platform that is not an object -> error, not skipped|{"platform":"linux/arm64"}|platform "linux/arm64" is not an object
+TABLE
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},7]}'
+err_has "manifests entry that is not an object -> error, not skipped" "has an invalid index entry at manifests[1]: 7 is not an object"
+# The smuggled platform must not reach the coverage check: index_platforms fails, so the callers
+# never call missing_platforms with it.
+run_index "$(index_with '{"platform":{"os":"linux","architecture":"amd64 linux/arm64"}}')"
+if [ "$RC" -eq 1 ] && [ -z "$OUT" ]; then
+  pass_case "smuggled 'linux/arm64' is not reported as a runnable platform"
+else
+  fail_case "smuggled 'linux/arm64' is not reported as a runnable platform: rc=$RC stdout=[$OUT]"
+fi
+
+echo ""
 echo "=== tooling failures: status 2, never a data verdict (base-drift must fail, not skip) ==="
 rc=0; OUT=$(PATH="/nonexistent" index_platforms <<<"$GHCR_INDEX" 2>"$ERRF") || rc=$?
 ERR=$(cat "$ERRF"); RC=$rc
@@ -319,6 +374,9 @@ tool_err_has "index_platforms, jq not on PATH -> status 2" "cannot be checked: j
 rc=0; OUT=$(PATH="/nonexistent" missing_platforms linux/amd64 linux/amd64 2>"$ERRF") || rc=$?
 ERR=$(cat "$ERRF"); RC=$rc
 tool_err_has "missing_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
+rc=0; OUT=$(PATH="/nonexistent" canonical_platforms linux/amd64 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "canonical_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
 # A jq that exits non-zero (too old, crashing, broken install): its own error text is relayed.
 FAKEJQ="$TMPD/fake"
 mkdir -p "$FAKEJQ/bin" "$FAKEJQ/lib"
@@ -381,6 +439,49 @@ run_missing "linux/amd64" linux/x86_64
 ok_is "want x86_64, have amd64: covered" ""
 run_missing "linux/amd64" Linux/AMD64
 ok_is "comparison ignores case" ""
+
+echo ""
+echo "=== missing_platforms: the rest of containerd's normalizeArch / normalizeOS aliases ==="
+# containerd/platforms v1.0.0-rc.5 database.go: i386 -> 386 (variant cleared), armhf -> arm/v7,
+# armel -> arm/v6, arm64 variants 9, 9.0, v9.0 -> v9, os macos -> darwin. Both sides.
+run_missing "linux/i386" linux/386
+ok_is "want 386, have i386: covered" ""
+run_missing "linux/386" linux/i386
+ok_is "want i386, have 386: covered" ""
+run_missing "linux/i386/sse2" linux/386
+ok_is "want 386, have i386 with a variant (i386 clears it): covered" ""
+run_missing "linux/386/sse2" linux/386
+ok_is "want 386, have 386 with a variant (only i386 clears it): missing" "linux/386"
+run_missing "linux/amd64" linux/i386
+ok_is "want i386, have amd64: missing, printed canonical" "linux/386"
+run_missing "linux/armhf" linux/arm/v7 linux/arm
+ok_is "want arm/v7 and arm, have armhf: covered" ""
+run_missing "linux/arm/v7" linux/armhf
+ok_is "want armhf, have arm/v7: covered" ""
+run_missing "linux/armhf" linux/arm/v6
+ok_is "want arm/v6, have armhf (= arm/v7): missing" "linux/arm/v6"
+run_missing "linux/armhf/v6" linux/arm/v7
+ok_is "want arm/v7, have armhf with variant v6 (armhf is always v7): covered" ""
+run_missing "linux/armel" linux/arm/v6
+ok_is "want arm/v6, have armel: covered" ""
+run_missing "linux/arm/v7" linux/armel
+ok_is "want armel, have arm/v7: missing, printed canonical" "linux/arm/v6"
+run_missing "linux/arm64/9" linux/arm64/v9
+ok_is "want arm64/v9, have arm64/9: covered" ""
+run_missing "linux/aarch64/v9.0" linux/arm64/9.0
+ok_is "want arm64/9.0, have aarch64/v9.0: covered" ""
+run_missing "linux/arm64/v9" linux/arm64/9 linux/arm64/9.0 linux/arm64/v9.0
+ok_is "want arm64 9, 9.0, v9.0, have arm64/v9: covered" ""
+run_missing "linux/arm64" linux/arm64/9
+ok_is "want arm64/9 (= v9), have arm64 (= v8): missing, printed canonical" "linux/arm64/v9"
+run_missing "linux/arm64/v9" linux/arm64
+ok_is "want arm64 (= v8), have arm64/v9: missing" "linux/arm64"
+run_missing "macos/arm64" darwin/arm64
+ok_is "want darwin, have macos: covered" ""
+run_missing "darwin/arm64" macOS/arm64
+ok_is "want macOS, have darwin: covered" ""
+run_missing "linux/arm64" macos/arm64
+ok_is "want macos, have linux: missing, printed canonical" "darwin/arm64"
 run_missing "linux/amd64" linux/arm64 linux/s390x
 ok_is "several missing: one per line, in wanted order" "$(printf 'linux/arm64\nlinux/s390x')"
 run_missing "linux/amd64" linux/arm64 linux/arm64/v8 linux/aarch64
@@ -402,10 +503,36 @@ for bad in linux "" linux/ /amd64 linux//v7 linux/arm/v7/x; do
   run_missing "$golang" linux/amd64 "$bad"
   err_has "want '$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
 done
+# Whitespace or a control character inside a component (tojson shows it escaped).
+run_missing "$golang" "linux/amd64 linux/arm64"
+err_has "want 'linux/amd64 linux/arm64' (one entry) -> error naming the wanted side" 'invalid wanted platform "linux/amd64 linux/arm64"'
+run_missing "$golang" "linux /amd64"
+err_has "want 'linux /amd64' -> error naming the wanted side" 'invalid wanted platform "linux /amd64"'
+run_missing "$golang" "$(printf 'linux/amd64\t')"
+err_has "want with a trailing tab -> error naming the wanted side" 'invalid wanted platform "linux/amd64\t"'
+run_missing "$golang" "$(printf 'linux/amd64\r')"
+err_has "want with a trailing CR -> error naming the wanted side" 'invalid wanted platform "linux/amd64\r"'
+run_missing "$golang" "$(printf 'linux/arm64\nlinux/amd64')"
+err_has "want with a newline -> error naming the wanted side" 'invalid wanted platform "linux/arm64\nlinux/amd64"'
 run_missing "linux/amd64 bogus" linux/amd64
 err_has "malformed <have> entry -> error naming the index side" 'invalid index platform "bogus"'
+run_missing "$(printf 'linux/amd64\tlinux/arm64')" linux/arm64
+err_has "<have> entry with a tab -> error naming the index side" 'invalid index platform "linux/amd64\tlinux/arm64"'
 run_missing "linux/amd64 linux/arm/v7/x" linux/amd64
 err_has "<have> entry with a '/' in its variant -> error naming the index side" 'invalid index platform "linux/arm/v7/x"'
+
+echo ""
+echo "=== canonical_platforms: validate wanted platforms before any registry call ==="
+# The guard checks image.yaml's platforms with this before it probes the parent tag, so a
+# malformed entry fails even when the tag is unpublished (bootstrap skip).
+run_canonical linux/amd64 linux/aarch64 linux/arm64/v8 Linux/ARM linux/i386
+ok_is "canonical form, one per line, once, in the given order" "$(printf 'linux/amd64\nlinux/arm64\nlinux/arm/v7\nlinux/386')"
+run_canonical
+ok_is "no platforms: nothing printed" ""
+for bad in linux "" linux/ linux/arm/v7/x "linux/amd64 linux/arm64"; do
+  run_canonical linux/amd64 "$bad"
+  err_has "'$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
+done
 
 # ---------------------------------------------------------------------------
 # declared_platforms <image.yaml>: the platforms an image declares (the guard and

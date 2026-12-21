@@ -52,8 +52,12 @@ builds `FROM ${BASE_CONTAINER}`. Chained images are built in one of two ways:
 | Standalone (no `bake_target`; built by `build.yml`'s per-image matrix) | `datascience-notebook-cuda` (on `scipy-notebook-ubi9`) | The real base of the published image: CI builds it from the pinned digest. |
 
 A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
-a block mapping: `base.registry` (`ghcr.io`), `base.repository` (`nq-rdl/<parent>`) and
-`base.version` (the ARG tag). A tag bump updates both files in the same PR.
+a block mapping of one-line values: `base.registry` (`ghcr.io`), `base.repository`
+(`nq-rdl/<parent>`) and `base.version` (the ARG tag). A tag bump updates both files in the same
+PR. Set the `ARG BASE_CONTAINER` default once, before the first `FROM`:
+`pixi run policy-check-chained-bases` (see *Checking chained pins*) fails a default set inside a
+stage (which cannot change `FROM ${BASE_CONTAINER}`); a bare `ARG BASE_CONTAINER` in a stage is
+fine.
 
 #### Standalone-build contract
 
@@ -84,13 +88,13 @@ relying on an old digest.
 
 | Task | Network | In `policy-check` / `lint-all` | Checks |
 |------|---------|--------------------------------|--------|
-| `pixi run policy-check-chained-bases` | no | yes | Every default is digest-pinned and matches `image.yaml` `base.*`. |
+| `pixi run policy-check-chained-bases` | no | yes | Every default is digest-pinned, set before the first `FROM`, and matches `image.yaml` `base.*`. |
 | `pixi run policy-check-chained-bases-reachable` | yes (GHCR) | no | Every pinned digest resolves and is an index covering the declared platforms (`tests/test-chained-bases-reachable.sh`). |
 | `pixi run test-repin-chained-base`, `test-chained-bases-reachable-mocked`, `test-platforms-lib`, `test-base-drift-step` | no | yes | Hermetic tests (stub `crane` where a registry is involved) of the repin script, the reachability check, the shared platform helpers and the `base-drift.yml` drift step. |
 
 CI runs all of them in `validate-base-pins.yml`, on pull requests and pushes to `main` that touch
 `images/**`, `tests/**`, the repin script, `scripts/lib/**`, `pyproject.toml`, `pixi.lock`, the
-setup-crane action or the two pin workflows.
+setup-crane action or any workflow (`tests/test-crane-version-sync.sh` reads them all).
 
 `policy-check-chained-bases-reachable` is left out of the offline `policy-check` aggregate on
 purpose: it needs `crane`, `jq` and the network, it needs GHCR authentication to tell an

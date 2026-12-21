@@ -6,8 +6,9 @@
 # Tests: tests/test-platforms-lib.sh.
 #
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
-# only the functions below. index_platforms and missing_platforms need jq >= 1.6 on PATH;
-# declared_platforms needs only a POSIX awk. Bash 3.2 (macOS /bin/bash) and BSD userland suffice.
+# only the functions below. index_platforms, missing_platforms and canonical_platforms need
+# jq >= 1.6 on PATH; declared_platforms needs only a POSIX awk. Bash 3.2 (macOS /bin/bash) and BSD
+# userland suffice.
 #
 # Exit status of every function:
 #   0  success (result on stdout, nothing on stderr)
@@ -23,24 +24,41 @@
 #       Reads one manifest (crane manifest output) on stdin. On success prints the runnable
 #       platforms of the image index on one line: space-separated, sorted, unique, each
 #       os/arch[/variant] exactly as the index spells it. Attestation entries (unknown/unknown,
-#       or annotated vnd.docker.reference.type=attestation-manifest) are left out.
-#       Status 1 on a non-JSON input, a non-index, an empty index or an index with no runnable
-#       entry ("is not a non-empty image index", "lists no runnable platforms (...)").
+#       or annotated vnd.docker.reference.type=attestation-manifest) and platform-less entries
+#       (no platform, or neither os nor architecture set) are left out. A platform component that
+#       is set (not missing, null or "") must be a non-empty string without whitespace, control
+#       characters or "/"; os and architecture must be set together.
+#       Status 1 on a non-JSON input, a non-index, an empty index, an index with no runnable
+#       entry ("is not a non-empty image index", "lists no runnable platforms (...)"), or an
+#       entry that is not an object or whose platform is malformed ("has an invalid index entry
+#       at manifests[N]: ...", "has an invalid index platform at manifests[N]: ...").
 #
 #   missing_platforms "<have>" <want>...
 #       <have> is index_platforms output. Prints, one per line and once, each wanted platform
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
-#       Platforms compare in canonical form: arm64 = arm64/v8, arm = arm/v7, amd64 = amd64/v1,
-#       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
-#       Status 1 on a platform that is not os/arch[/variant]; the reason says which side it came
-#       from: 'invalid wanted platform "..."' (a <want>) or 'invalid index platform "..."' (<have>).
+#       Platforms compare in canonical form, containerd's platforms.Normalize spelling (see
+#       canonical in platforms.jq): arm64 = arm64/v8, arm64/9 = arm64/v9, arm = arm/v7,
+#       amd64 = amd64/v1, aarch64 = arm64, x86_64 = amd64, i386 = 386, armhf = arm/v7,
+#       armel = arm/v6, macos = darwin, case-insensitively; arm/v6 is not arm/v7.
+#       Status 1 on a platform that is not os/arch[/variant] or has whitespace or a control
+#       character in a part; the reason says which side it came from: 'invalid wanted platform
+#       "..."' (a <want>) or 'invalid index platform "..."' (<have>), the platform shown as JSON.
+#
+#   canonical_platforms <want>...
+#       Validates wanted platforms without an index: prints each in canonical form, one per line
+#       and once, in the given order. Status 1 on a malformed one, as missing_platforms. Lets a
+#       caller reject a bad image.yaml platform (declared_platforms output) before any registry
+#       call (the guard does, so its bootstrap skip cannot hide one).
 #
 #   declared_platforms <image.yaml>
 #       Prints the platforms image.yaml declares, one per line, in file order, or linux/amd64 when
 #       the file has no top-level platforms key: what the workflows read with yq,
 #       `(.platforms // ["linux/amd64"])[]`. It reads only a layout it fully understands, so it
 #       either reads what YAML reads or fails (status 1); a file it cannot follow never falls
-#       back to the default. The layout (CRLF line ends and a UTF-8 BOM are fine):
+#       back to the default. Its item pattern (below) keeps the read exact; it does not check
+#       that an item is a well-formed os/arch[/variant] (that needs jq): `- linux` is printed as
+#       is, so a caller passes the output through canonical_platforms or missing_platforms, which
+#       reject a malformed one. The layout (CRLF line ends and a UTF-8 BOM are fine):
 #         * a block mapping at column 0, optionally after one `---` line: every non-blank,
 #           non-comment column-0 line is a key followed by optional spaces and a colon, the key a
 #           plain [A-Za-z_][A-Za-z0-9_.-]* name or that name in matching ' or " quotes (no
@@ -110,6 +128,12 @@ index_platforms() {
         else error("is not a non-empty image index (not a single JSON document)") end
       | index_platforms | join(" ") | ("ok", .)
     ) catch ("error " + tostring)'
+}
+
+canonical_platforms() {
+  # With nothing on the index side, every wanted platform is missing: missing_platforms prints
+  # them all, canonical and de-duplicated, and validates them the same way.
+  missing_platforms "" "$@"
 }
 
 missing_platforms() {

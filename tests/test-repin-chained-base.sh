@@ -43,7 +43,9 @@
 # script turns (l), (r2), (v) and (x) red. (z1)-(z3) were added after review as characterization
 # tests of the already-correct refusal of a failing missing_platforms: with its call mutated to
 # `missing=$(missing_platforms ... 2>/dev/null || true)` the suite went 86 passed, 12 failed (all
-# of (z1)-(z3); before they existed that mutant survived).
+# of (z1)-(z3); before they existed that mutant survived). Since index_platforms validates each
+# platform component (PR #122), (z2)'s malformed entry is refused there, before the comparison, and
+# (z2) asserts that refusal: the index is blamed, and the file is still left untouched.
 # (q2)-(q3) were added after review (PR #123): against the image.yaml reader that knew only a
 # plain `platforms:` key the suite went 109 passed, 23 failed. It read the quoted and spaced keys
 # of (q2) as "no key", so the linux/amd64 default let an index without the declared linux/arm64
@@ -144,8 +146,8 @@ make_yaml() {
 #     amd64_arm64v8 -> OCI index: linux/amd64, linux/arm64/v8 + attestation
 #     amd64_armv6   -> OCI index: linux/amd64, linux/arm/v6 + attestation
 #     attest_only   -> OCI index whose only entry is the unknown/unknown attestation
-#     bad_platform  -> OCI index whose runnable entry has variant "v1/extra", which
-#                      index_platforms prints as the malformed platform linux/amd64/v1/extra
+#     bad_platform  -> OCI index whose runnable entry has variant "v1/extra" (a "/" inside a
+#                      platform component), which index_platforms refuses as malformed
 #     empty         -> OCI index with "manifests": []
 #     single        -> a single-platform image manifest (not an index)
 #     network_error -> exit 1; prints "connection refused" on stderr
@@ -896,9 +898,9 @@ ORIGINAL_CONTENT=$(file_content "test-img-y")
 CRANE_MODE=new_digest MANIFEST_MODE=attest_only run_script_rc "images/test-img-y"
 assert_refused "(y) attestation-only index" "test-img-y" "$ORIGINAL_CONTENT" "lists no runnable platforms"
 
-# (z1)-(z3): missing_platforms itself refuses (status 1: a malformed platform on either side;
-# status 2: jq failed), so the coverage of the new digest is unknown. The script must not treat
-# that like "nothing missing".
+# (z1)-(z3): the platform check itself refuses (z1: missing_platforms, a malformed image.yaml
+# platform; z2: index_platforms, a malformed index entry; z3: missing_platforms, jq failed), so the
+# coverage of the new digest is unknown. The script must not treat that like "nothing missing".
 echo ""
 echo "=== (z1) image.yaml declares a malformed platform -> refused ==="
 reset_images
@@ -915,8 +917,8 @@ reset_images
 make_cf "test-img-z2" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
 ORIGINAL_CONTENT=$(file_content "test-img-z2")
 CRANE_MODE=new_digest MANIFEST_MODE=bad_platform run_script_rc "images/test-img-z2"
-assert_refused "(z2) index platform linux/amd64/v1/extra" "test-img-z2" "$ORIGINAL_CONTENT" \
-  "cannot check ${NEW_REF} against .*invalid index platform \"linux/amd64/v1/extra\""
+assert_refused "(z2) index entry with variant v1/extra" "test-img-z2" "$ORIGINAL_CONTENT" \
+  "^ERROR: images/test-img-z2/Containerfile .*${NEW_REF} has an invalid index platform at manifests\[0\]: variant \"v1/extra\" contains \"/\""
 
 echo ""
 echo "=== (z3) jq fails inside missing_platforms (status 2) -> refused ==="
