@@ -56,6 +56,12 @@
 # applied (302 and 202 deleted); 6 checks failed.
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
 # pins of whatever branch it was started from) and APPLY did not look at github.ref.
+# (y8) was added red: the lock failed (exit 1) on the HTTP 404 that GitHub answers for the runs
+# of a workflow it has not registered yet, which ghcr-cleanup.yml is until it reaches the default
+# branch, so every build of this branch would have failed its wait step (8 checks failed; (y7)'s
+# two "not a workflow file of this checkout" cases failed too). Mutation evidence: treating any
+# 404 as "none" without the workflow list, a first page of that list (or an empty list) as the
+# complete list, or dropping the local workflow-file check each fail a check of (y7)/(y8).
 # GHCR publish lock (scripts/ghcr-publish-lock.sh, review 4999468658). (y) tests the lock
 # script with the stub gh and a stub sleep: idle -> proceeds, a cleanup active for some polls ->
 # backs off 15s/30s/60s/120s then proceeds (one in_progress probe per look while it waits, the
@@ -274,6 +280,15 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
 #   GH_RUNS_FAIL_AFTER_PLAN=1  ...but only once a package versions listing has been requested
 #   GH_RUNS_BAD=1            workflow-runs queries succeed with a body that has no total_count
+#   GH_UNREGISTERED="a.yml"  these workflows are not registered (GitHub registers a schedule/dispatch-only
+#                            workflow only once it is on the default branch): their runs query answers
+#                            HTTP 404 and the workflow list leaves them out
+#   GH_RUNS_404="a.yml"      the runs query of these (registered) workflows answers HTTP 404 anyway
+#   GH_WORKFLOWS_FAIL=1      the workflow list fails (HTTP 500)
+#   GH_WORKFLOWS_BAD=1       the workflow list succeeds with a body that has no total_count
+#   GH_WORKFLOWS_SHORT=1     the workflow list's total_count is one more than it lists
+#   GH_WORKFLOWS_EMPTY=1     the workflow list is empty (total_count 0)
+#   GH_WORKFLOWS_NOISE=<n>   <n> other workflows come first in the list (default 2)
 # Every call is also appended to $STUB_STATE/calls.log ("gh ..."), interleaved with crane's.
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
 #   GH_SNAPSHOT_PLAN=<file>  each DELETE first copies <file> to $STUB_STATE/plan-at-delete.<pkg>.<id>.json
@@ -301,14 +316,32 @@ path="${path#/}"
 not_found() { echo '{"message":"Not Found"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 case "$method $path" in
   "GET user") echo stub-user ;;
+  "GET repos/"*"/actions/workflows?"*)
+    if [ -n "${GH_WORKFLOWS_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    if [ -n "${GH_WORKFLOWS_BAD:-}" ]; then echo '{"message":"stub: no total_count"}'; exit 0; fi
+    if [ -n "${GH_WORKFLOWS_EMPTY:-}" ]; then echo '{"total_count": 0, "workflows": []}'; exit 0; fi
+    q="${path#*\?}" per=30 page=1
+    for kv in ${q//&/ }; do
+      case "$kv" in per_page=*) per="${kv#*=}" ;; page=*) page="${kv#*=}" ;; esac
+    done
+    jq -nc --argjson per "$per" --argjson page "$page" --argjson noise "${GH_WORKFLOWS_NOISE:-2}" \
+      --arg unreg " ${GH_UNREGISTERED:-} " --arg short "${GH_WORKFLOWS_SHORT:-}" '
+      (["build.yml", "ghcr-cleanup.yml", "lint.yml", "release-prepare.yml"]
+         | map(. as $f | select($unreg | contains(" " + $f + " ") | not) | ".github/workflows/" + $f)) as $reg
+      | ([range(0; $noise) | ".github/workflows/noise-\(.).yml"] + $reg
+         + [".github/workflows/old-ghcr-cleanup.yml", "dynamic/github-code-scanning/codeql"])
+      | to_entries | map({id: (.key + 1), path: .value, state: "active"}) as $all
+      | {total_count: (($all | length) + (if $short == "" then 0 else 1 end)),
+         workflows: $all[(($page - 1) * $per):($page * $per)]}' ;;
   "GET repos/"*"/actions/workflows/"*"/runs?"*)
     if [ -n "${GH_RUNS_FAIL:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    wf="${path#*/actions/workflows/}"; wf="${wf%%/*}"
+    case " ${GH_UNREGISTERED:-} ${GH_RUNS_404:-} " in *" ${wf} "*) not_found ;; esac
     if [ -n "${GH_RUNS_FAIL_AFTER_PLAN:-}" ] && grep -q '/versions' "$STATE/gh.log"; then
       echo "gh: Server Error (HTTP 500)" >&2; exit 1
     fi
     if [ -n "${GH_RUNS_BAD:-}" ]; then echo '{"message":"stub: no total_count"}'; exit 0; fi
     st="${path##*status=}"; st="${st%%&*}"; n=0
-    wf="${path#*/actions/workflows/}"; wf="${wf%%/*}"
     if [ "$st" = "${GH_BUSY_STATUS:-}" ] && [ "${GH_BUSY_WORKFLOW:-$wf}" = "$wf" ]; then
       f="$STATE/count.busy.${wf}.${st}"; c=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$c" > "$f"
       n=1
@@ -1183,8 +1216,8 @@ else
   check "(y6) check, nothing active: exit 0, no output" "$RC|$OUTPUT" "0|"
   GH_BUSY_STATUS=waiting run_lock check build.yml
   check "(y6) check, a run waiting: exit 3, names it" "$RC|$OUTPUT" "3|build.yml: 1 run(s) waiting"
-  GH_BUSY_STATUS=queued GH_BUSY_WORKFLOW=release.yml run_lock check build.yml release.yml
-  check "(y6) check, two workflows, the second one busy: exit 3, names it" "$RC|$OUTPUT" "3|release.yml: 1 run(s) queued"
+  GH_BUSY_STATUS=queued GH_BUSY_WORKFLOW=release-prepare.yml run_lock check build.yml release-prepare.yml
+  check "(y6) check, two workflows, the second one busy: exit 3, names it" "$RC|$OUTPUT" "3|release-prepare.yml: 1 run(s) queued"
   GH_RUNS_FAIL=1 run_lock check build.yml
   check "(y6) check, the runs query fails: exit 1" "$RC" 1
   check "(y6) check never sleeps" "$(sleeps)" ""
@@ -1199,6 +1232,51 @@ else
   check "(y7) no GITHUB_REPOSITORY: exit 2, no API call" "$RC $(wc -l < "$STATE/gh.log" | tr -d ' ')" "2 0"
   LOCK_REPO="a/b/c" run_lock check build.yml
   check "(y7) a malformed GITHUB_REPOSITORY: exit 2" "$RC" 2
+  # A name that is not a workflow file of this checkout (a typo) must not pass for "no runs".
+  for args in "wait ghcr-cleanup.yaml" "check build.yml no-such.yml"; do
+    # shellcheck disable=SC2086  # word-splitting the case's arguments is intended
+    run_lock $args
+    check "(y7) '${args}': not a file in .github/workflows: exit 2, no API call" \
+      "$RC $(wc -l < "$STATE/gh.log" | tr -d ' ')" "2 0"
+  done
+
+  # (y8) A workflow GitHub has not registered yet. A schedule/dispatch-only workflow such as
+  #      ghcr-cleanup.yml is registered only once it is on the default branch; until then its
+  #      runs query answers HTTP 404, and so it did for every build of this PR and of the
+  #      branches stacked under it. No run of an unregistered workflow can exist, so the lock
+  #      treats the 404 as "none active", but only after the repository's complete workflow
+  #      list (which keeps every workflow that ever had a run) confirms that it is not there.
+  wf_lists() { grep -cE '^api repos/test-org/test-repo/actions/workflows\?' "$STATE/gh.log" || true; }
+  GH_UNREGISTERED=ghcr-cleanup.yml run_lock wait ghcr-cleanup.yml
+  check "(y8) wait, ghcr-cleanup.yml not registered (runs query 404): exit 0 at once" "$RC $(sleeps)" "0 "
+  if [ "$(wf_lists)" -ge 1 ]; then pass_case "(y8) ... after the workflow list confirmed it"
+  else fail_case "(y8) ... after the workflow list confirmed it (no workflow list call)"; fi
+  check_grep "(y8) ... saying it is not registered" "ghcr-cleanup\.yml.*not registered"
+  GH_UNREGISTERED=ghcr-cleanup.yml run_lock check ghcr-cleanup.yml
+  check "(y8) check, not registered: exit 0" "$RC" 0
+  GH_UNREGISTERED=ghcr-cleanup.yml GH_WORKFLOWS_NOISE=150 run_lock wait ghcr-cleanup.yml
+  check "(y8) wait, not registered, a workflow list of two pages: exit 0" "$RC" 0
+  check_grep_in "(y8) ... both pages read" "page=2" "$(cat "$STATE/gh.log")"
+  GH_UNREGISTERED=ghcr-cleanup.yml run_lock wait build.yml ghcr-cleanup.yml
+  check "(y8) wait on two workflows, one not registered: exit 0" "$RC" 0
+  GH_UNREGISTERED=ghcr-cleanup.yml GH_BUSY_STATUS=in_progress GH_BUSY_WORKFLOW=build.yml GH_BUSY_POLLS=1 \
+    run_lock wait build.yml ghcr-cleanup.yml
+  check "(y8) ... and the registered one still holds it until its run ends" "$RC $(sleeps)" "0 15"
+  # Fail closed whenever the 404 is not proven to mean "not registered".
+  GH_RUNS_404=ghcr-cleanup.yml run_lock wait ghcr-cleanup.yml
+  check "(y8) wait, runs query 404 for a REGISTERED workflow: exit 1 at once" "$RC $(sleeps)" "1 "
+  check_grep "(y8) ... ::error:: says why" "^::error::.*ghcr-cleanup\.yml.*(HTTP 404|404)"
+  GH_RUNS_404=ghcr-cleanup.yml GH_WORKFLOWS_NOISE=150 run_lock wait ghcr-cleanup.yml
+  check "(y8) ... also when it is on the workflow list's second page" "$RC" 1
+  # (An empty list cannot be complete: the workflow that runs the lock is on it.)
+  for knob in GH_WORKFLOWS_FAIL GH_WORKFLOWS_BAD GH_WORKFLOWS_SHORT GH_WORKFLOWS_EMPTY; do
+    export "${knob}=1"
+    GH_UNREGISTERED=ghcr-cleanup.yml run_lock wait ghcr-cleanup.yml
+    check "(y8) wait, not registered but ${knob}: exit 1 (cannot tell)" "$RC $(sleeps)" "1 "
+    GH_UNREGISTERED=ghcr-cleanup.yml run_lock check ghcr-cleanup.yml
+    check "(y8) check, not registered but ${knob}: exit 1" "$RC" 1
+    unset "$knob"
+  done
 fi
 
 # ---------------------------------------------------------------------------

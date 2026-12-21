@@ -204,6 +204,12 @@ the Actions API reporting a run's status promptly. `build.yml` has no
 `concurrency:` group, because GitHub would cancel older pending builds, and
 `build.yml` builds only the images changed by its push.
 
+GitHub registers `ghcr-cleanup.yml` only once it is on the default branch,
+because it has only schedule and manual triggers. Until then the API answers
+404 when asked for its runs, and no cleanup run can exist. The wait step treats
+that 404 as "no cleanup run" only after the repository's workflow list confirms
+that `ghcr-cleanup.yml` is not on it. Any other error fails the step.
+
 A job that pushes to GHCR needs the same wait step, and its token needs
 `actions: read`. If the job is in a workflow other than `build.yml`, add that
 workflow to `GHCR_CLEANUP_BUSY_WORKFLOWS` in `ghcr-cleanup.yml`.

@@ -16,9 +16,18 @@
 #       (one API call per workflow: the state a running cleanup is in, so a matrix of waiting
 #       jobs stays well inside the token's rate limit); only when that finds none does it make
 #       the full check, which alone can let the push go ahead.
-#   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo).
+#   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo, or a WORKFLOW is not a file
+#   in this checkout's .github/workflows, so a typo cannot pass for "no runs").
 # WORKFLOW is a workflow file name in .github/workflows (e.g. build.yml). Needs GITHUB_REPOSITORY
 # and gh credentials (GH_TOKEN) with actions: read; plus jq.
+#
+# A workflow GitHub has not registered yet has no runs: its runs query answers HTTP 404. That is
+# ghcr-cleanup.yml until it is on the default branch (GitHub registers a workflow that only has
+# schedule and workflow_dispatch triggers from the default branch alone), so every build of a
+# branch that adds it would otherwise fail its wait step. The 404 counts as "none active" only
+# once the repository's complete workflow list (GET .../actions/workflows, which keeps every
+# workflow that ever had a run, deleted files included) proves the workflow is not on it; a 404
+# for a listed workflow, or a list the API cannot give in full, is an error as usual.
 #
 # Protocol. A run is ACTIVE while its status is requested, pending, waiting, queued or
 # in_progress: from before its first step runs until its last job has ended.
@@ -70,8 +79,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -ge 1 ] || die "name at least one workflow file (e.g. build.yml)"
+WORKFLOWS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.github/workflows"
 for wf in "$@"; do
   case "$wf" in ''|*[!A-Za-z0-9_.-]*) die "invalid workflow file name '${wf}'" ;; esac
+  [ -f "${WORKFLOWS_DIR}/${wf}" ] || die "'${wf}' is not a workflow file in ${WORKFLOWS_DIR}"
 done
 REPO=${GITHUB_REPOSITORY:-}
 case "$REPO" in
@@ -85,18 +96,61 @@ for t in gh jq; do command -v "$t" > /dev/null 2>&1 || die "${t} not found on PA
 ERRF=$(mktemp "${TMPDIR:-/tmp}/ghcr-publish-lock.XXXXXX")
 trap 'rm -f "$ERRF"' EXIT
 
+# registered <workflow>: 0 when the repository's workflow list has .github/workflows/<workflow>,
+# 1 when the complete list does not, 2 when the API cannot tell (ERR says why).
+registered() {
+  local p=".github/workflows/$1" page=1 seen=0 total=0 n has out res
+  while [ "$page" -le 10 ]; do
+    if ! out=$(gh api "repos/${REPO}/actions/workflows?per_page=100&page=${page}" 2> "$ERRF"); then
+      ERR="cannot list the workflows of ${REPO}: $(tr '\n' ' ' < "$ERRF" | cut -c1-300)"
+      return 2
+    fi
+    if ! res=$(printf '%s\n' "$out" | jq -er --arg p "$p" '
+        select((.total_count | type) == "number" and (.workflows | type) == "array"
+               and all(.workflows[]; (.path | type) == "string"))
+        | "\(.total_count) \(.workflows | length) \(any(.workflows[]; .path == $p))"' 2> /dev/null); then
+      ERR="unexpected answer listing the workflows of ${REPO}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+      return 2
+    fi
+    read -r total n has <<< "$res"
+    [ "$has" = false ] || return 0
+    if [ "$total" -eq 0 ]; then
+      # Cannot be complete: the workflow that runs this script is registered.
+      ERR="the workflow list of ${REPO} is empty"
+      return 2
+    fi
+    seen=$((seen + n))
+    [ "$seen" -lt "$total" ] || return 1
+    [ "$n" -gt 0 ] || break
+    page=$((page + 1))
+  done
+  ERR="the workflow list of ${REPO} ended after ${seen} of its ${total} workflows"
+  return 2
+}
+
 # runs_in <workflow> <status>...: for each status in turn, count the workflow's runs
 # in it. 0 and FOUND="<workflow>: <n> run(s) <status>" at the first status with runs; 1 when
-# none has any; 2 when the API cannot tell (ERR says why). Any answer without a numeric
-# total_count is "cannot tell", never "none".
-FOUND="" ERR=""
+# none has any (or the workflow is not registered, so it has no runs); 2 when the API cannot
+# tell (ERR says why). Any answer without a numeric total_count is "cannot tell", never "none".
+FOUND="" ERR="" NOTED=" "
 runs_in() {
-  local wf=$1 st out n
+  local wf=$1 st out n rc
   shift
   for st in "$@"; do
     if ! out=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?status=${st}&per_page=1" 2> "$ERRF"); then
       ERR="cannot list ${wf} runs (status ${st}): $(tr '\n' ' ' < "$ERRF" | cut -c1-300)"
-      return 2
+      grep -q 'HTTP 404' "$ERRF" || return 2
+      rc=0
+      registered "$wf" || rc=$?
+      case "$rc" in
+        0) ERR="${ERR} (yet ${wf} is a registered workflow of ${REPO})"; return 2 ;;
+        2) return 2 ;;
+      esac
+      case "$NOTED" in *" ${wf} "*) ;; *)
+        NOTED="${NOTED}${wf} "
+        echo "GHCR publish lock: ${wf} is not registered in ${REPO} yet (not on the default branch), so no run of it can be active." >&2 ;;
+      esac
+      return 1
     fi
     if ! n=$(printf '%s\n' "$out" | jq -er '.total_count | numbers' 2> /dev/null); then
       ERR="unexpected answer listing ${wf} runs (status ${st}): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
