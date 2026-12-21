@@ -77,14 +77,14 @@ check as skipped.
 ## Pinned Changie
 
 Prepare runs a pinned Changie — the `version:` input on the `changie-action` step in
-`release-prepare.yml` (currently `v1.26.0`), not `latest` — so an unchanged workflow always
+`release-prepare.yml` (currently `v1.27.0`), not `latest` — so an unchanged workflow always
 batches the same changelog: a new upstream release cannot break a release run or change the
 rendered `.changes/<version>.md` without a reviewed bump. Bump the pin deliberately on a normal
 PR and eyeball the next batched `.changes/<version>.md`; that review is the reason the pin exists.
 Keep the pin in the exact `vX.Y.Z` form on that single `miniscruff/changie-action` step: the
 weekly check below reads exactly one such value from `release-prepare.yml` and errors out — a red
-scheduled run, not a tracking issue — if it cannot (`1.26.0` without the `v`, `latest`, a tag with a
-pre-release suffix such as `v1.27.0-rc.1`, or a duplicated or removed step).
+scheduled run, not a tracking issue — if it cannot (`1.27.0` without the `v`, `latest`, a tag with a
+pre-release suffix such as `v1.28.0-rc.1`, or a duplicated or removed step).
 
 Dependabot bumps the action's commit SHA but never its `with:` inputs, so the pin would otherwise
 drift silently. The weekly **"Changie pin check"** workflow (`changie-pin-check.yml`, Mondays
