@@ -4,7 +4,7 @@ name: GHCR Cleanup
 # scripts/ghcr-purge.sh lists every version, registry tag and manifest of each allowlisted package;
 # scripts/ghcr-cleanup-select.jq keeps everything reachable from a tag, a digest pinned in the repo,
 # a version younger than min_age_days or the newest superseded build (with every platform child,
-# attestation and referrer), and selects the rest. Any doubt aborts that package.
+# attestation, referrer and subject), and selects the rest. Any doubt aborts that package.
 #
 # REPORT-ONLY unless both: the repository variable GHCR_CLEANUP_APPLY is 'true', AND the run is
 # the weekly schedule or a manual run with `apply` ticked that was started from the default

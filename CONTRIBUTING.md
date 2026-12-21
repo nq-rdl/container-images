@@ -166,18 +166,18 @@ the following reaches it:
 Reachable means the version itself plus everything it leads to. That includes
 every platform child of a multi-arch index, buildx attestation manifests, any
 manifest whose `subject` is kept, and the `subject` of every kept manifest (with
-that subject's own children), repeated until nothing new is reached. If anything is uncertain the package is skipped
-and the run fails. That happens when a tag points outside the version listing, a
-repo pin is missing from the version listing while the registry still serves it
-(or cannot say that it does not), a manifest cannot be fetched, a kept manifest
-references a missing digest, the repo pins cannot be read, or more than 100
-versions would go. A repo pin the registry does not have at all only gets a note
-in the plan. Each package's tags are re-checked just before its versions are
-deleted. After the
-deletions, a post-delete verify lists the package's tags again: every tag the
-plan saw must still exist, and everything that a tag (where it points now), a
-kept tagged version or a repo pin reaches must still resolve. Otherwise the run
-fails and prints the restore commands.
+that subject's own children), repeated until nothing new is reached. If anything
+is uncertain the package is skipped and the run fails. That happens when a tag
+points outside the version listing, a repo pin is missing from the version
+listing while the registry still serves it (or cannot say that it does not), a
+manifest cannot be fetched, a kept manifest references a missing digest (a
+child, or a kept referrer's subject), the repo pins cannot be read, or more than
+100 versions would go. A repo pin the registry does not have at all only gets a
+note in the plan. Each package's tags are re-checked just before its versions
+are deleted. After the deletions, a post-delete verify lists the package's tags
+again: every tag the plan saw must still exist, and everything that a tag (where
+it points now), a kept tagged version or a repo pin reaches must still resolve.
+Otherwise the run fails and prints the restore commands.
 
 ### Cleanup and builds never overlap
 
