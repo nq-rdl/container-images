@@ -182,6 +182,45 @@ test_denies_quoted_options if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl '-k' https://x")
 }
 
+# bash, UBI's /bin/sh, also reads $'...' (ANSI-C, escapes decoded) and $"..." (locale) quoting,
+# even in POSIX mode: the RUN word view removes them as it removes '...' and "...".
+test_denies_options_in_bash_quoting if {
+	every c in [
+		"curl $'-k' https://x",
+		"curl $\"-k\" https://x",
+		"curl -$'k' https://x",
+		"curl --$'insecure' https://x",
+		"curl --$\"insecure\" https://x",
+		"curl --in$'secure' https://x",
+		"curl $'--insecure' https://x",
+		"wget --no-check-$'certificate' https://x",
+		"kubectl apply --insecure-skip-$'tls-verify' -f x.yaml",
+		"curl $'\\x2dk' https://x",
+		"curl $'\\x2Dk' https://x",
+		"curl $'\\055k' https://x",
+		"curl $'\\55k' https://x",
+		"curl $'\\u002dk' https://x",
+		"curl $'\\U0000002d\\x6b' https://x",
+		"curl $'\\'x' -k https://x",
+		"sh -c $'curl -k https://x'",
+		"sh -c \"curl $'-k' https://x\"",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+	every c in [
+		"curl -H $'X-Flag: -k' https://x",
+		"curl -H $'X-Flag:\\t-k' https://x",
+		"curl -o \"$'-k'\" https://x",
+		"curl $'-\\x01k' https://x",
+		"IFS=$'\\n' && curl -fsSL https://x",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _exec(["sh", "-c", "curl $'\\x2dk' https://x"])
+	count(_tag(deny, "[no_signature_bypass]")) == 1 with input as _run("dnf5 --setopt=pkg_$'gpgcheck'=0 install -y foo")
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl $'\\x2dk' https://x")
+}
+
 # A flag ends at any shell delimiter, not only at a space: ; && || | & ( ) > a backtick, a
 # closing quote, or the end of a continued line. kubectl's explicit =false is still allowed.
 test_flag_ends_at_shell_delimiters if {

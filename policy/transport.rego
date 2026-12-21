@@ -21,19 +21,21 @@ import data.helpers
 #
 #   - the text as written (shell form only);
 #   - the command line rebuilt word by word: each word's quotes and backslash escapes removed
-#     (helpers.shell_word), then re-quoted only where it holds a space or other shell
-#     character, with each run of operator characters (; & | ( ) < > backtick) standing alone
-#     between spaces. curl '-k' reads as curl -k, while -H 'X-Flag: -k' stays one quoted
-#     word. An exec-form (JSON) RUN is already a list of words: it is rebuilt the same way, so
+#     as bash, UBI's /bin/sh, removes them (_run_word: '...', "...", \x, and bash's $'...'
+#     with its escapes decoded and $"..."), then re-quoted only where it holds a space or
+#     other shell character, with each run of operator characters (; & | ( ) < > backtick)
+#     standing alone between spaces. curl '-k' reads as curl -k, while -H 'X-Flag: -k' stays
+#     one quoted word. An exec-form (JSON) RUN is already a list of words: it is rebuilt the same way, so
 #     its argument boundaries survive (in ["curl", "-H", "X-Flag: -k", "https://x"] the -k
 #     belongs to the header);
 #   - each word that holds a command line of its own (sh -c "curl '-k' ...", "$(...)"),
 #     rebuilt the same way, one level deep.
 #
 # These are word-level views of a shell command, not a shell: an option-shaped VALUE
-# (curl -d -k) counts as the option, variables are not expanded, and $CURL -k, aliases or a
-# .curlrc are not seen. Heredoc RUN bodies (the parser drops them) and scripts COPY'd into the
-# build are not seen either.
+# (curl -d -k) counts as the option; variables, brace expansion and command output are not
+# expanded (curl -${X}k, curl -{k,s}, curl `echo -k`); $CURL -k, aliases, abbreviated long
+# options (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
+# them) and scripts COPY'd into the build are not seen either.
 
 # [label, key, views, url_text]: key keeps items apart; views, in the order a message prefers
 # them, are what the bypass patterns read; url_text is the one view the http:// URLs are read
@@ -87,24 +89,90 @@ _run_views(instr) := array.concat([_quote_words(instr.Value)], _nested(instr.Val
 _run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
 	not _is_exec(instr)
 	text := concat(" ", instr.Value)
-	words := [helpers.shell_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
+	words := [_run_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
 }
 
 _url_view(instr) := 0 if _is_exec(instr)
 
 _url_view(instr) := 1 if not _is_exec(instr)
 
-# Shell words (a quoted string or a backslash escape stays inside its word) and runs of
-# operator characters. A stray quote that never closes is skipped.
-_shell_tokens(text) := regex.find_n(`(?:[^\s'"\\;&|()<>\x60]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+|[;&|()<>\x60]+`, text, -1)
+# Shell words (a quoted string, bash's $'...' included, or a backslash escape stays inside its
+# word) and runs of operator characters. A stray quote that never closes is skipped.
+_shell_tokens(text) := regex.find_n(`(?:\$'(?:[^'\\]|\\.)*'|[^\s'"\\;&|()<>\x60]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+|[;&|()<>\x60]+`, text, -1)
 
 _is_operator(t) if regex.match(`^[;&|()<>\x60]+$`, t)
 
 _canonical_token(t) := t if _is_operator(t)
 
-_canonical_token(t) := _shell_quote(helpers.shell_word(t)) if not _is_operator(t)
+_canonical_token(t) := _shell_quote(_run_word(t)) if not _is_operator(t)
 
 _canonical(text) := concat(" ", [_canonical_token(t) | some t in _shell_tokens(text)])
+
+# A RUN word with its quoting removed as bash, UBI's /bin/sh, removes it: '...', "..." (where a
+# backslash escapes only $ ` " \ and a newline), a backslash escape, and bash's own $'...'
+# (ANSI-C, escapes decoded) and $"..." (locale) quotes, which it reads even in POSIX mode.
+# BuildKit's lexer for USER and ADD does not know the $ forms, so this is RUN's alone
+# (helpers.shell_word is the BuildKit one). A stray quote or backslash is kept as written.
+_run_word(t) := concat("", [_unquote(p) | some p in regex.find_n(`\$'(?:[^'\\]|\\.)*'|\$?"(?:[^"\\]|\\.)*"|'[^']*'|\\(?s:.)|[^'"\\$]+|\$|['"\\]`, t, -1)])
+
+_unquote(p) := _ansi_c(substring(p, 2, count(p) - 3)) if startswith(p, "$'")
+else := _in_double_quotes(substring(p, 2, count(p) - 3)) if startswith(p, "$\"")
+else := _in_double_quotes(substring(p, 1, count(p) - 2)) if {
+	startswith(p, "\"")
+	count(p) > 1
+} else := substring(p, 1, count(p) - 2) if {
+	startswith(p, "'")
+	count(p) > 1
+} else := substring(p, 1, 1) if {
+	startswith(p, "\\")
+	count(p) == 2
+} else := p
+
+_in_double_quotes(s) := regex.replace(s, "\\\\([$`\"\\\\\n])", "${1}")
+
+# $'...' escapes: \xHH, \uHHHH, \UHHHHHHHH and \NNN (octal) as the ASCII character they name,
+# the C escapes, and \\ \' \" \?. A code above ASCII becomes "?", which no option holds; NUL
+# ends nothing here (bash cuts the string there) and is dropped. Anything else is kept.
+_ansi_c(s) := concat("", [_ansi_c_part(p) | some p in regex.find_n(`\\(?:x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c(?s:.)|(?s:.))|[^\\]+|\\`, s, -1)])
+
+_ansi_c_part(p) := p if not startswith(p, "\\")
+
+_ansi_c_part(p) := _code_char(_hex_value(substring(p, 2, -1))) if regex.match(`^\\[xuU][0-9A-Fa-f]`, p)
+
+_ansi_c_part(p) := _code_char(_octal_value(substring(p, 1, -1))) if regex.match(`^\\[0-7]`, p)
+
+_ansi_c_part(p) := "\u0001" if regex.match(`^\\c`, p)
+
+_ansi_c_part(p) := _c_escapes[substring(p, 1, 1)] if {
+	count(p) == 2
+	_c_escapes[substring(p, 1, 1)]
+}
+
+_ansi_c_part(p) := p if {
+	regex.match(`^\\(?s:[^0-7c])$`, p)
+	not _c_escapes[substring(p, 1, 1)]
+}
+
+_ansi_c_part("\\") := "\\"
+
+_c_escapes := {
+	"a": "\u0007", "b": "\b", "e": "\u001b", "E": "\u001b", "f": "\f", "n": "\n", "r": "\r",
+	"t": "\t", "v": "\u000b", "\\": "\\", "'": "'", "\"": "\"", "?": "?",
+}
+
+# Hex digits as a number, with no hex parser: each digit's place value.
+_hex_value(d) := sum([bits.lsh(indexof("0123456789abcdef", lower(substring(d, k, 1))), 4 * ((count(d) - 1) - k)) | some k in numbers.range(0, count(d) - 1)])
+
+_octal_value(d) := sum([bits.lsh(to_number(substring(d, k, 1)), 3 * ((count(d) - 1) - k)) | some k in numbers.range(0, count(d) - 1)])
+
+_code_char(0) := ""
+
+_code_char(n) := hex.decode(sprintf("%02x", [n])) if {
+	n > 0
+	n < 128
+}
+
+_code_char(n) := "?" if n >= 128
 
 _quote_words(words) := concat(" ", [_shell_quote(w) | some w in words])
 

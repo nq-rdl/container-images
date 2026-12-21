@@ -31,7 +31,8 @@
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
-#     transport-quoted-options;
+#     transport-quoted-options; removing RUN words' quotes with helpers.shell_word (no $'...'
+#     or $"...") instead of _run_word fails transport-bash-quoting;
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
 #   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
 #     transport-add-forms; not expanding its variables (no helpers.expand_word) fails
@@ -367,6 +368,30 @@ FROM ${UBI}
 RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/e https://example.com/e
 RUN curl -fsSL -H "X-Flag: -k" -o '/tmp/-k' https://example.com/f
 RUN sh -c "curl -fsSL -H 'X-Flag: -k' -o /tmp/g https://example.com/g"
+USER 1001
+EOF
+
+# bash (UBI's /bin/sh) also removes $'...' and $"..." quoting, decoding $'...' escapes. (Each
+# RUN gives a different excerpt: conftest reports a repeated message once.)
+run_case transport-bash-quoting policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_tls_bypass]
+RUN curl $'-k' -o /tmp/a https://example.com/a
+# expect: [no_tls_bypass]
+RUN curl --in$"secure" -o /tmp/b https://example.com/b
+# expect: [no_tls_bypass]
+RUN curl -fs$'\x53\x6b' -o /tmp/c https://example.com/c
+# expect: [no_tls_bypass]
+RUN wget --no-check-$'certificate' -O /tmp/d https://example.com/d
+# expect: [no_tls_bypass]
+RUN ["sh", "-c", "curl -s$'k' -o /tmp/e https://example.com/e"]
+USER 1001
+EOF
+
+run_case transport-bash-quoting-values policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+RUN curl -fsSL -H $'X-Flag: -k' -o /tmp/f https://example.com/f
+RUN IFS=$'\n' && curl -fsSL -o "/tmp/$'-k'" https://example.com/g
 USER 1001
 EOF
 
