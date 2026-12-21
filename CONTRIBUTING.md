@@ -70,7 +70,8 @@ So the default must be:
 - a digest that exists in GHCR and is an image index covering every platform `image.yaml`
   declares (`platforms:` as a block list of `  - os/arch` items; no key means `linux/amd64`).
   The checks read `image.yaml` without yq, so it must keep the simple layout they parse: keys at
-  column 0 (plain, or quoted without escapes), values that end on their line, an optional leading
+  column 0 (plain, or quoted without escapes), quoted values and `[ ]` lists closed on their line
+  (block scalars and plain text continued on more-indented lines are fine), an optional leading
   `---`. Any other layout (a flow list, an anchor or tag on a key, an indented or multi-document
   file, a multi-line quoted value, ...) fails the checks rather than defaulting.
 

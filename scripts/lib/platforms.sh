@@ -49,16 +49,24 @@
 #           nothing but a comment after the colon, and is followed by a block sequence of `- item`
 #           lines at one indentation: each item a plain or quoted [A-Za-z][A-Za-z0-9._/-]* scalar
 #           (a plain one not a YAML bool or null word), comments stripped;
-#         * every other value, at any depth, ends on its line or is a block scalar (| or >): a
-#           plain scalar, a quoted scalar or a [ ] list of plain or quoted items closed on the
-#           same line, or an alias, each optionally after an anchor or tag; no { } mapping and no
-#           ? or : entry.
+#         * no line opens a quoted scalar or a flow collection that it does not close. Every
+#           top-level value, and every indented line outside the platforms list (a nested key or
+#           `- ` entry, a continuation line of a multi-line plain scalar, a line of block-scalar
+#           text), is read from its first non-blank character: optional `- ` entries, anchors,
+#           tags and plain or quoted `key:` prefixes, then nothing, a comment, a plain scalar, a
+#           quoted scalar or a [ ] list of plain or quoted items closed on that line, an alias,
+#           or a block scalar header (| or >); no { } mapping, no ? or : entry, no value starting
+#           with another YAML indicator. A multi-line plain scalar and block-scalar text
+#           therefore pass line by line (both end at column 0, so neither can hide a top-level
+#           key), and a text line that looks like it opens a quote, [ or { is refused like any
+#           other.
 #       Status 1 when the file does not exist ("not found") or, with the line, for anything else:
 #         * "uses an unsupported image.yaml layout (line N: ...): <why>": an anchor, tag, alias,
 #           flow collection, `?` or `-` entry, directive, escaped key or other non-key at column
 #           0, a `---` that is not the first content line or has content after it, content after
-#           `...`, an indented first line, a value that continues on the next line, or a CR, NEL,
-#           LS or PS inside a line (YAML breaks the line there, awk does not);
+#           `...`, an indented first line, a line that opens a quoted scalar or [ ] list it does
+#           not close, a { } mapping, a ? or : entry, a value starting with another indicator,
+#           or a CR, NEL, LS or PS inside a line (YAML breaks the line there, awk does not);
 #         * "has a 'platforms:' key but none parsed (only block-sequence supported): ..." (a value
 #           on the key line: flow sequence, anchor, alias, tag, block scalar, scalar, null; or no
 #           items), "has more than one top-level 'platforms:' key ...", "has a 'platforms:' item
@@ -128,8 +136,9 @@ declared_platforms() {
   # each line must fit the layout in the header above, so a construct YAML reads differently (an
   # anchor on the key, a key inside a multi-line quoted value, ...) is refused, not skipped.
   # A column-0 line can only be read wrongly from inside something an earlier line left open (a
-  # quoted scalar or flow collection: block scalars and plain scalars end at column 0), so every
-  # value must end on its line (simple()) and the column-0 lines must be keys.
+  # quoted scalar or flow collection: block scalars and plain scalars end at column 0), so no line
+  # may open one it does not close (simple(), run on each top-level value and on every indented
+  # line) and the column-0 lines must be keys.
   out=$(LC_ALL=C awk -v sq="'" '
     function bad(msg) { err = msg; exit }
     function layout(why,   shown) {
