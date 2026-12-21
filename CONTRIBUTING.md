@@ -255,8 +255,10 @@ renamed over it, so the artifact of a run that was cancelled or timed out is
 never half-written and still has them for every package it finished.
 A package cut off part-way has no `applied`: restore from its `delete` list,
 where ids that were never deleted just fail to restore. If the post-delete
-verify fails, the job log prints the restore commands for that package. To
-restore one version:
+verify fails, the job log prints the restore commands for that package, and
+the run deletes nothing more: every package after it is recorded with
+`not_applied` (nothing of it was deleted) and the run fails. To restore one
+version:
 
 ```bash
 gh api -X POST /orgs/nq-rdl/packages/container/<package>/versions/<id>/restore

@@ -54,8 +54,8 @@
 # receives the per-package table.
 #
 # Exit: 0 every package planned (and applied) cleanly, or a build was running when the run
-# started; 1 a package aborted, a DELETE failed, or post-apply verify failed; 2 usage or setup
-# error.
+# started; 1 a package aborted, a DELETE failed, or post-apply verify failed (the packages after
+# a failed verify are not applied: `not_applied` in the plan); 2 usage or setup error.
 # Tests: tests/test-ghcr-cleanup.sh (`pixi run test-ghcr-cleanup`).
 set -euo pipefail
 
@@ -368,6 +368,14 @@ verify() {
   return "$bad"
 }
 
+# not_applied <pkg> <reason>: record that an ok plan with deletions was not applied (the run
+# stopped before it); nothing of it was deleted.
+not_applied() {
+  echo "  NOT APPLIED $1: $2"
+  jq --arg r "$2" '.not_applied = $r' "$WORK/$1/plan.json" > "$WORK/$1/p.json"
+  mv "$WORK/$1/p.json" "$WORK/$1/plan.json"
+}
+
 # mark_abort <pkg> <reason>: turn an ok plan into an abort before any DELETE.
 mark_abort() {
   echo "ABORT $1: $2 (nothing deleted; the next run re-plans)"
@@ -412,6 +420,8 @@ apply_package() {
     else
       verify_status=failed
       RC=1
+      # Something this run deleted may be needed after all: delete nothing more, anywhere.
+      STOP="post-delete verify failed for ${pkg}"
       echo "  Restore what was deleted from ${pkg} (possible for 30 days):"
       jq -r --arg org "$ORG" --arg pkg "$pkg" \
         '"    gh api -X POST /orgs/\($org)/packages/container/\($pkg)/versions/\(.)/restore"' "$d/deleted.ndjson"
@@ -427,15 +437,22 @@ if [ "$APPLY" = 1 ]; then
   echo ""
   # Planning aborts (RC=1) still fail the run.
   if busy; then busy_exit "Nothing deleted (the plan above was not applied); the next run retries." "$RC"; fi
+  # STOP, once set (a failed post-delete verify), leaves every later package unapplied.
+  STOP=""
   for pkg in "${TARGETS[@]}"; do
     [ "$(jq -r '.status == "ok" and (.delete | length) > 0' "$WORK/$pkg/plan.json")" = true ] || continue
     echo "== apply ${pkg}"
+    if [ -n "$STOP" ]; then
+      not_applied "$pkg" "not applied: ${STOP}; nothing deleted, the next run re-plans"
+      continue
+    fi
     apply_package "$pkg"
     # Per package, so a run cancelled or timed out mid-apply still leaves (and the workflow still
     # uploads) the ids of every package it finished. A package cut off mid-way has no `applied`:
     # its `delete` list is then the superset to restore from.
     write_plan
   done
+  write_plan
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -449,8 +466,9 @@ for pkg in "${TARGETS[@]}"; do
          + ([ (if (.applied.failed | length) > 0 then "\(.applied.failed | length) failed" else empty end),
               (if (.applied.skipped | length) > 0 then "\(.applied.skipped | length) skipped" else empty end) ]
             | if length > 0 then " (\(join(", ")))" else "" end)
+       elif .not_applied then "0 (not applied)"
        else "-" end)
-    + " | \(.reason // (if .applied then "verify \(.applied.verify)" else "" end) | gsub("[|]"; "/")) |"' \
+    + " | \(.reason // .not_applied // (if .applied then "verify \(.applied.verify)" else "" end) | gsub("[|]"; "/")) |"' \
     "$WORK/$pkg/plan.json")")
 done
 echo ""

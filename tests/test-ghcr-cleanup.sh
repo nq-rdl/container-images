@@ -52,6 +52,8 @@
 # pinned digests, so a tag moved after the pre-delete check to a new index that reuses deleted
 # child 109, a tag removed after that check, or a tag listing that failed all passed the verify
 # (exit 0): 12 checks failed. Verify now lists and resolves the tags again.
+# (l6) was added red: after multi-ubi9 failed its verify, single and single-ubi9 were still
+# applied (302 and 202 deleted); 6 checks failed.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -621,6 +623,31 @@ for vc in "112:the repo-pinned root" "113:the child of the repo-pinned root"; do
   check_grep "(l2) ${v}: the missing digest is named" "VERIFY FAILED multi-ubi9: $(D "$v")"
   check_grep "(l2) ${v}: restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
 done
+
+# ---------------------------------------------------------------------------
+# (l6) A package that fails its post-apply verify stops the run: the plan is saved, the
+#      packages after it are not applied (recorded as such), the summary is still written,
+#      and the run exits 1.
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (l6) a verify failure stops the packages after it ==="
+rm -f "$STATE/summary.md"
+GITHUB_STEP_SUMMARY="$STATE/summary.md" GH_SNAPSHOT_PLAN="$PLAN" CRANE_VERIFY_FAIL="$(D 103)" \
+  run_purge --apply --package multi-ubi9 --package single --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(l6) exit 1" "$RC" 1
+check "(l6) multi-ubi9: 7 deleted, verify failed" \
+  "$(plan_field multi-ubi9 '"\(.applied.deleted | length) \(.applied.verify)"')" "7 failed"
+check "(l6) nothing deleted from the packages after it" "$(deleted_ids single)|$(deleted_ids single-ubi9)" "|"
+for p in single single-ubi9; do
+  check "(l6) ${p}: no applied, not_applied names multi-ubi9's verify failure" \
+    "$(plan_field "$p" '[(.applied == null), (.not_applied // "" | test("verify failed.*multi-ubi9"))] | map(tostring) | join(" ")')" \
+    "true true"
+  if grep -qE "^\| ${p} \| ok \|.*\| 0 \(not applied\) \| .*verify failed.*multi-ubi9" "$STATE/summary.md" 2>/dev/null; then
+    pass_case "(l6) ${p}: summary row says not applied and why"
+  else fail_case "(l6) ${p}: summary row says not applied and why ($(grep "^| ${p} " "$STATE/summary.md" 2>/dev/null))"; fi
+done
+check_grep "(l6) restore command printed for multi-ubi9" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+check_grep "(l6) the log says why the rest was not applied" "NOT APPLIED single-ubi9: .*verify failed.*multi-ubi9"
 
 # ---------------------------------------------------------------------------
 # (l3) Post-apply verify checks the tags as they are NOW, not as they were planned: a tag that
