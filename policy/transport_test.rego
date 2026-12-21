@@ -611,8 +611,31 @@ test_allows_add_with_checksum_or_local_source if {
 
 _add(flags, value) := [_ubi_from, {"Cmd": "add", "Flags": flags, "Value": value}]
 
+# BuildKit runs an exec-form (JSON) ADD source through the same shell-word lexer as a shell-form
+# one: quotes come off, escapes apply and variables expand, so each of these is fetched as a URL
+# (checked on BuildKit: the quoted, escaped and quoted-${U} forms fail with a connection error,
+# a local path with "not found").
+_exec_add(flags, value) := [_ubi_from, {"Cmd": "add", "JSON": true, "Flags": flags, "Value": value}]
+
+test_remote_add_reads_exec_form_sources_as_shell_words if {
+	every fixture in [
+		_exec_add([], ["\"https://example.com/a.tgz\"", "/tmp/"]),
+		_exec_add([], ["'https://example.com/a.tgz'", "/tmp/"]),
+		_exec_add([], ["h\\ttps://example.com/a.tgz", "/tmp/"]),
+		_exec_add([], ["'git@github.com:org/repo.git'", "/src/"]),
+		[_ubi_from, _argi("U=https://example.com/a.tgz"), {"Cmd": "add", "JSON": true, "Flags": [], "Value": ["\"${U}\"", "/tmp/"]}],
+		[_ubi_from, {"Cmd": "onbuild", "SubCmd": "ADD", "JSON": true, "Flags": [], "Value": ["'https://example.com/a.tgz'", "/tmp/"]}],
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD https://example.com/a.tgz has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as _exec_add([], ["'https://example.com/a.tgz'", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _exec_add(["--checksum=sha256:abc"], ["'https://example.com/a.tgz'", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _exec_add([], ["'files/a b.tgz'", "/tmp/"])
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _exec_add(["--checksum=sha256:abc"], ["\"http://example.com/a.tgz\"", "/tmp/"])
+}
+
 # A shell-form ADD source is a shell word: BuildKit removes its quotes and escapes before it
-# decides whether the source is a URL. An exec-form (JSON) source is taken as written.
+# decides whether the source is a URL.
 test_remote_add_reads_the_source_as_buildkit_does if {
 	every src in [
 		"\"https://example.com/a.tgz\"",

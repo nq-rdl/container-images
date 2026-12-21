@@ -38,7 +38,8 @@
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
 #     ending a flag without "$" fails transport-flag-end-expansions;
 #   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
-#     transport-add-forms; not expanding its variables (no helpers.expand_word) fails
+#     transport-add-forms, and taking an exec-form source as written fails
+#     transport-add-exec-quoting; not expanding its variables (no helpers.expand_word) fails
 #     transport-add-variables-local;
 #   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone, or taking any
 #     word after the key as a value (2>/dev/null, a grep path), fails
@@ -482,7 +483,7 @@ ARG A1=http://localhost\:80@example.com/g
 USER 1001
 EOF
 
-# BuildKit removes a shell-form ADD source's quotes; an exec-form source has none to remove.
+# BuildKit removes a shell-form ADD source's quotes before it tests for a URL.
 run_case transport-add-forms policy-fixture <<EOF
 FROM ${UBI}
 # expect: [no_remote_add]
@@ -493,6 +494,28 @@ ADD ["https://example.com/b.tgz", "/tmp/"]
 ADD 'git@github.com:example/c.git' /tmp/c
 ADD --checksum=sha256:${SUM} "https://example.com/d.tgz" /tmp/
 ADD --checksum=sha256:${SUM} ["https://example.com/e.tgz", "/tmp/"]
+USER 1001
+EOF
+
+# BuildKit reads an exec-form (JSON) ADD source as a shell word too: quotes come off, escapes
+# apply and variables expand, so each of these is fetched as a URL.
+run_case transport-add-exec-quoting policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_remote_add]
+ADD ["\"https://example.com/a.tgz\"", "/tmp/"]
+# expect: [no_remote_add]
+ADD ["'https://example.com/b.tgz'", "/tmp/"]
+# expect: [no_remote_add]
+ADD ["h\\ttps://example.com/c.tgz", "/tmp/"]
+# expect: [no_remote_add]
+ADD ["'git@github.com:example/d.git'", "/src/"]
+ARG U=https://example.com/e.tgz
+# expect: [no_remote_add]
+ADD ["\"${U}\"", "/tmp/"]
+# expect: [no_remote_add]
+ONBUILD ADD ["'https://example.com/f.tgz'", "/tmp/"]
+# expect: [no_plaintext_http]
+ADD --checksum=sha256:0000000000000000000000000000000000000000000000000000000000000000 ["\"http://example.com/g.tgz\"", "/tmp/"]
 USER 1001
 EOF
 
@@ -518,6 +541,7 @@ FROM ${UBI}
 ARG SRC=files/c.tgz ARCHIVE_URL=https://example.com/a.tgz
 ADD \${SRC} /tmp/
 ADD "\${SRC}" /tmp/d.tgz
+ADD ["\${SRC}", "/tmp/e.tgz"]
 ADD files/app-\${UNSET_VERSION}.tgz /tmp/
 ADD --checksum=sha256:${SUM} \${ARCHIVE_URL} /tmp/
 USER 1001
