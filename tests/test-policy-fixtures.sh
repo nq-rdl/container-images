@@ -306,9 +306,15 @@ FROM ${UBI}
 RUN ["curl", "-fsSL", "-H", "Accept: a;q=1", "-k", "-o", "/tmp/a", "https://example.com/a"]
 # expect: [no_tls_bypass]
 RUN ["/bin/sh", "-c", "curl -k -o /tmp/b https://example.com/b"]
-RUN ["curl", "-fsSL", "-H", "X-Flag: -k", "-o", "/tmp/c", "https://example.com/c"]
 # expect: [no_tls_bypass]
 ONBUILD RUN ["curl", "-H", "Accept: a;q=1", "-k", "https://example.com/d"]
+USER 1001
+EOF
+
+run_case transport-exec-form-near-misses policy-fixture <<EOF
+FROM ${UBI}
+RUN ["curl", "-fsSL", "-H", "X-Flag: -k", "-o", "/tmp/c", "https://example.com/c"]
+RUN ["curl", "-fsSL", "-d", "a;b -k", "-o", "/tmp/e", "https://example.com/e"]
 USER 1001
 EOF
 
@@ -323,8 +329,14 @@ RUN curl "--insecure" -o /tmp/b https://example.com/b
 RUN curl -fsSL"k" -o /tmp/c https://example.com/c
 # expect: [no_tls_bypass]
 RUN sh -c "curl -fsS '-k' -o /tmp/d https://example.com/d"
+USER 1001
+EOF
+
+run_case transport-quoted-option-values policy-fixture <<EOF
+FROM ${UBI}
 RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/e https://example.com/e
 RUN curl -fsSL -H "X-Flag: -k" -o '/tmp/-k' https://example.com/f
+RUN sh -c "curl -fsSL -H 'X-Flag: -k' -o /tmp/g https://example.com/g"
 USER 1001
 EOF
 
@@ -342,7 +354,13 @@ RUN curl -fsSL -o /tmp/c https://example.com/c \\
     --doh-insecure
 # expect: [no_tls_bypass]
 ENV CURL_FLAGS="--insecure"
+USER 1001
+EOF
+
+run_case transport-delimiters-off-values policy-fixture <<EOF
+FROM ${UBI}
 RUN kubectl apply -f /tmp/y.yaml --insecure-skip-tls-verify=false; true
+RUN sh -c 'helm repo add x https://example.com/charts --insecure-skip-tls-verify=false'
 USER 1001
 EOF
 
@@ -437,7 +455,13 @@ FROM ${UBI}
 RUN dnf5 --setopt=pkg_gpgcheck=0 install -y tar && dnf5 clean all
 # expect: [no_signature_bypass]
 RUN echo pkg_gpgcheck=False >> /etc/dnf/dnf.conf
+USER 1001
+EOF
+
+run_case signature-pkg-gpgcheck-exempt policy-fixture <<EOF
+FROM ${UBI}
 RUN printf '[r]\\nrepo_gpgcheck=0\\nlocalpkg_gpgcheck=0\\npkg_gpgcheck=1\\n' > /etc/yum.repos.d/r.repo
+RUN dnf5 --setopt=pkg_gpgcheck=1 --setopt=localpkg_gpgcheck=0 install -y tar && dnf5 clean all
 USER 1001
 EOF
 
