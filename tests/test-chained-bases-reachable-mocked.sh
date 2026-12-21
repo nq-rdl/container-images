@@ -10,8 +10,10 @@
 #   * Stub crane: fixture-driven. `crane manifest <ref>` appends <ref> to calls.log, then replays
 #     <key>.out to stdout, <key>.err to stderr and exits with <key>.rc, where <key> is <ref> with
 #     '/', ':' and '@' replaced by '_' (written by the stub() helper below). A ref with no fixture
-#     exits 99 with "stub crane: no fixture for <ref>", so an unexpected registry call fails its
-#     case loudly instead of being answered. Any other subcommand exits 98.
+#     exits 99 with "stub crane: no fixture for <ref>"; any other subcommand exits 98. Both are
+#     also appended to misses.log, and run_guard fails the case when that log is not empty: the
+#     guard turns a crane failure into a FAIL line, so a negative case would otherwise pass on a
+#     missing or typo'd fixture. Only the self-check (q) expects a miss (EXPECT_MISS=1).
 #   * Curated PATH: the guard sees only stubbin/ (crane), jqbin/ (jq) and toolbin/ (bash, grep,
 #     sed, awk, tail, dirname, mktemp, rm, cat, tr). Those tools are resolved from /usr/bin:/bin
 #     first, so a wrapper earlier on the caller's PATH is not picked up, and a real crane (from
@@ -39,6 +41,12 @@
 # library turned any jq failure into "is not a non-empty image index". (r8) a malformed index entry
 # is blamed on the index; it FAILED while every malformed platform was reported as image.yaml's.
 #
+# Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
+# a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
+# Renaming the (d) table's tag fixture, the (e) table's digest fixture or (n2)'s b-fail digest
+# fixture in a temporary copy of this harness left it green (78 passed); each now fails both the
+# misses.log check in run_guard and the case's verbatim-error (`contains`) assertion.
+#
 # The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
 # temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
 #
@@ -58,7 +66,7 @@ SANDBOX=$(mktemp -d)
 trap 'rm -rf "$SANDBOX"' EXIT
 
 REPO="$SANDBOX/repo"          # fake repo root: cwd of the guard; holds only images/
-STUB="$SANDBOX/stub"          # fixtures + calls.log for the stub crane
+STUB="$SANDBOX/stub"          # fixtures, calls.log and misses.log for the stub crane
 STUBBIN="$SANDBOX/stubbin"    # stub crane
 JQBIN="$SANDBOX/jqbin"        # jq
 TOOLBIN="$SANDBOX/toolbin"    # everything else the guard (and the stub) runs
@@ -73,10 +81,16 @@ ln -s "$JQ" "$JQBIN/jq"
 cat > "$STUBBIN/crane" <<'STUBEOF'
 #!/usr/bin/env bash
 # Stub crane (tests/test-chained-bases-reachable-mocked.sh): replays per-ref fixtures.
-[ "${1:-}" = manifest ] && [ "$#" -eq 2 ] || { echo "stub crane: unsupported call: crane $*" >&2; exit 98; }
+if [ "${1:-}" != manifest ] || [ "$#" -ne 2 ]; then
+  printf 'unsupported call: crane %s\n' "$*" >> "$CRANE_STUB_DIR/misses.log"
+  echo "stub crane: unsupported call: crane $*" >&2; exit 98
+fi
 printf '%s\n' "$2" >> "$CRANE_STUB_DIR/calls.log"
 key=$(printf '%s' "$2" | tr '/:@' '___')
-[ -f "$CRANE_STUB_DIR/$key.rc" ] || { echo "stub crane: no fixture for $2" >&2; exit 99; }
+if [ ! -f "$CRANE_STUB_DIR/$key.rc" ]; then
+  printf 'no fixture for %s\n' "$2" >> "$CRANE_STUB_DIR/misses.log"
+  echo "stub crane: no fixture for $2" >&2; exit 99
+fi
 cat "$CRANE_STUB_DIR/$key.out"
 cat "$CRANE_STUB_DIR/$key.err" >&2
 exit "$(cat "$CRANE_STUB_DIR/$key.rc")"
@@ -101,11 +115,12 @@ FAIL_COUNT=0
 pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
 fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 
-# reset_case: empty images/ tree, no fixtures, empty calls.log.
+# reset_case: empty images/ tree, no fixtures, empty calls.log and misses.log.
 reset_case() {
   rm -rf "$REPO/images" "$STUB"
   mkdir -p "$REPO/images" "$STUB"
   : > "$STUB/calls.log"
+  : > "$STUB/misses.log"
 }
 
 # stub <ref> <rc> [<stdout>] [<stderr>]: fixture for `crane manifest <ref>`.
@@ -171,12 +186,21 @@ ok_parent() {
 
 # run_guard [strict]: run the real guard from the fake repo root (or $RUN_DIR) on $RUN_PATH
 # (default: stub crane + jq + coreutils). CHAINED_BASES_STRICT is set only when asked for.
-# Captures combined output in $OUTPUT and the exit code in $RC.
+# Captures combined output in $OUTPUT, the exit code in $RC and the stub crane's misses (calls it
+# had no fixture for, one per line) in $MISSES. A miss fails the case unless EXPECT_MISS is set:
+# the guard reports any crane failure as a FAIL, so a typo'd fixture would otherwise look like the
+# registry error a negative case expects.
 run_guard() {
   local strict="${1:-}" rc=0
+  : > "$STUB/misses.log"
   OUTPUT=$(cd "${RUN_DIR:-$REPO}" && env -u CHAINED_BASES_STRICT ${strict:+CHAINED_BASES_STRICT=1} \
              PATH="${RUN_PATH:-$DEFAULT_PATH}" CRANE_STUB_DIR="$STUB" "$BASH" "$GUARD" </dev/null 2>&1) || rc=$?
   RC=$rc
+  MISSES=$(cat "$STUB/misses.log")
+  if [ -n "$MISSES" ] && [ -z "${EXPECT_MISS:-}" ]; then
+    fail_case "harness: unexpected stub crane call(s): $(printf '%s' "$MISSES" | tr '\n' '|') (a missing or typo'd stub() fixture; the assertions that follow are not trustworthy)"
+    show_output
+  fi
 }
 
 # show_output: the guard's output, indented, with '::' broken so a captured ::warning:: line does
@@ -204,6 +228,16 @@ refute() {
     fail_case "$1: output unexpectedly matches /$2/"; show_output
   else
     pass_case "$1"
+  fi
+}
+
+# contains <label> <string>: the last run_guard output contains <string> verbatim (a fixed string:
+# registry error text is full of regex metacharacters).
+contains() {
+  if grep -qF -- "$2" <<<"$OUTPUT"; then
+    pass_case "$1"
+  else
+    fail_case "$1: output lacks [$2]"; show_output
   fi
 }
 
@@ -254,6 +288,8 @@ stub "$R@$PH" 1 "" "$ABSENT_DIGEST"
 run_guard
 expect "(c) unreachable digest: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: pinned digest $PH unreachable in $R" \
   "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+contains "(c) unreachable digest: crane's MANIFEST_UNKNOWN relayed" \
+  "FAIL: images/child/Containerfile: pinned digest $PH unreachable in $R (placeholder/stale): $ABSENT_DIGEST"
 run_guard strict
 expect "(c) unreachable digest under strict: still FAIL, exit 1" 1 "^FAIL: .*pinned digest $PH unreachable"
 
@@ -265,6 +301,7 @@ while IFS='|' read -r label err; do
   stub "$R:1.0" 1 "" "$err"
   run_guard
   expect "$label: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: querying $R:1.0 failed: "
+  contains "$label: crane's own error relayed" "FAIL: images/child/Containerfile: querying $R:1.0 failed: $err"
   not_called "$label: pinned digest not probed" "$R@$DG"
 done <<TABLE
 (d1) DENIED|Error: fetching manifest $R:1.0: GET https://ghcr.io/token?scope=repository%3Anq-rdl%2Fparent-ubi9%3Apull&service=ghcr.io: DENIED: requested access to the resource is denied
@@ -285,6 +322,8 @@ while IFS='|' read -r label err; do
   stub "$R@$DG" 1 "" "Error: fetching manifest $R@$DG: $err"
   run_guard
   expect "$label: FAIL, exit 1" 1 "^FAIL: images/child/Containerfile: pinned digest $DG unreachable"
+  contains "$label: crane's own error relayed" \
+    "FAIL: images/child/Containerfile: pinned digest $DG unreachable in $R (placeholder/stale): Error: fetching manifest $R@$DG: $err"
 done <<TABLE
 (e1) digest probe DENIED|DENIED: requested access to the resource is denied
 (e2) digest probe connection reset|read tcp 10.0.0.2:41234->140.82.112.33:443: read: connection reset by peer
@@ -420,6 +459,8 @@ stub "$R3@$DG2" 1 "" "Error: fetching manifest $R3@$DG2: MANIFEST_UNKNOWN: manif
 run_guard
 expect "(n2) one PASS + one SKIP + one FAIL: exit 1" 1 "^PASS: images/a-pass/" "^FAIL: images/b-fail/" \
   "^1 chained base\(s\) FAILED reachability/platform check \(1 passed, 1 skipped\)"
+contains "(n2) b-fail fails on its unreachable digest" \
+  "FAIL: images/b-fail/Containerfile: pinned digest $DG2 unreachable in $R3 (placeholder/stale): Error: fetching manifest $R3@$DG2: MANIFEST_UNKNOWN: manifest unknown"
 
 echo ""
 echo "=== (o) no chained images -> exit 0, nothing asserted, no registry call ==="
@@ -440,11 +481,17 @@ RUN_DIR="$SANDBOX/not-a-repo" run_guard
 expect "(p) cwd without images/: exit 1" 1 "^ERROR: run from the repo root"
 
 echo ""
-echo "=== (q) harness self-check: a crane call with no fixture fails loudly ==="
+echo "=== (q) harness self-check: a crane call with no fixture fails loudly and is recorded ==="
+# The only case that expects a miss. Every other run_guard fails its case on one (see run_guard).
 reset_case
 make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
-run_guard
+EXPECT_MISS=1 run_guard
 expect "(q) unexpected crane call: FAIL, exit 1" 1 "^FAIL: .*stub crane: no fixture for $R:1.0"
+if [ "$MISSES" = "no fixture for $R:1.0" ]; then
+  pass_case "(q) the miss is recorded for run_guard to catch"
+else
+  fail_case "(q) the miss is recorded for run_guard to catch: misses.log is [$MISSES], want [no fixture for $R:1.0]"
+fi
 
 echo ""
 echo "=== (r) platform variants and attestation entries (scripts/lib/platforms.sh) ==="
