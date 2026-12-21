@@ -29,6 +29,8 @@
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
+#   - cutting a URL at a quote or backslash (as the URL pattern did before it read dequoted
+#     words) fails transport-loopback-quoting;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
 #     transport-quoted-options; removing RUN words' quotes with helpers.shell_word (no $'...'
@@ -451,6 +453,29 @@ EOF
 run_case transport-loopback-hosts policy-fixture <<EOF
 FROM ${UBI}
 RUN curl -fsS http://user@localhost/c http://[::1]:8080/d "http://127.0.0.1:9000" || true
+RUN sh -c "curl -fsS 'http://localhost:8080/health'"
+ENV PROBE_URL="http://localhost:8080/"
+USER 1001
+EOF
+
+# The URL is read as the tool gets it, quotes and escapes removed (also inside sh -c, and in
+# ENV and ARG values), so a quote or backslash cannot cut it short at a loopback name.
+run_case transport-loopback-quoting policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_plaintext_http]
+RUN curl -fsS "http://localhost\@example.com/a" || true
+# expect: [no_plaintext_http]
+RUN sh -c 'curl -fsS http://localhost\@example.com/b || true'
+# expect: [no_plaintext_http]
+RUN bash -c "curl -fsS 'http://localhost'@example.com/c || true"
+# expect: [no_plaintext_http]
+RUN ["sh", "-c", "curl -fsS http://localhost\\@example.com/d || true"]
+# expect: [no_plaintext_http]
+ENV E1=http://localhost\@example.com/e
+# expect: [no_plaintext_http]
+ENV E2="http://localhost"@example.com/f
+# expect: [no_plaintext_http]
+ARG A1=http://localhost\:80@example.com/g
 USER 1001
 EOF
 

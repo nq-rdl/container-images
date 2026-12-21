@@ -37,10 +37,11 @@ import data.helpers
 # options (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
 # them) and scripts COPY'd into the build are not seen either.
 
-# [label, key, views, url_text]: key keeps items apart; views, in the order a message prefers
-# them, are what the bypass patterns read; url_text is the one view the http:// URLs are read
-# from (the rebuilt command line, so a URL is cut at the same word boundary the shell uses).
-_fetch_items contains [label, [instr, 0], _run_views(instr), _run_views(instr)[_url_view(instr)]] if {
+# [label, key, views, url_words]: key keeps items apart; views, in the order a message prefers
+# them, are what the bypass patterns read; url_words are the words the http:// URLs are read
+# from, each as the tool receives it (quotes and escapes removed), so a quote or backslash
+# cannot cut a URL short of its real host.
+_fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_words(instr)] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "run"
 }
@@ -48,7 +49,7 @@ _fetch_items contains [label, [instr, 0], _run_views(instr), _run_views(instr)[_
 # ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form). An ENV
 # value or ARG default is a shell word to BuildKit, so it is read with its quotes removed
 # (ENV CURL_FLAGS="--insecure" holds --insecure) and, for the excerpt's sake second, as written.
-_fetch_items contains [label, [instr, j], [sprintf("%s=%s", [name, helpers.shell_word(value)]), text], text] if {
+_fetch_items contains [label, [instr, j], [sprintf("%s=%s", [name, helpers.shell_word(value)]), text], [sprintf("%s=%s", [name, helpers.shell_word(value)])]] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
@@ -57,13 +58,13 @@ _fetch_items contains [label, [instr, j], [sprintf("%s=%s", [name, helpers.shell
 	text := sprintf("%s=%s", [name, value])
 }
 
-_fetch_items contains [label, [instr, v], [helpers.shell_word(v), v], v] if {
+_fetch_items contains [label, [instr, v], [helpers.shell_word(v), v], [helpers.shell_word(v)]] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
 }
 
-_fetch_items contains [label, [instr, src], [src], src] if {
+_fetch_items contains [label, [instr, src], [src], [src]] if {
 	some [label, instr, _, src] in _add_sources
 }
 
@@ -92,9 +93,19 @@ _run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
 	words := [_run_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
 }
 
-_url_view(instr) := 0 if _is_exec(instr)
+_run_url_words(instr) := _url_words(instr.Value) if _is_exec(instr)
 
-_url_view(instr) := 1 if not _is_exec(instr)
+_run_url_words(instr) := _url_words([_run_word(t) | some t in _shell_tokens(concat(" ", instr.Value)); not _is_operator(t)]) if not _is_exec(instr)
+
+# Each word as the command receives it, or, for a word that holds a command line of its own
+# (sh -c "...", "$(...)"), the words of that line, dequoted the same way, one level deep. A
+# deeper line stays one word: a quote or backslash left in it stays in the URL, which then
+# fails the loopback test below (fail-closed).
+_url_words(words) := [leaf | some w in words; some leaf in _word_leaves(w)]
+
+_word_leaves(w) := [_run_word(t) | some t in _shell_tokens(w); not _is_operator(t)] if regex.match(`[\s;&|\x60]`, w)
+
+_word_leaves(w) := [w] if not regex.match(`[\s;&|\x60]`, w)
 
 # Shell words (a quoted string, bash's $'...' included, or a backslash escape stays inside its
 # word) and runs of operator characters. A stray quote that never closes is skipped.
@@ -306,36 +317,31 @@ deny contains msg if {
 	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, excerpt, name])
 }
 
-# Plaintext http:// URLs. Exempt: loopback hosts (localhost, 127.x.x.x, 0.0.0.0, [::1]), and
-# the values of *_proxy variables (an
-# HTTP proxy URL is http:// by design; the traffic tunnelled through it is still TLS). Only
-# the proxy value is exempt: an ENV or ARG pair named *_proxy is skipped whole, and in other
-# text each NAME_proxy=value assignment (bare, quoted, after `export` or `env`) is cut out
-# before the URLs are read, so `http_proxy=http://p:3128 curl http://x` still reports http://x.
+# Plaintext http:// URLs, read from the dequoted words above up to whitespace. Exempt: loopback
+# hosts (localhost, 127.x.x.x, 0.0.0.0, [::1]), and the values of *_proxy variables (an HTTP
+# proxy URL is http:// by design; the traffic tunnelled through it is still TLS). Only the proxy
+# value is exempt: each NAME_proxy=value assignment (an ENV or ARG pair, or a word in a RUN,
+# bare or after `export` or `env`) is cut out before the URLs are read, so
+# `http_proxy=http://p:3128 curl http://x` still reports http://x.
 # The exemption is by host: optional userinfo up to an @ (http://user@localhost/ connects to
-# localhost), the loopback host, an optional :port of digits, then the end of the authority
-# (/ ? # or the end of the URL, which the URL pattern below cuts at whitespace or a quote).
-# http://localhost:80@example.com/ connects to example.com, and 127.0.0.1.evil.example.com and
-# localhost.evil.example.com are ordinary hosts: none of them is exempt.
-_loopback := `(?i)^http://(?:[^/?#@]*@)?(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?::[0-9]*)?(?:[/?#]|$)`
+# localhost), the loopback host, an optional :port of digits, then a real end of the authority:
+# / ? # or the end of the word. A quote, backslash or "$" left after the name is part of what
+# the tool gets (curl "http://localhost\@example.com/" connects to example.com) or an expansion,
+# so it is not exempt. http://localhost:80@example.com/ connects to example.com, and
+# 127.0.0.1.evil.example.com and localhost.evil.example.com are ordinary hosts: none of them is
+# exempt.
+_loopback := `(?i)^http://(?:[A-Za-z0-9._~%!*+,;=:-]*@)?(?:localhost|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0|\[::1\])(?::[0-9]*)?(?:[/?#]|$)`
 
-_http_url := "(?i)http://[^\\s\"'`\\\\|;&()<>]+"
+_http_url := `(?i)http://\S+`
 
-_proxy_pair := `(?i)^[A-Za-z0-9_]*_proxy=`
-
-# An unquoted value ends where the URL pattern above would end.
-_proxy_assignment := "(?i)\\b[A-Za-z0-9_]*_proxy=(?:\"[^\"]*\"|'[^']*'|[^\\s\"'`\\\\|;&()<>]+)"
+# A proxy value ends at whitespace (or its closing quote, in a line one level deeper).
+_proxy_assignment := `(?i)\b[A-Za-z0-9_]*_proxy=(?:"[^"]*"|'[^']*'|\S+)`
 
 _plain_http_urls contains [cmd, url] if {
-	some [cmd, _, _, text] in _fetch_items
-	not _is_proxy_pair(cmd, text)
-	some url in regex.find_n(_http_url, regex.replace(text, _proxy_assignment, ""), -1)
+	some [cmd, _, _, words] in _fetch_items
+	some w in words
+	some url in regex.find_n(_http_url, regex.replace(w, _proxy_assignment, ""), -1)
 	not regex.match(_loopback, url)
-}
-
-_is_proxy_pair(cmd, text) if {
-	cmd in {"ENV", "ARG", "ONBUILD ENV", "ONBUILD ARG"}
-	regex.match(_proxy_pair, text)
 }
 
 deny contains msg if {

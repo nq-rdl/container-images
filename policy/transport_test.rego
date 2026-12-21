@@ -487,6 +487,54 @@ test_loopback_exemption_needs_a_loopback_host if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost:80@example.com/a; use https:// (DES: encryption in transit)"} with input as _run("curl http://localhost:80@example.com/a")
 }
 
+# The URL is read from the words a tool receives: quotes and escapes removed (in a RUN, an ENV
+# or ARG value, and inside sh -c), so a quote or backslash after a loopback name cannot cut the
+# URL short of its real host. Only a real end of the authority (/ ? # or the end of the word)
+# after the host and port exempts it.
+test_loopback_exemption_reads_the_dequoted_url if {
+	every c in [
+		"curl \"http://localhost\\@example.com/a\"",
+		"curl \"http://localhost\"@example.com/a",
+		"curl http://localhost$'\\x40'example.com/a",
+		"curl http://localhost$(printf @)example.com/a",
+		"curl http://localhost${AT:-@}example.com/a",
+		"sh -c 'curl http://localhost\\@example.com/a'",
+		"sh -c \"curl http://localhost\\@example.com/a\"",
+		"sh -c \"curl http://localhost':80'@example.com/a\"",
+		"bash -c \"curl 'http://localhost'@example.com/a\"",
+		"X=\"$(curl http://localhost\\@example.com/a)\"",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _exec(["sh", "-c", "curl http://localhost\\@example.com/a"])
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _exec(["curl", "http://localhost\\@example.com/a"])
+	every v in [
+		"http://localhost\\@example.com/a",
+		"http://localhost\\:80@example.com/a",
+		"\"http://localhost\"@example.com/a",
+		"'http://localhost'@example.com/a",
+		"\"http://localhost\\@example.com/a\"",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _env("X", v)
+		count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _arg(sprintf("X=%s", [v]))
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as [_ubi_from, {"Cmd": "env", "Value": ["X", "\"http://localhost\\@example.com/a\"", ""]}]
+	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] RUN uses plaintext http://localhost@example.com/a; use https:// (DES: encryption in transit)"} with input as _run("sh -c \"curl 'http://localhost'@example.com/a\"")
+
+	every c in [
+		"curl \"http://localhost:8080/x\" 'http://127.0.0.1'",
+		"curl http://localhost:8080/health||true",
+		"sh -c 'curl -fsS http://localhost:8080/health'",
+		"sh -c \"curl 'http://[::1]:8080/'\"",
+		"X=\"$(curl http://localhost/a)\"",
+	] {
+		count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _run(c)
+	}
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _exec(["sh", "-c", "curl http://localhost:8080/health"])
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _env("X", "\"http://localhost:8080/\"")
+	count(_tag(deny, "[no_plaintext_http]")) == 0 with input as _arg("X='http://127.0.0.1'")
+}
+
 # A *_proxy assignment exempts its own value only: any other http:// URL in the same RUN is
 # still a plaintext fetch.
 test_proxy_exemption_covers_only_the_proxy_value if {
