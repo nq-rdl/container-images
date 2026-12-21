@@ -1,0 +1,72 @@
+# shellcheck shell=bash
+# Image-index platform helpers shared by the three base-pin checks:
+# tests/test-chained-bases-reachable.sh, the FROM-pin step in
+# .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
+# The logic lives in scripts/lib/platforms.jq.
+# Tests: tests/test-platforms-lib.sh.
+#
+# Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
+# only the functions below. Needs jq >= 1.6 on PATH.
+#
+#   index_platforms
+#       Reads one manifest (crane manifest output) on stdin. On success prints the runnable
+#       platforms of the image index on one line: space-separated, sorted, unique, each
+#       os/arch[/variant] exactly as the index spells it. Attestation entries (unknown/unknown,
+#       or annotated vnd.docker.reference.type=attestation-manifest) are left out.
+#       Fails (status 1) on a non-index, an empty index, an index with no runnable entry, or
+#       without jq. Then it prints nothing on stdout and only the reason on stderr, worded to
+#       follow the image reference ("is not a non-empty image index", "lists no runnable
+#       platforms (...)"), so `x=$(index_platforms <<<"$mf" 2>&1)` gives the platforms or the
+#       reason.
+#
+#   missing_platforms "<have>" <want>...
+#       <have> is index_platforms output. Prints, one per line and once, each wanted platform
+#       that <have> does not cover, in canonical form; prints nothing when all are covered.
+#       Platforms compare in canonical form: arm64 = arm64/v8, arm = arm/v7, amd64 = amd64/v1,
+#       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
+#       Fails (status 1, reason on stderr, nothing on stdout) on a platform that is not
+#       os/arch[/variant], or without jq.
+
+_PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# _platforms_jq <reason if jq itself fails> <jq args>...: runs a platforms.jq program that prints
+# "ok" and then its result lines, or a single "error <reason>" line, and relays that as described
+# above.
+_platforms_jq() {
+  local fallback=$1 out
+  shift
+  if ! command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "cannot be checked: jq is not on PATH" >&2; return 1
+  fi
+  out=$(jq -r -L "$_PLATFORMS_LIB_DIR" "$@" 2>/dev/null) || out="error $fallback"
+  case "$out" in
+    ok) return 0 ;;
+    ok$'\n'*) printf '%s\n' "${out#ok$'\n'}" ;;
+    "error "*) printf '%s\n' "${out#error }" >&2; return 1 ;;
+    *) printf '%s\n' "$fallback" >&2; return 1 ;;
+  esac
+}
+
+index_platforms() {
+  _platforms_jq "is not a non-empty image index (not a JSON document)" --slurp '
+    include "platforms";
+    try (
+      if length == 1 then .[0]
+      else error("is not a non-empty image index (expected one JSON document, got \(length))") end
+      | index_platforms | join(" ") | ("ok", .)
+    ) catch ("error " + tostring)'
+}
+
+missing_platforms() {
+  local have=$1
+  shift
+  # shellcheck disable=SC2016  # $have and $ARGS are jq variables, not shell ones
+  _platforms_jq "could not compare platforms (jq failed)" --null-input --arg have "$have" '
+    include "platforms";
+    try (
+      [$have | split(" ")[] | select(. != "") | canonical_platform] as $h
+      | reduce ($ARGS.positional[] | canonical_platform | select(IN($h[]) | not)) as $m
+          ([]; if any(.[]; . == $m) then . else . + [$m] end)
+      | ("ok", .[])
+    ) catch ("error " + tostring)' --args "$@"
+}

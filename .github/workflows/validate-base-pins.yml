@@ -6,6 +6,7 @@ on:
       - 'images/**'
       - 'tests/**'
       - 'scripts/repin-chained-base.sh'
+      - 'scripts/lib/**'
       - 'pyproject.toml'
       - 'pixi.lock'
       - '.github/actions/setup-crane/**'
@@ -17,6 +18,7 @@ on:
       - 'images/**'
       - 'tests/**'
       - 'scripts/repin-chained-base.sh'
+      - 'scripts/lib/**'
       - 'pyproject.toml'
       - 'pixi.lock'
       - '.github/actions/setup-crane/**'
@@ -59,6 +61,10 @@ jobs:
       - name: Ensure jq is installed (used by the guard test and the index/platform checks below)
         run: command -v jq >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y jq)
 
+      # scripts/lib/platforms.sh: the platform extraction/matching every check below uses.
+      - name: Test shared platform helpers (offline, hermetic)
+        run: bash tests/test-platforms-lib.sh
+
       # Runs tests/test-chained-bases-reachable.sh (the registry guard below) against a stub crane
       # with canned answers: bootstrap SKIP, fail-closed registry errors, platform coverage and
       # missing tools. It runs the guard on a curated PATH whose only crane is the stub.
@@ -89,6 +95,9 @@ jobs:
       - name: Assert each pinned base is an index covering declared platforms
         run: |
           set -euo pipefail
+          # index_platforms / missing_platforms: the platform extraction and variant-aware
+          # comparison shared with tests/test-chained-bases-reachable.sh and base-drift.yml.
+          source scripts/lib/platforms.sh
           rc=0
           for cf in images/*/Containerfile; do
             dir=$(dirname "$cf")
@@ -101,14 +110,21 @@ jobs:
               case "$spec" in *"@sha256:"*) ;; *) continue ;; esac
               # crane/skopeo reject repo:tag@digest refs; fetch by repo@digest (digest is content-addressed).
               repo="${spec%@*}"; ref="${repo%:*}@${spec##*@}"
-              # jq -e errors (non-zero) on a non-index or empty manifest list — fail-closed.
-              # Same filter as tests/test-chained-bases-reachable.sh — keep the two in sync.
-              if ! have=$(crane manifest "$ref" | jq -er 'if (.manifests | type) == "array" and (.manifests | length) > 0 then [.manifests[].platform | "\(.os)/\(.architecture)"] | join(" ") else error("not a non-empty image index") end' 2>/dev/null); then
-                echo "FAIL: ${cf}: ${spec} is not a multi-arch index"; rc=1; continue
+              if ! mf=$(crane manifest "$ref"); then
+                echo "FAIL: ${cf}: ${spec}: crane manifest ${ref} failed"; rc=1; continue
               fi
-              for p in "${WANT[@]}"; do
-                grep -qw "$p" <<< "$have" || { echo "FAIL: ${cf}: ${spec} missing ${p} (has: ${have})"; rc=1; }
-              done
+              # Fail-closed on a non-index, an empty index or an attestation-only index. On failure
+              # index_platforms prints only the reason, so $have holds it.
+              if ! have=$(index_platforms <<<"$mf" 2>&1); then
+                echo "FAIL: ${cf}: ${spec} ${have}"; rc=1; continue
+              fi
+              if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
+                echo "FAIL: ${yaml}: ${missing}"; rc=1; continue
+              fi
+              if [ -n "$missing" ]; then
+                while IFS= read -r p; do echo "FAIL: ${cf}: ${spec} missing ${p} (has: ${have})"; done <<<"$missing"
+                rc=1; continue
+              fi
               echo "OK: ${cf}: ${spec} covers ${WANT[*]}"
             done < <(grep -iE '^[[:space:]]*FROM[[:space:]]' "$cf")
           done

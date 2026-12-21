@@ -19,18 +19,29 @@
 #   * jq is the caller's jq (pixi's locally, the runner's in CI). This suite errors out, rather
 #     than skipping, when there is none.
 #
-# These are characterization tests: the guard already behaves this way, so they passed on their
-# first run. Mutation evidence: each sed mutant below, applied to a temporary copy of the guard and
-# run with GUARD=<copy> (not committed), turns this suite red:
+# Cases (a) to (q) are characterization tests: the guard already behaved this way, so they
+# passed on their first run. Mutation evidence: each sed mutant below, applied to a temporary copy
+# of the guard and run with GUARD=<copy> (not committed), turns this suite red:
 #   M1 add DENIED to is_absent_error's pattern              -> (d1): SKIP, exit 0
 #   M2 require_tool's `if [ -n "${CHAINED_BASES_STRICT:-}" ]` -> `if false`
 #                                                           -> (k3), (k4): SKIP, exit 0
 #   M3 the unreachable-digest `fail "..."` -> `skip "..."`  -> (c), (e1), (e2), (n2): exit 0
-#   M4 the platform test `grep -qw "$p" <<<"$have"` -> `true` -> (g), (l4): PASS, exit 0
+#   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7)
+# (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
+# which turned (g) and (l4) red.)
+#
+# TDD for the shared platform helpers (#52): (r1) arm/v7 covered, (r3) has-list without the
+# unknown/unknown attestation entry, (r4) attestation-only index, (r5) invalid image.yaml platform
+# and (r6) linux/arm against arm/v6 FAILED against the old `os/arch` + `grep -qw` check and pass
+# now. (r2) arm64 against arm64/v8 and (r7) arm/v6 against arm/v7 passed before too; they guard
+# against an exact-match regression.
+#
+# The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
+# temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
 #
 # Usage:
 #   bash tests/test-chained-bases-reachable-mocked.sh      (pixi run test-chained-bases-reachable-mocked)
-#   GUARD=/tmp/mutant.sh bash tests/test-chained-bases-reachable-mocked.sh
+#   GUARD=/tmp/mut/tests/guard.sh bash tests/test-chained-bases-reachable-mocked.sh
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -429,6 +440,39 @@ reset_case
 make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
 run_guard
 expect "(q) unexpected crane call: FAIL, exit 1" 1 "^FAIL: .*stub crane: no fixture for $R:1.0"
+
+echo ""
+echo "=== (r) platform variants and attestation entries (scripts/lib/platforms.sh) ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/arm/v7
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7 unknown/unknown
+run_guard
+expect "(r1) want arm/v7, index arm/v7: PASS" 0 "^PASS: .*resolves and covers linux/arm/v7$"
+make_yaml child linux/amd64 linux/arm64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64/v8
+run_guard
+expect "(r2) want arm64, index arm64/v8: PASS" 0 "^PASS: .*resolves and covers linux/amd64 linux/arm64$"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 unknown/unknown
+run_guard
+expect "(r3) want arm64, index amd64 + attestation: FAIL, has-list without unknown/unknown" 1 \
+  "^FAIL: images/child/Containerfile: $R@$DG missing linux/arm64 \(has: linux/amd64\)$"
+make_yaml child linux/amd64
+ok_parent "$R:1.0" "$R@$DG" unknown/unknown unknown/unknown
+run_guard
+expect "(r4) attestation-only index: FAIL, no runnable platforms" 1 "^FAIL: images/child/Containerfile: $R@$DG lists no runnable platforms"
+make_yaml child linux
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+run_guard
+expect "(r5) image.yaml platform 'linux': FAIL, invalid platform" 1 "^FAIL: images/child/Containerfile: .*invalid platform \"linux\""
+refute "(r5) image.yaml platform 'linux': no PASS" '^PASS: '
+make_yaml child linux/arm
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v6
+run_guard
+expect "(r6) want arm (= arm/v7), index arm/v6: FAIL" 1 "^FAIL: .*missing linux/arm/v7 \(has: linux/amd64 linux/arm/v6\)$"
+make_yaml child linux/arm/v6
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7
+run_guard
+expect "(r7) want arm/v6, index arm/v7: FAIL" 1 "^FAIL: .*missing linux/arm/v6 "
 
 # ---------------------------------------------------------------------------
 echo ""

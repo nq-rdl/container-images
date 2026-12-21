@@ -43,6 +43,9 @@ policy-check-chained-bases-reachable = "bash tests/test-chained-bases-reachable.
 # Hermetic (stub crane, curated PATH, temp sandbox; no network): runs the guard above against
 # canned registry answers (bootstrap SKIP, fail-closed errors, platform coverage, missing tools).
 test-chained-bases-reachable-mocked = "bash tests/test-chained-bases-reachable-mocked.sh"
+# Hermetic (inline fixtures; no network): scripts/lib/platforms.{sh,jq}, the platform extraction and
+# matching every base-pin check uses, plus a static check that no other copy exists.
+test-platforms-lib = "bash tests/test-platforms-lib.sh"
 # Offline: the crane CI installs (.github/actions/setup-crane) is pinned to the pixi.lock crane
 # version with a SHA-256, and no workflow uses a third-party setup-crane action.
 policy-check-crane-pin = "bash tests/test-crane-version-sync.sh"
@@ -69,6 +72,7 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 # test-chained-bases-pinned-fixtures and test-crane-version-sync-fixtures are hermetic too
 # (temp sandbox) and belong here.
 # test-chained-bases-reachable-mocked runs the network guard offline (stub crane) and belongs here.
+# test-platforms-lib is hermetic too (inline fixtures) and belongs here.
 # test-changie-length is hermetic too (unittest over temp dirs) and belongs here.
 [tool.pixi.tasks.policy-check]
 depends-on = [
@@ -79,6 +83,7 @@ depends-on = [
     "policy-check-chained-bases",
     "test-chained-bases-pinned-fixtures",
     "test-chained-bases-reachable-mocked",
+    "test-platforms-lib",
     "policy-check-crane-pin",
     "test-crane-version-sync-fixtures",
     "test-repin-chained-base",

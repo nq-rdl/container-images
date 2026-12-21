@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Offline, hermetic unit tests for scripts/lib/platforms.sh (+ scripts/lib/platforms.jq): the one
+# platform implementation shared by the three base-pin checks:
+# tests/test-chained-bases-reachable.sh, the FROM-pin step in
+# .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
+#
+#   index_platforms              manifest JSON on stdin -> the index's runnable platforms
+#   missing_platforms HAVE P...  the wanted platforms P that HAVE does not cover
+#
+# The manifest fixtures are trimmed from real registry answers (crane 0.21.6 manifest output):
+# ubi9/ubi:9.8 (Docker manifest list, arm64 with variant v8), ubi9/ubi-minimal:9.5 (OCI index, arm64
+# without a variant), golang:1.24 (arm/v7, arm64/v8, windows entries, attestation manifests) and our
+# own GHCR images (linux/amd64 plus an unknown/unknown attestation manifest).
+#
+# Error assertions match our own message substrings, never jq's error text (its format differs
+# between jq 1.7 and 1.8).
+#
+# TDD: written before scripts/lib/platforms.{sh,jq} existed, so the first run failed (missing
+# library), and the static check failed on the three hand-written `os/architecture` filters the
+# library replaces (the guard, validate-base-pins.yml and base-drift.yml).
+# Mutation evidence (temporary copies of platforms.jq, not committed): dropping the variant from
+# index_platforms, dropping the attestation filter, mapping only arm variant "7" (not "") to v7,
+# or keeping arm64's v8 variant in canonical each turn this suite red.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="$REPO_ROOT/scripts/lib/platforms.sh"
+command -v jq >/dev/null 2>&1 || { echo "ERROR: jq not on PATH (run 'pixi install')"; exit 1; }
+
+PASS_COUNT=0
+FAIL_COUNT=0
+pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+# ---------------------------------------------------------------------------
+echo "=== static: one platform implementation (no '.architecture' outside scripts/lib) ==="
+# Platform strings are built only in scripts/lib/platforms.jq. Any other jq that reads
+# `.architecture` in a workflow, test or script is a second implementation drifting from it.
+hits=$(cd "$REPO_ROOT" && grep -rnF --include='*.sh' --include='*.yml' --include='*.yaml' --include='*.jq' \
+         --exclude="$(basename "$0")" '.architecture' .github tests scripts | grep -v '^scripts/lib/' || true)
+if [ -z "$hits" ]; then
+  pass_case "static: no '.architecture' outside scripts/lib"
+else
+  fail_case "static: platform strings built outside scripts/lib (use scripts/lib/platforms.sh):"
+  printf '%s\n' "$hits" | sed 's/^/    | /'
+fi
+
+[ -f "$LIB" ] || { echo "ERROR: library not found: $LIB"; exit 1; }
+# shellcheck source=scripts/lib/platforms.sh disable=SC1091
+source "$LIB"
+
+# ---------------------------------------------------------------------------
+# Fixtures.
+D="sha256:1111111111111111111111111111111111111111111111111111111111111111"
+ATT='"annotations":{"vnd.docker.reference.digest":"'"$D"'","vnd.docker.reference.type":"attestation-manifest"}'
+UNKNOWN='"platform":{"architecture":"unknown","os":"unknown"}'
+# ubi9/ubi:9.8 and ubi9/ubi-minimal:9.8: Docker manifest list; arm64 carries variant v8.
+UBI_DOCKER_LIST='{"manifests":[
+ {"digest":"'"$D"'","mediaType":"application/vnd.docker.distribution.manifest.v2+json","platform":{"architecture":"amd64","os":"linux"},"size":429},
+ {"digest":"'"$D"'","mediaType":"application/vnd.docker.distribution.manifest.v2+json","platform":{"architecture":"arm64","os":"linux","variant":"v8"},"size":429},
+ {"digest":"'"$D"'","mediaType":"application/vnd.docker.distribution.manifest.v2+json","platform":{"architecture":"s390x","os":"linux"},"size":429},
+ {"digest":"'"$D"'","mediaType":"application/vnd.docker.distribution.manifest.v2+json","platform":{"architecture":"ppc64le","os":"linux"},"size":429}
+],"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","schemaVersion":2}'
+# ubi9/ubi-minimal:9.5: OCI index; arm64 has no variant.
+UBI_OCI_INDEX='{"manifests":[
+ {"digest":"'"$D"'","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"architecture":"amd64","os":"linux"},"size":512},
+ {"digest":"'"$D"'","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"architecture":"arm64","os":"linux"},"size":512},
+ {"digest":"'"$D"'","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"architecture":"s390x","os":"linux"},"size":512},
+ {"digest":"'"$D"'","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"architecture":"ppc64le","os":"linux"},"size":512}
+],"mediaType":"application/vnd.oci.image.index.v1+json","schemaVersion":2}'
+# golang:1.24: arm/v7, arm64/v8, windows with os.version, one attestation manifest per platform.
+GOLANG_INDEX='{"manifests":[
+ {"digest":"'"$D"'","platform":{"architecture":"amd64","os":"linux"},"size":2390},
+ {'"$ATT"',"digest":"'"$D"'",'"$UNKNOWN"',"size":566},
+ {"digest":"'"$D"'","platform":{"architecture":"arm","os":"linux","variant":"v7"},"size":2392},
+ {'"$ATT"',"digest":"'"$D"'",'"$UNKNOWN"',"size":566},
+ {"digest":"'"$D"'","platform":{"architecture":"arm64","os":"linux","variant":"v8"},"size":2392},
+ {'"$ATT"',"digest":"'"$D"'",'"$UNKNOWN"',"size":566},
+ {"digest":"'"$D"'","platform":{"architecture":"386","os":"linux"},"size":2390},
+ {"digest":"'"$D"'","platform":{"architecture":"ppc64le","os":"linux"},"size":2392},
+ {"digest":"'"$D"'","platform":{"architecture":"riscv64","os":"linux"},"size":2392},
+ {"digest":"'"$D"'","platform":{"architecture":"s390x","os":"linux"},"size":2390},
+ {'"$ATT"',"digest":"'"$D"'",'"$UNKNOWN"',"size":566},
+ {"digest":"'"$D"'","platform":{"architecture":"amd64","os":"windows","os.version":"10.0.26100.32230"},"size":3134},
+ {"digest":"'"$D"'","platform":{"architecture":"amd64","os":"windows","os.version":"10.0.20348.4648"},"size":3134}
+],"mediaType":"application/vnd.oci.image.index.v1+json","schemaVersion":2}'
+# ghcr.io/nq-rdl/r-base-ubi9 (and every image we publish): linux/amd64 + its attestation manifest.
+GHCR_INDEX='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[
+ {"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"'"$D"'","size":3245,"platform":{"architecture":"amd64","os":"linux"}},
+ {"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"'"$D"'","size":566,'"$ATT"','"$UNKNOWN"'}]}'
+SINGLE_MANIFEST='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"'"$D"'","size":7},"layers":[]}'
+EMPTY_INDEX='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}'
+ATTEST_ONLY='{"manifests":[{'"$ATT"','"$UNKNOWN"'},{'"$UNKNOWN"'},{"digest":"'"$D"'"}]}'
+
+# ---------------------------------------------------------------------------
+# run_index <json>: index_platforms on <json>; sets OUT (stdout), ERR (stderr), RC.
+ERRF=$(mktemp)
+trap 'rm -f "$ERRF"' EXIT
+run_index() {
+  local rc=0
+  OUT=$(index_platforms <<<"$1" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
+# run_missing <have> <want>...: missing_platforms; sets OUT, ERR, RC.
+run_missing() {
+  local rc=0
+  OUT=$(missing_platforms "$@" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
+
+# ok_is <label> <expected stdout>: last call succeeded, printed exactly that, nothing on stderr.
+ok_is() {
+  if [ "$RC" -eq 0 ] && [ "$OUT" = "$2" ] && [ -z "$ERR" ]; then
+    pass_case "$1"
+  else
+    fail_case "$1: rc=$RC stdout=[$OUT] stderr=[$ERR], want rc=0 stdout=[$2] stderr=[]"
+  fi
+}
+# err_has <label> <substring>: last call failed, printed nothing on stdout, stderr contains <substring>.
+err_has() {
+  if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && grep -qF -- "$2" <<<"$ERR"; then
+    pass_case "$1"
+  else
+    fail_case "$1: rc=$RC stdout=[$OUT] stderr=[$ERR], want rc!=0, no stdout, stderr containing [$2]"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== index_platforms: runnable platforms, variant verbatim, attestations dropped ==="
+run_index "$UBI_DOCKER_LIST"
+ok_is "ubi9 Docker manifest list: arm64 keeps its v8 variant" "linux/amd64 linux/arm64/v8 linux/ppc64le linux/s390x"
+run_index "$UBI_OCI_INDEX"
+ok_is "ubi-minimal OCI index: arm64 without a variant" "linux/amd64 linux/arm64 linux/ppc64le linux/s390x"
+run_index "$GOLANG_INDEX"
+ok_is "golang index: arm/v7 + arm64/v8 kept, attestations dropped, windows de-duplicated" \
+  "linux/386 linux/amd64 linux/arm/v7 linux/arm64/v8 linux/ppc64le linux/riscv64 linux/s390x windows/amd64"
+run_index "$GHCR_INDEX"
+ok_is "GHCR index: unknown/unknown attestation dropped" "linux/amd64"
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"annotations":{"vnd.docker.reference.type":"attestation-manifest"},"platform":{"os":"linux","architecture":"arm64"}}]}'
+ok_is "attestation-manifest annotation alone drops the entry" "linux/amd64"
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"platform":{"os":"unknown","architecture":"unknown"}}]}'
+ok_is "unknown/unknown alone (no annotation) drops the entry" "linux/amd64"
+run_index '{"manifests":[{"digest":"x"},{"platform":null},{"platform":{"os":"","architecture":"arm64"}},{"platform":{"os":"linux","architecture":"amd64"}}]}'
+ok_is "platform-less and incomplete entries are skipped" "linux/amd64"
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"arm64","variant":""}}]}'
+ok_is "empty variant is no variant" "linux/arm64"
+
+echo ""
+echo "=== index_platforms: fail-closed on anything that is not a usable image index ==="
+run_index "$SINGLE_MANIFEST"
+err_has "single-platform manifest -> error" "is not a non-empty image index"
+run_index "$EMPTY_INDEX"
+err_has "empty manifests list -> error" "is not a non-empty image index"
+run_index "$ATTEST_ONLY"
+err_has "attestation/unknown entries only -> error" "lists no runnable platforms"
+run_index 'not json'
+err_has "non-JSON -> error" "is not a non-empty image index"
+run_index ''
+err_has "empty input -> error" "is not a non-empty image index"
+run_index '[1,2]'
+err_has "JSON array -> error" "is not a non-empty image index"
+run_index "$GHCR_INDEX $GHCR_INDEX"
+err_has "two JSON documents -> error" "is not a non-empty image index"
+rc=0; OUT=$(PATH="/nonexistent" index_platforms <<<"$GHCR_INDEX" 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+err_has "jq not on PATH -> error, not a pass" "jq is not on PATH"
+
+echo ""
+echo "=== missing_platforms: canonical comparison ==="
+golang="linux/386 linux/amd64 linux/arm/v7 linux/arm64/v8 linux/ppc64le linux/riscv64 linux/s390x windows/amd64"
+ubi_list="linux/amd64 linux/arm64/v8 linux/ppc64le linux/s390x"
+ubi_oci="linux/amd64 linux/arm64 linux/ppc64le linux/s390x"
+run_missing "$golang" linux/amd64 linux/arm64
+ok_is "want arm64, have arm64/v8: covered" ""
+run_missing "$golang" linux/arm64/v8
+ok_is "want arm64/v8, have arm64/v8: covered" ""
+run_missing "$ubi_oci" linux/arm64/v8
+ok_is "want arm64/v8, have arm64: covered" ""
+run_missing "$ubi_list" linux/amd64 linux/arm64
+ok_is "ubi Docker list (arm64/v8): want amd64+arm64 covered" ""
+run_missing "$golang" linux/arm/v7
+ok_is "want arm/v7, have arm/v7: covered" ""
+run_missing "$golang" linux/arm
+ok_is "want arm (= arm/v7), have arm/v7: covered" ""
+run_missing "linux/arm" linux/arm/v7
+ok_is "want arm/v7, have arm (no variant = v7): covered" ""
+run_missing "$golang" linux/arm/v6
+ok_is "want arm/v6, have arm/v7: missing" "linux/arm/v6"
+run_missing "linux/arm/v6" linux/arm
+ok_is "want arm (= arm/v7), have arm/v6: missing, printed canonical" "linux/arm/v7"
+run_missing "$ubi_list" linux/arm/v7 linux/amd64
+ok_is "want arm/v7, have no arm: missing" "linux/arm/v7"
+run_missing "linux/arm/v7" linux/arm64
+ok_is "want arm64, have arm/v7: missing" "linux/arm64"
+run_missing "linux/amd64/v1" linux/amd64
+ok_is "want amd64, have amd64/v1: covered" ""
+run_missing "linux/amd64" linux/amd64/v1
+ok_is "want amd64/v1, have amd64: covered" ""
+run_missing "linux/arm64/v8" linux/aarch64
+ok_is "want aarch64, have arm64/v8: covered" ""
+run_missing "linux/amd64" linux/x86_64
+ok_is "want x86_64, have amd64: covered" ""
+run_missing "linux/amd64" Linux/AMD64
+ok_is "comparison ignores case" ""
+run_missing "linux/amd64" linux/arm64 linux/s390x
+ok_is "several missing: one per line, in wanted order" "$(printf 'linux/arm64\nlinux/s390x')"
+run_missing "linux/amd64" linux/arm64 linux/arm64/v8 linux/aarch64
+ok_is "equivalent wanted platforms: reported once" "linux/arm64"
+run_missing "linux/amd64" windows/amd64
+ok_is "os is compared too" "windows/amd64"
+run_missing "$(index_platforms <<<"$GHCR_INDEX")" linux/amd64 linux/arm64
+ok_is "GHCR index (attestation dropped): want amd64+arm64 -> arm64 missing" "linux/arm64"
+run_missing "  linux/amd64   linux/arm64 " linux/arm64
+ok_is "extra spaces in <have> are ignored" ""
+run_missing "linux/amd64"
+ok_is "no wanted platforms: nothing missing" ""
+
+echo ""
+echo "=== missing_platforms: malformed platforms are errors ==="
+for bad in linux "" linux/ /amd64 linux//v7 linux/arm/v7/x; do
+  run_missing "$golang" linux/amd64 "$bad"
+  err_has "want '$bad' -> error" "invalid platform \"$bad\""
+done
+run_missing "linux/amd64 bogus" linux/amd64
+err_has "malformed <have> entry -> error" 'invalid platform "bogus"'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=================================================================="
+echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+echo "=================================================================="
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  exit 1
+fi
+exit 0

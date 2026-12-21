@@ -64,6 +64,11 @@ require_tool() {  # $1: tool name
 require_tool crane
 require_tool jq
 
+# index_platforms / missing_platforms: the platform extraction and variant-aware comparison
+# shared with validate-base-pins.yml and base-drift.yml (one implementation).
+# shellcheck source=scripts/lib/platforms.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.sh"
+
 # Does a crane error blob indicate an absent tag/repo (vs auth/network/other)?
 # GHCR returns "MANIFEST_UNKNOWN: manifest unknown" for an absent tag on an existing repo
 # (verified against ghcr.io/nq-rdl); anything else (DENIED, auth, network) falls through to FAIL.
@@ -138,22 +143,21 @@ for cf in images/*/Containerfile; do
   fi
   rm -f "$errf"
 
-  # 3) Platform coverage: must be a non-empty image index covering every WANT platform.
-  # Note: platforms are compared as "os/arch"; the OCI `variant` field (e.g. arm64/v8) is not
-  # included — adequate while every image.yaml declares two-part platforms (all linux/amd64).
-  # This jq filter is intentionally identical to the FROM-pin step in validate-base-pins.yml;
-  # keep the two in sync if the OCI index handling changes.
-  if ! have=$(jq -er '
-        if (.manifests | type) == "array" and (.manifests | length) > 0
-        then [.manifests[].platform | "\(.os)/\(.architecture)"] | join(" ")
-        else error("not a non-empty image index") end' <<<"$mfst" 2>/dev/null); then
-    fail "$cf: ${digest_ref} is not a non-empty image index (crane output: ${mfst})"; continue
+  # 3) Platform coverage: must be a non-empty image index whose runnable entries (attestation
+  #    manifests excluded) cover every WANT platform, variant included (linux/arm/v7 needs an
+  #    arm/v7 entry; linux/arm64 and linux/arm64/v8 are the same platform).
+  #    On failure index_platforms prints only the reason, so $have holds it.
+  if ! have=$(index_platforms <<<"$mfst" 2>&1); then
+    fail "$cf: ${digest_ref} ${have} (crane output: ${mfst})"; continue
   fi
-  miss=0
-  for p in "${WANT[@]}"; do
-    grep -qw "$p" <<<"$have" || { fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; miss=1; }
-  done
-  [ "$miss" -eq 0 ] && pass "$cf: ${digest_ref} resolves and covers ${WANT[*]}"
+  if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
+    fail "$cf: ${yaml}: ${missing}"; continue
+  fi
+  if [ -n "$missing" ]; then
+    while IFS= read -r p; do fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; done <<<"$missing"
+    continue
+  fi
+  pass "$cf: ${digest_ref} resolves and covers ${WANT[*]}"
 done
 
 echo ""

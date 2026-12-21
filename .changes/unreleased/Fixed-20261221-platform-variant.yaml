@@ -1,0 +1,3 @@
+kind: Fixed
+body: Base-pin platform checks honour the OCI variant (e.g. linux/arm/v7) and ignore attestation entries in image indexes
+time: 2026-12-21T08:10:00.000000000Z
