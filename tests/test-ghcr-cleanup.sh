@@ -43,6 +43,8 @@
 # pin missing from the versions listing was only a note, even while the registry still served
 # it (or answered UNAUTHORIZED), and the package's unprotected versions were deleted. (s) was
 # added red: a run SIGTERMed while rewriting the plan left it half-written (invalid JSON).
+# (o9) was added red: an old untagged version with one unreadable timestamp was aged by the
+# other one and deleted (10 of its 11 checks failed); it is now kept as young.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -850,6 +852,30 @@ else
   check "(o8) an unlisted repo pin absent from the registry is a note; the rest is planned" \
     "$(jq -r '[.status, (.notes | length), (.delete | map(.id) | join(","))] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
     "ok 1 2"
+
+  # (o9) An untagged version's age needs BOTH timestamps. If either created_at or updated_at
+  # is unparseable, null or missing, the version is kept as young (fail-closed), even though
+  # the other one is old: falling back to the readable one could delete a version that was
+  # updated recently.
+  # v2 <side> <value>: old untagged version 2 with <side> set to the JSON <value> ("absent": no key).
+  v2() {
+    jq -nc --arg d "$(D 2)" --arg old "$OLD_A" --arg side "$1" --arg bad "$2" \
+      '{id: 2, name: $d, created_at: $old, updated_at: $old, metadata: {container: {tags: []}}}
+       | if $bad == "absent" then del(.[$side]) elif $bad == "" then . else .[$side] = ($bad | fromjson) end'
+  }
+  # o9 <version 2>: "<status> <delete count> <why version 2 is kept>"
+  o9() {
+    sel "[$V1,$1]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":{},\"$(D 2)\":{}}" \
+      | jq -r '[.status, (.delete | length), ([.keep[] | select(.id == 2) | .why] | join(","))]
+               | map(tostring) | join(" ")' 2>/dev/null
+  }
+  check "(o9) both timestamps old and readable: deleted" "$(o9 "$(v2 created_at "")")" "ok 1 "
+  for side in created_at updated_at; do
+    for bad in '"not-a-date"' '"2026-13-45T99:00:00Z"' null 42 absent; do
+      check "(o9) ${side} ${bad}, the other old: kept as younger-than-min-age" \
+        "$(o9 "$(v2 "$side" "$bad")")" "ok 0 younger-than-min-age"
+    done
+  done
 fi
 
 # ---------------------------------------------------------------------------

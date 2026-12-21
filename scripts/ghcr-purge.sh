@@ -8,7 +8,8 @@
 #   - a tag (registry or API);
 #   - a digest pinned in the repo: ghcr.io/<org>/<pkg>[:tag]@sha256:<64hex> in
 #     images/*/Containerfile or docker-bake.hcl;
-#   - an untagged version younger than --min-age-days (newest of created_at/updated_at);
+#   - an untagged version younger than --min-age-days (newest of created_at/updated_at; if either
+#     cannot be read, the version counts as young);
 #   - the newest --keep-superseded superseded builds no other rule keeps (rollback headroom);
 # or from the closure of those: index children (each platform, buildx attestation manifests) and
 # any manifest whose .subject is kept (referrers). A package that cannot be proven safe (a tag

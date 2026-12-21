@@ -18,8 +18,8 @@
 # A version is deleted only if nothing can reach it. Retention roots:
 #   tagged                 tagged in the API listing, or the digest of any registry tag
 #   pinned                 a repo pin present in the listing (a pin in absent_pins is only a note)
-#   younger-than-min-age   untagged, newest of created_at/updated_at within min_age_days (an
-#                          unparseable timestamp counts as young)
+#   younger-than-min-age   untagged, newest of created_at/updated_at within min_age_days (if
+#                          either timestamp is missing or unparseable, the version counts as young)
 #   superseded             the newest keep_superseded orphan roots left over: untagged versions
 #                          no listed manifest references and that are not referrers
 # Closure (fixpoint): every .manifests[].digest of a kept index (child-of-kept), and every
@@ -47,10 +47,12 @@
 # Works on jq 1.7 (CI) and 1.8 (pixi).
 
 def epoch_or_null: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
-# Newest of created_at / updated_at, in epoch seconds; null if neither parses.
+# Newest of created_at / updated_at, in epoch seconds; null (counted as young, so kept) if
+# EITHER is missing or unparseable. Falling back to the readable one could call a version old
+# that was updated recently.
 def last_active:
-  [ (.created_at, .updated_at) | select(type == "string") | epoch_or_null | select(. != null) ]
-  | max;
+  [ .created_at, .updated_at | if type == "string" then epoch_or_null else null end ]
+  | if any(. == null) then null else max end;
 def api_tags: (.metadata.container.tags // []) | map(select(type == "string"));
 def is_digest: type == "string" and test("^sha256:[0-9a-f]{64}$");
 def set: map({key: ., value: true}) | from_entries;

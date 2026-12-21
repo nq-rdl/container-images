@@ -157,7 +157,8 @@ the following reaches it:
 - every `ghcr.io/nq-rdl/<package>[:tag]@sha256:…` digest pinned in
   `images/*/Containerfile` or `docker-bake.hcl` (the chained-image pins);
 - every untagged version created or updated in the last 30 days
-  (`min_age_days`);
+  (`min_age_days`), and every version whose creation or update time cannot be
+  read;
 - the newest superseded build (an old untagged index or manifest that no other
   version references) that no other rule keeps.
 
