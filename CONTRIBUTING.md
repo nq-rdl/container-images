@@ -152,7 +152,7 @@ pixi run lint-all                  # hadolint + shellcheck + actionlint + changi
 pixi run policy-check              # all OPA/Conftest policies + rego unit tests + workflow tag checks
 pixi run policy-verify             # rego unit tests for the policies (policy/**/*_test.rego)
 pixi run policy-check-containerfiles # Containerfile policies only
-pixi run policy-check-image-meta   # image.yaml tag convention checks
+pixi run policy-check-image-meta   # image.yaml tags, owners and support.status/eol checks
 pixi run policy-check-workflow-tags # build workflow tag compliance
 pixi run lint-changie              # changie fragment length (fragments added on this branch)
 pixi run lint-containerfiles       # hadolint only

@@ -45,7 +45,7 @@ jobs:
           find images -name Containerfile -print0 \
             | xargs -0 conftest test --policy policy/ --parser dockerfile
 
-      - name: Run image.yaml tag policy checks
+      - name: Run image.yaml metadata policy checks
         run: |
           find images -name image.yaml -print0 \
             | xargs -0 conftest test --policy policy/image-meta/ --namespace image_meta
