@@ -26,7 +26,9 @@ gh attestation verify oci://ghcr.io/nq-rdl/bun-ubi9:latest \
 
 Base images are pinned by digest in each `Containerfile`, so a rebuild uses the
 exact same base until a `base-drift.yml` PR bumps it. Images are rebuilt on
-merged changes, not on a daily schedule.
+merged changes, not on a daily schedule. Chained images pin their in-repo parent
+the same way, through `ARG BASE_CONTAINER`, and the same workflow bumps those pins
+(see [CONTRIBUTING.md](CONTRIBUTING.md#chained-images)).
 
 ## Tag conventions
 
