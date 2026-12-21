@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Offline, hermetic test suite for tests/test-crane-version-sync.sh (the CI crane pin check).
+#
+# Each case copies the repo's real pixi.lock, .github/actions/setup-crane/action.yml and
+# .github/workflows/ into a temporary sandbox, breaks one thing, runs the REAL check from the
+# sandbox root and asserts the exit code plus a message substring. Case (a) is the unmodified
+# copy, so it also fails if the committed files drift apart. No network, no crane, no git.
+#
+# The check is new code, so these cases guard its own grep/sed logic against silent false
+# passes. Mutation evidence (temp copies of the check, not committed): dropping the comment
+# filter fails (e2); requiring the local action to be unquoted fails (d3); not requiring an
+# ARM64 pin fails (h); dropping the URL check fails (k).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHECK="$REPO_ROOT/tests/test-crane-version-sync.sh"
+[ -f "$CHECK" ] || { echo "ERROR: check not found: $CHECK"; exit 1; }
+for f in pixi.lock .github/actions/setup-crane/action.yml; do
+  [ -f "$REPO_ROOT/$f" ] || { echo "ERROR: fixture source not found: $REPO_ROOT/$f"; exit 1; }
+done
+
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+TREE="$SANDBOX/tree"
+ACTION="$TREE/.github/actions/setup-crane/action.yml"
+WF="$TREE/.github/workflows"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+pass_case() { echo "PASS: $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+# reset_tree: a fresh copy of the real files under $TREE.
+reset_tree() {
+  rm -rf "$TREE"
+  mkdir -p "$TREE/.github/actions/setup-crane" "$WF"
+  cp "$REPO_ROOT/pixi.lock" "$TREE/pixi.lock"
+  cp "$REPO_ROOT/.github/actions/setup-crane/action.yml" "$ACTION"
+  cp "$REPO_ROOT"/.github/workflows/*.yml "$WF/"
+}
+
+# add_workflow <file> <steps...>: a one-job workflow whose steps are the given lines (6-space
+# indented under `steps:` by the caller).
+add_workflow() {
+  local file="$1"; shift
+  {
+    printf 'name: Fixture\non: workflow_dispatch\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n'
+    printf '%s\n' "$@"
+  } > "$WF/$file"
+}
+
+# run_check [dir]: run the real check from <dir> (default: $TREE). Sets $OUTPUT and $RC.
+run_check() {
+  local dir="${1:-$TREE}" rc=0
+  OUTPUT=$(cd "$dir" && bash "$CHECK" 2>&1) || rc=$?
+  RC=$rc
+}
+
+# expect <label> <exit code> [<fixed substring>...]: assert the last run_check result.
+expect() {
+  local label="$1" want_rc="$2" s ok=1; shift 2
+  if [ "$RC" -ne "$want_rc" ]; then
+    fail_case "$label: expected exit $want_rc, got $RC"; ok=0
+  fi
+  for s in "$@"; do
+    if ! grep -qF -- "$s" <<<"$OUTPUT"; then
+      fail_case "$label: output lacks '$s'"; ok=0
+    fi
+  done
+  if [ "$ok" -eq 1 ]; then
+    pass_case "$label"
+  else
+    printf '%s\n' "$OUTPUT" | sed 's/^/    | /'
+  fi
+}
+
+lock_v=$(grep -oE '/crane-[0-9]+\.[0-9]+\.[0-9]+-' "$REPO_ROOT/pixi.lock" | head -1 | sed -E 's#^/crane-##; s#-$##')
+[ -n "$lock_v" ] || { echo "ERROR: no crane version in $REPO_ROOT/pixi.lock"; exit 1; }
+LOCAL_USE='      - uses: ./.github/actions/setup-crane'
+RUN_CRANE='      - run: crane digest registry.access.redhat.com/ubi9/ubi-minimal:9.5'
+
+echo "=== (a) the real files, unmodified -> exit 0 ==="
+reset_tree
+run_check
+expect "(a) real tree" 0 "CRANE_VERSION ${lock_v} == pixi.lock crane ${lock_v}" \
+  "PASS: .github/workflows/validate-base-pins.yml: runs crane via ./.github/actions/setup-crane" \
+  "PASS: .github/workflows/base-drift.yml: runs crane via ./.github/actions/setup-crane"
+
+echo ""
+echo "=== (b) action CRANE_VERSION != pixi.lock -> exit 1 ==="
+reset_tree
+sed -i -E 's/^([[:space:]]*CRANE_VERSION:).*/\1 "99.0.0"/' "$ACTION"
+run_check
+expect "(b) version drift" 1 "CRANE_VERSION 99.0.0 != pixi.lock crane ${lock_v}"
+
+echo ""
+echo "=== (c) pixi.lock with two crane versions -> exit 1 ==="
+reset_tree
+sed -i -E '0,/\/crane-[0-9.]+-/s//\/crane-99.0.0-/' "$TREE/pixi.lock"
+run_check
+expect "(c) split lock" 1 "expected one crane version across platforms"
+reset_tree
+sed -i -E 's#/crane-[0-9.]+-#/notcrane-0-#g' "$TREE/pixi.lock"
+run_check
+expect "(c2) no crane in lock" 1 "pixi.lock: no crane package found"
+
+echo ""
+echo "=== (d) third-party setup-crane in a workflow -> exit 1; quoted local ref -> exit 0 ==="
+reset_tree
+add_workflow third.yml '      - uses: imjasonh/setup-crane@v0.7' "$RUN_CRANE"
+run_check
+expect "(d1) third-party setup-crane" 1 "third.yml: uses a third-party setup-crane action" \
+  "third.yml: runs crane but does not use ./.github/actions/setup-crane"
+reset_tree
+add_workflow quoted.yml '      - uses: "imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b"' "$LOCAL_USE" "$RUN_CRANE"
+run_check
+expect "(d2) quoted, SHA-pinned third-party setup-crane" 1 "quoted.yml: uses a third-party setup-crane action"
+reset_tree
+add_workflow localq.yml "      - uses: './.github/actions/setup-crane'" "$RUN_CRANE"
+run_check
+expect "(d3) quoted local action is accepted" 0 "PASS: .github/workflows/localq.yml: runs crane via ./.github/actions/setup-crane"
+
+echo ""
+echo "=== (e) crane without the local action -> exit 1; crane only in a comment -> exit 0 ==="
+reset_tree
+# shellcheck disable=SC2016  # the $(...) is workflow text, written literally
+add_workflow bare.yml '      - name: Resolve' '        run: |' '          new=$(crane digest "$ref")'
+run_check
+expect "(e1) crane run without the action" 1 "bare.yml: runs crane but does not use ./.github/actions/setup-crane"
+reset_tree
+add_workflow comment.yml '      # crane digest is not needed here; see base-drift.yml' '      - run: echo ok'
+run_check
+expect "(e2) crane mentioned only in a comment" 0
+if grep -q 'comment.yml' <<<"$OUTPUT"; then
+  fail_case "(e2) a comment-only mention should not be reported"
+else
+  pass_case "(e2) comment-only mention not reported"
+fi
+
+echo ""
+echo "=== (f) malformed SHA-256 pins -> exit 1 ==="
+reset_tree
+sed -i -E 's/^([[:space:]]*CRANE_SHA256_X64:[[:space:]]*[0-9a-f]{63})[0-9a-f]/\1/' "$ACTION"
+run_check
+expect "(f1) 63-char SHA" 1 "is not 64 lowercase hex"
+reset_tree
+sed -i -E '/CRANE_SHA256_ARM64:/s/[a-f]/\U&/g' "$ACTION"
+run_check
+expect "(f2) uppercase SHA" 1 "is not 64 lowercase hex"
+
+echo ""
+echo "=== (g) download not checksum-verified -> exit 1 ==="
+reset_tree
+sed -i -E 's/sha256sum[[:space:]]+-c/cat/' "$ACTION"
+run_check
+expect "(g) no sha256sum -c" 1 "not checksum-verified (sha256sum -c)"
+
+echo ""
+echo "=== (h) no ARM64 pin -> exit 1 ==="
+reset_tree
+sed -i -E '/CRANE_SHA256_ARM64:/d' "$ACTION"
+run_check
+expect "(h) missing CRANE_SHA256_ARM64" 1 "no CRANE_SHA256_ARM64 pinned"
+
+echo ""
+echo "=== (i) action missing -> exit 1 ==="
+reset_tree
+rm -f "$ACTION"
+run_check
+expect "(i) no local action" 1 ".github/actions/setup-crane/action.yml missing"
+
+echo ""
+echo "=== (j) two CRANE_VERSION definitions -> exit 1 ==="
+reset_tree
+sed -i -E "s/^([[:space:]]*)(CRANE_VERSION:.*)/\1\2\n\1CRANE_VERSION: \"${lock_v}\"/" "$ACTION"
+run_check
+expect "(j) duplicate CRANE_VERSION" 1 "expected exactly one CRANE_VERSION definition, got 2"
+
+echo ""
+echo "=== (k) download URL hard-codes the version -> exit 1 ==="
+reset_tree
+# shellcheck disable=SC2016  # ${CRANE_VERSION} is the literal text being replaced
+sed -i "s|releases/download/v\${CRANE_VERSION}/|releases/download/v${lock_v}/|" "$ACTION"
+run_check
+expect "(k) URL not driven by CRANE_VERSION" 1 "the pin must drive the download"
+
+echo ""
+echo "=== (l) run from a directory without pixi.lock -> exit 1 ==="
+mkdir -p "$SANDBOX/elsewhere"
+run_check "$SANDBOX/elsewhere"
+expect "(l) repo-root guard" 1 "run from the repo root"
+
+echo ""
+echo "=================================================================="
+echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
+echo "=================================================================="
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  exit 1
+fi
+exit 0

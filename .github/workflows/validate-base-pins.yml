@@ -2,10 +2,26 @@ name: Validate Base Pins
 
 on:
   pull_request:
-    paths: ['images/**', 'tests/**', 'scripts/repin-chained-base.sh', 'pyproject.toml', '.github/workflows/validate-base-pins.yml']
+    paths:
+      - 'images/**'
+      - 'tests/**'
+      - 'scripts/repin-chained-base.sh'
+      - 'pyproject.toml'
+      - 'pixi.lock'
+      - '.github/actions/setup-crane/**'
+      - '.github/workflows/validate-base-pins.yml'
+      - '.github/workflows/base-drift.yml'
   push:
     branches: [main]
-    paths: ['images/**', 'tests/**', 'scripts/repin-chained-base.sh', 'pyproject.toml', '.github/workflows/validate-base-pins.yml']
+    paths:
+      - 'images/**'
+      - 'tests/**'
+      - 'scripts/repin-chained-base.sh'
+      - 'pyproject.toml'
+      - 'pixi.lock'
+      - '.github/actions/setup-crane/**'
+      - '.github/workflows/validate-base-pins.yml'
+      - '.github/workflows/base-drift.yml'
 
 permissions:
   contents: read
@@ -25,7 +41,16 @@ jobs:
       - name: Test chained-base pin/metadata check (offline, hermetic)
         run: bash tests/test-chained-bases-pinned-fixtures.sh
 
-      - uses: imjasonh/setup-crane@v0.7
+      # The local action below must install the crane version pixi.lock pins, with a pinned SHA-256.
+      - name: Assert CI crane pin matches pixi.lock (offline)
+        run: bash tests/test-crane-version-sync.sh
+
+      - name: Test crane pin check (offline, hermetic)
+        run: bash tests/test-crane-version-sync-fixtures.sh
+
+      # Pinned, checksum-verified crane (version == pixi.lock); fails the job if crane is missing
+      # or the wrong version afterwards. It does no registry login: see the GHCR step below.
+      - uses: ./.github/actions/setup-crane
 
       # Authenticate to GHCR so a not-yet-published chained base (a brand-new chain's first PR)
       # returns MANIFEST_UNKNOWN — which tests/test-chained-bases-reachable.sh treats as a

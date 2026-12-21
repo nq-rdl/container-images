@@ -33,7 +33,9 @@ jobs:
         image: ${{ fromJson(needs.discover.outputs.images) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: imjasonh/setup-crane@v0.7
+      # Pinned, checksum-verified crane (version == pixi.lock). It does no registry login: the FROM
+      # pins this job resolves (registry.access.redhat.com, Docker Hub) are read anonymously.
+      - uses: ./.github/actions/setup-crane
 
       - name: Install yq
         run: |

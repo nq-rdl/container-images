@@ -11,8 +11,9 @@
 #
 # Tooling: crane and jq (both declared in pyproject.toml [tool.pixi.dependencies]; run locally
 # via `pixi run policy-check-chained-bases-reachable`). In CI this script runs in
-# .github/workflows/validate-base-pins.yml, where crane is provided by imjasonh/setup-crane and
-# jq is ensured by an explicit step. Platforms are parsed from image.yaml with awk to avoid a
+# .github/workflows/validate-base-pins.yml, where crane is provided by the local
+# ./.github/actions/setup-crane (pinned to the pixi.lock version) and jq is ensured by an
+# explicit step. Platforms are parsed from image.yaml with awk to avoid a
 # yq-flavour dependency; image.yaml uses a simple top-level `platforms:` block list.
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
@@ -43,7 +44,7 @@ errf=""
 trap 'rm -f "${errf:-}"' EXIT
 
 # Tooling presence. CHAINED_BASES_STRICT=1 (set by the CI step) turns missing tooling into a
-# hard FAIL instead of a SKIP, so a broken setup-crane action or a jq-less runner cannot make
+# hard FAIL instead of a SKIP, so a broken crane setup step or a jq-less runner cannot make
 # the job green without verifying anything. Locally (unset) absence is a loud SKIP for offline
 # dev. This governs *tooling* absence only — the per-image bootstrap SKIP (unpublished tag)
 # stays a SKIP even under strict mode, since a not-yet-published image genuinely cannot be

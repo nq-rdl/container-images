@@ -40,6 +40,11 @@ test-chained-bases-pinned-fixtures = "bash tests/test-chained-bases-pinned-fixtu
 # `policy-check` aggregate below; run it explicitly with
 # `pixi run policy-check-chained-bases-reachable`. CI runs it in validate-base-pins.yml.
 policy-check-chained-bases-reachable = "bash tests/test-chained-bases-reachable.sh"
+# Offline: the crane CI installs (.github/actions/setup-crane) is pinned to the pixi.lock crane
+# version with a SHA-256, and no workflow uses a third-party setup-crane action.
+policy-check-crane-pin = "bash tests/test-crane-version-sync.sh"
+# Hermetic (temp sandbox; no network): fixture cases for the check above.
+test-crane-version-sync-fixtures = "bash tests/test-crane-version-sync-fixtures.sh"
 repin-chained-bases = "scripts/repin-chained-base.sh"
 test-repin-chained-base = "bash tests/test-repin-chained-base.sh"
 test-proxy-ca-probe-report = "bash tests/test-proxy-ca-probe-report.sh"
@@ -58,7 +63,8 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 # Offline aggregate (no network). The network-dependent reachability guard is deliberately
 # excluded; see policy-check-chained-bases-reachable above.
 # test-repin-chained-base is offline/hermetic (stub crane, temp sandbox) and belongs here.
-# test-chained-bases-pinned-fixtures is hermetic too (temp sandbox) and belongs here.
+# test-chained-bases-pinned-fixtures and test-crane-version-sync-fixtures are hermetic too
+# (temp sandbox) and belong here.
 # test-changie-length is hermetic too (unittest over temp dirs) and belongs here.
 [tool.pixi.tasks.policy-check]
 depends-on = [
@@ -68,6 +74,8 @@ depends-on = [
     "policy-check-base-pinning",
     "policy-check-chained-bases",
     "test-chained-bases-pinned-fixtures",
+    "policy-check-crane-pin",
+    "test-crane-version-sync-fixtures",
     "test-repin-chained-base",
     "test-proxy-ca-probe-report",
     "test-changie-length",
