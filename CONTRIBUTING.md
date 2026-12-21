@@ -57,11 +57,29 @@ base:
 ```
 
 The check reads the file line by line, so the whole of a chained image's `image.yaml` must be
-plain block YAML: plain keys, `- ` list items and one-line values, indented with spaces, LF or
-CRLF line ends. It fails a file with a quoted string or `[...]`/`{...}` that spans lines, any
-block scalar (`|`, `>`) or flow collection, an anchor, alias or tag (`&`, `*`, `!`), a quoted or
-`? ` key, a second YAML document, a tab, or a stray CR or Unicode line break, because YAML could
-then read the `base:` lines differently.
+block YAML that it can read one line at a time: plain keys (letters, digits, `_ . -`), `- ` list
+items, plain or quoted values, spaces for indentation, LF or CRLF line ends, valid UTF-8. A plain
+value may go on over more-indented lines, but `base.registry`, `base.repository` and
+`base.version` must each fit on one line. The check FAILs a file that has any of these, because
+YAML could read the `base:` lines differently, or PyYAML cannot load the file:
+
+- a quoted string or `[...]`/`{...}` that spans lines, a double-quoted escape YAML does not have,
+  or anything but a ` # comment` after a closing quote;
+- a block scalar (`|`, `>`), a flow collection, an anchor, alias or tag (`&`, `*`, `!`), a quoted
+  or `? ` key, or a second YAML document (one `---` before the first key is fine);
+- a tab outside a comment line, a NUL, control or other non-printable character, invalid UTF-8, a
+  CR outside a CRLF line end, or a Unicode line break (U+0085, U+2028, U+2029);
+- `: ` or a final `:` in a plain value, or a line that does not line up with the keys or items
+  above it;
+- a plain key or value that PyYAML cannot load: `=`, `<<`, `0b_` or `0x_` with no digits, a
+  decimal integer of more than 4300 digits, or a key of more than 1024 characters;
+- an unquoted key or value that starts with a date (`eol: 2027-06-30`): quote it.
+
+Some of the check's rules are stricter than YAML (fail-closed). PyYAML loads a block scalar, a
+one-line flow collection, a valid date, `"x"#c`, a `- ` or quoted line that continues a plain
+value, a surrogate escape (`"\uD800"`) and more than 100 nested blocks, but the check FAILs each.
+The check needs `cmp` (diffutils), which ubi9 and ubi-minimal images do not have: without it,
+every chained image FAILs with "cannot be checked for NUL bytes".
 `pixi run policy-check-chained-bases` (also run in CI by `validate-base-pins.yml`) fails on a
 missing `@sha256:` digest or any mismatch, so a tag bump updates both files in the same PR. Set
 the `ARG BASE_CONTAINER` default once, before the first `FROM`: the check fails a default set
