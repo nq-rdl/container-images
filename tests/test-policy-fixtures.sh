@@ -27,6 +27,8 @@
 #     fails transport-violations or transport-near-misses;
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
+#   - reading only the RUN text as written (no word-by-word view) fails
+#     transport-quoted-options;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -301,6 +303,22 @@ RUN ["/bin/sh", "-c", "curl -k -o /tmp/b https://example.com/b"]
 RUN ["curl", "-fsSL", "-H", "X-Flag: -k", "-o", "/tmp/c", "https://example.com/c"]
 # expect: [no_tls_bypass]
 ONBUILD RUN ["curl", "-H", "Accept: a;q=1", "-k", "https://example.com/d"]
+USER 1001
+EOF
+
+# The shell strips quotes before curl reads an option; a quoted header VALUE stays one word.
+run_case transport-quoted-options policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_tls_bypass]
+RUN curl '-k' -o /tmp/a https://example.com/a
+# expect: [no_tls_bypass]
+RUN curl "--insecure" -o /tmp/b https://example.com/b
+# expect: [no_tls_bypass]
+RUN curl -fsSL"k" -o /tmp/c https://example.com/c
+# expect: [no_tls_bypass]
+RUN sh -c "curl -fsS '-k' -o /tmp/d https://example.com/d"
+RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/e https://example.com/e
+RUN curl -fsSL -H "X-Flag: -k" -o '/tmp/-k' https://example.com/f
 USER 1001
 EOF
 

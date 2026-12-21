@@ -151,6 +151,35 @@ test_allows_tls_near_misses if {
 	]
 }
 
+# The shell removes quotes and backslash escapes before curl sees an option, so a quoted option
+# is an option. A quoted option VALUE (-H 'X-Flag: -k') is still one word, and not one.
+test_denies_quoted_options if {
+	every c in [
+		"curl '-k' https://x",
+		"curl \"--insecure\" https://x",
+		"curl \"-fsSL\"k https://x",
+		"curl -'k' https://x",
+		"curl -\\k https://x",
+		"'curl' -k https://x",
+		"curl '--proxy-insecure' -x https://proxy:3128 https://x",
+		"sh -c \"curl '-k' https://x\"",
+		"X=\"$(curl '-k' https://x)\"",
+		"kubectl \"--insecure-skip-tls-verify\" apply -f x.yaml",
+		"skopeo copy --src-tls-verify \"false\" docker://x oci:y",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+	every c in [
+		"curl -H 'X-Flag: -k' https://x",
+		"curl -H \"X-Flag: -k\" -o '/tmp/a b' https://x",
+		"curl -fsSL -o '/tmp/-k' https://x",
+		"sh -c \"curl -H 'X-Flag: -k' https://x\"",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl '-k' https://x")
+}
+
 test_tls_bypass_message if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -fsSLk` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl -fsSLk https://x -o /tmp/a")
 

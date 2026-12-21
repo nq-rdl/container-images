@@ -12,50 +12,54 @@ import data.helpers
 #
 # They apply to EVERY stage: a builder stage that fetches over an unverified channel
 # poisons the final image just as surely. ONBUILD triggers count as well, as they run in
-# every build FROM the image (helpers.build_steps). Inspected text, one entry each: every RUN
-# command, every ENV pair as "NAME=value", every ARG as "NAME[=default]", and every ADD source,
-# plain or ONBUILD. An exec-form (JSON) RUN is rewritten as the shell command line that passes
-# the same arguments, each quoted where it needs to be, so argument boundaries survive: in
-# ["curl", "-H", "X-Flag: -k", "https://x"] the -k belongs to the header. HEALTHCHECK, CMD and
-# ENTRYPOINT are runtime, not build-time fetches, and are not inspected. Limitation: the
-# rules read Containerfile text only. Heredoc RUN bodies (the parser drops them) and scripts
-# COPY'd into the build are not seen.
+# every build FROM the image (helpers.build_steps). HEALTHCHECK, CMD and ENTRYPOINT are
+# runtime, not build-time fetches, and are not inspected.
+#
+# Fetch items, one each: every RUN command, every ENV pair as "NAME=value", every ARG as
+# "NAME[=default]", and every ADD source, plain or ONBUILD. A RUN is read in several views, so
+# that a rule sees the words the shell hands the command, not only the text as written:
+#
+#   - the text as written (shell form only);
+#   - the command line rebuilt word by word: each word's quotes and backslash escapes removed
+#     (helpers.shell_word), then re-quoted only where it holds a space or other shell
+#     character, with each run of operator characters (; & | ( ) < > backtick) standing alone
+#     between spaces. curl '-k' reads as curl -k, while -H 'X-Flag: -k' stays one quoted
+#     word. An exec-form (JSON) RUN is already a list of words: it is rebuilt the same way, so
+#     its argument boundaries survive (in ["curl", "-H", "X-Flag: -k", "https://x"] the -k
+#     belongs to the header);
+#   - each word that holds a command line of its own (sh -c "curl '-k' ...", "$(...)"),
+#     rebuilt the same way, one level deep.
+#
+# These are word-level views of a shell command, not a shell: an option-shaped VALUE
+# (curl -d -k) counts as the option, variables are not expanded, and $CURL -k, aliases or a
+# .curlrc are not seen. Heredoc RUN bodies (the parser drops them) and scripts COPY'd into the
+# build are not seen either.
 
-_fetch_text contains [label, _run_text(instr)] if {
+# [label, key, views, url_text]: key keeps items apart; views, in the order a message prefers
+# them, are what the bypass patterns read; url_text is the one view the http:// URLs are read
+# from (the rebuilt command line, so a URL is cut at the same word boundary the shell uses).
+_fetch_items contains [label, [instr, 0], _run_views(instr), _run_views(instr)[_url_view(instr)]] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "run"
 }
 
-# The parser marks the exec form with "JSON": true and keeps its arguments as an array.
-_is_exec(instr) if instr.JSON == true
-
-_run_text(instr) := concat(" ", [_shell_quote(a) | some a in instr.Value]) if _is_exec(instr)
-
-_run_text(instr) := concat(" ", instr.Value) if not _is_exec(instr)
-
-# A word as a shell would need it written to pass it unchanged: bare if it holds only
-# characters no shell treats specially (Python's shlex.quote set), else single-quoted with
-# each ' written as '\''.
-_shell_quote(w) := w if regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
-
-_shell_quote(w) := concat("", ["'", replace(w, "'", `'\''`), "'"]) if not regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
-
 # ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form).
-_fetch_text contains [label, sprintf("%s=%s", [name, instr.Value[j + 1]])] if {
+_fetch_items contains [label, [instr, j], [text], text] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
 	j % 3 == 0
+	text := sprintf("%s=%s", [name, instr.Value[j + 1]])
 }
 
-_fetch_text contains [label, v] if {
+_fetch_items contains [label, [instr, v], [v], v] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
 }
 
-_fetch_text contains [label, src] if {
-	some [label, _, src] in _add_sources
+_fetch_items contains [label, [instr, src], [src], src] if {
+	some [label, instr, src] in _add_sources
 }
 
 # ADD sources: every argument but the last (the destination), as [label, instruction, source].
@@ -65,10 +69,54 @@ _add_sources contains [label, instr, src] if {
 	some src in array.slice(instr.Value, 0, count(instr.Value) - 1)
 }
 
-# The part of the text that matched, for the message, without the leading separator the
-# pattern anchors on (whitespace, ; & | ( . / a quote or backtick, or a literal \n inside a
-# printf string).
-_matched(pattern, text) := trim_space(regex.replace(regex.find_n(pattern, text, 1)[0], `^(?:[\s;&|(./'"\x60]|\\n)+`, ""))
+# The parser marks the exec form with "JSON": true and keeps its arguments as an array.
+_is_exec(instr) if instr.JSON == true
+
+_run_views(instr) := array.concat([_quote_words(instr.Value)], _nested(instr.Value)) if _is_exec(instr)
+
+_run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
+	not _is_exec(instr)
+	text := concat(" ", instr.Value)
+	words := [helpers.shell_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
+}
+
+_url_view(instr) := 0 if _is_exec(instr)
+
+_url_view(instr) := 1 if not _is_exec(instr)
+
+# Shell words (a quoted string or a backslash escape stays inside its word) and runs of
+# operator characters. A stray quote that never closes is skipped.
+_shell_tokens(text) := regex.find_n(`(?:[^\s'"\\;&|()<>\x60]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+|[;&|()<>\x60]+`, text, -1)
+
+_is_operator(t) if regex.match(`^[;&|()<>\x60]+$`, t)
+
+_canonical_token(t) := t if _is_operator(t)
+
+_canonical_token(t) := _shell_quote(helpers.shell_word(t)) if not _is_operator(t)
+
+_canonical(text) := concat(" ", [_canonical_token(t) | some t in _shell_tokens(text)])
+
+_quote_words(words) := concat(" ", [_shell_quote(w) | some w in words])
+
+# Words holding a command line of their own, rebuilt: any word with a space, ; & | or backtick.
+_nested(words) := sort({_canonical(w) | some w in words; regex.match(`[\s;&|\x60]`, w)})
+
+# A word as a shell would need it written to pass it unchanged: bare if it holds only
+# characters no shell treats specially (Python's shlex.quote set), else single-quoted with
+# each ' written as '\''.
+_shell_quote(w) := w if regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
+
+_shell_quote(w) := concat("", ["'", replace(w, "'", `'\''`), "'"]) if not regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
+
+# The first match of pattern across views (views in order, matches in order), for the message,
+# without the leading separator the pattern anchors on (whitespace, ; & | ( . / a quote or
+# backtick, or a literal \n inside a printf string).
+_first_hit(pattern, views) := hits[0] if {
+	hits := [_excerpt(m) | some v in views; some m in regex.find_n(pattern, v, -1)]
+	count(hits) > 0
+}
+
+_excerpt(m) := trim_space(regex.replace(m, `^(?:[\s;&|(./'"\x60]|\\n)+`, ""))
 
 # Short curl options that take no argument. In a cluster such as -fsSLk, a "k" is the
 # insecure flag only if every letter before it is one of these; after an argument-taking
@@ -109,19 +157,19 @@ _sig_bypass_patterns := {
 }
 
 deny contains msg if {
-	some [cmd, text] in _fetch_text
+	some [cmd, _, views, _] in _fetch_items
 	some name, pattern in _tls_bypass_patterns
-	regex.match(pattern, text)
+	excerpt := _first_hit(pattern, views)
 	not waived("no_tls_bypass")
-	msg := sprintf("[no_tls_bypass] %s `%s` turns off TLS or host verification (%s); trust the CA instead (DES: encryption in transit)", [cmd, _matched(pattern, text), name])
+	msg := sprintf("[no_tls_bypass] %s `%s` turns off TLS or host verification (%s); trust the CA instead (DES: encryption in transit)", [cmd, excerpt, name])
 }
 
 deny contains msg if {
-	some [cmd, text] in _fetch_text
+	some [cmd, _, views, _] in _fetch_items
 	some name, pattern in _sig_bypass_patterns
-	regex.match(pattern, text)
+	excerpt := _first_hit(pattern, views)
 	not waived("no_signature_bypass")
-	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, _matched(pattern, text), name])
+	msg := sprintf("[no_signature_bypass] %s `%s` skips package signature or digest checks (%s); import the signing key instead (supply-chain integrity)", [cmd, excerpt, name])
 }
 
 # Plaintext http:// URLs. Exempt: loopback hosts, and the values of *_proxy variables (an
@@ -139,7 +187,7 @@ _proxy_pair := `(?i)^[A-Za-z0-9_]*_proxy=`
 _proxy_assignment := "(?i)\\b[A-Za-z0-9_]*_proxy=(?:\"[^\"]*\"|'[^']*'|[^\\s\"'`\\\\|;&()<>]+)"
 
 _plain_http_urls contains [cmd, url] if {
-	some [cmd, text] in _fetch_text
+	some [cmd, _, _, text] in _fetch_items
 	not _is_proxy_pair(cmd, text)
 	some url in regex.find_n(_http_url, regex.replace(text, _proxy_assignment, ""), -1)
 	not regex.match(_loopback, url)
