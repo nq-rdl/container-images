@@ -19,9 +19,11 @@ import data.helpers
 #   --build-arg, either of which can be root, so it is denied (fail-closed). In a chained image
 #   (FROM ${BASE_CONTAINER} or ghcr.io/nq-rdl/...) the parent's ENV, which conftest cannot see,
 #   can set it (NB_UID in the notebook chain). That is accepted only when the user part is
-#   exactly one bare reference ($NAME or ${NAME}) to a variable the final stage does not declare
-#   at all, so that only the parent can set it. Text around it (r${NB_UID}), a second
-#   reference, or an ARG without a default (a --build-arg sets it) is denied (fail-closed).
+#   exactly one bare reference ($NAME or ${NAME}) to a variable the final stage had not
+#   declared where that reference was written, so that only the parent can set it: USER
+#   ${NB_UID}, or a no-op re-export ENV NB_UID=${NB_UID} then USER ${NB_UID} (the ENV reads
+#   the parent's NB_UID). Text around it (r${NB_UID}), a second reference, or an ARG without a
+#   default before it (a --build-arg sets it) is denied (fail-closed).
 # - Limitation: a --build-arg that overrides a non-root ARG default is not seen.
 # - Waivers: policy_waivers["nonroot_user"] in waivers.rego. A waived image that already
 #   ends on a non-root USER gets a stale-waiver warning.
@@ -37,11 +39,15 @@ _final_user_at := _final_users[count(_final_users) - 1]
 final_user := _final_user_at[1]
 
 # The values the final USER can take, quotes removed (with either escape character) and every
-# reference expanded.
-_final_user_values := {v |
+# reference expanded, as [index, text] segments (helpers.expand_segments) and as strings.
+_final_user_expansions := {segs |
 	some w in helpers.shell_words(final_user)
-	some v in helpers.expand_word(w, _final_user_at[0])
+	some segs in helpers.expand_segments(w, _final_user_at[0])
 }
+
+_joined(segs) := concat("", [t | some [_, t] in segs])
+
+_final_user_values := {_joined(segs) | some segs in _final_user_expansions}
 
 # The user part of user[:group]: up to the first ":" outside ${...}.
 _user_part(s) := regex.find_n(`^(?:\$\{[^}]*\}|[^:])*`, s, 1)[0]
@@ -65,21 +71,23 @@ _inherits_parent_env if startswith(_final_from, "ghcr.io/nq-rdl/")
 _inherits_parent_env if _final_from == "${BASE_CONTAINER}"
 
 # A value whose user part only the parent image's ENV can set: one bare reference to a variable
-# the final stage does not declare.
-_parent_sets(w) if {
+# the final stage had not declared where the reference was written (the index of the first
+# segment that holds a "$", which is where the user part's reference sits).
+_parent_sets(segs) if {
 	_inherits_parent_env
-	p := _user_part(w)
+	p := _user_part(_joined(segs))
 	r := helpers.lead_ref(p)
 	r[3] == p
 	r[1] == ""
-	not helpers.declared_at(r[0], _final_user_at[0])
+	j := [k | some [k, t] in segs; contains(t, "$")][0]
+	not helpers.declared_at(r[0], j)
 }
 
 _final_user_unresolved if {
 	not _final_user_root
-	some w in _final_user_values
-	contains(_user_part(w), "$")
-	not _parent_sets(w)
+	some segs in _final_user_expansions
+	contains(_user_part(_joined(segs)), "$")
+	not _parent_sets(segs)
 }
 
 deny contains msg if {

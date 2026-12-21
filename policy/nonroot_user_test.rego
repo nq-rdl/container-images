@@ -185,6 +185,8 @@ test_chained_image_accepts_only_a_bare_parent_variable if {
 		[_nr_arg("NB_UID"), _user("${NB_UID}")],
 		[_nr_arg("X"), _nr_env("U", "${X}"), _user("${U}")],
 		[_user("${NB_UID#x}")],
+		[_nr_arg("NB_UID"), _nr_env("NB_UID", "${NB_UID}"), _user("${NB_UID}")],
+		[_nr_env("NB_UID", "r${NB_UID}"), _user("${NB_UID}")],
 	] {
 		count(_nr(deny)) == 1 with input as array.concat([_base_arg, _from_chained], tail)
 	}
@@ -195,9 +197,17 @@ test_chained_image_accepts_only_a_bare_parent_variable if {
 		[_user("${NB_UID}:${NB_GID}")],
 		[_user("${NB_UID}:0")],
 		[_nr_env("U", "${NB_UID}"), _user("${U}")],
+
+		# A no-op re-export: the ENV's own reference is to the parent's NB_UID, which the stage
+		# had not declared where the ENV was written.
+		[_nr_env("NB_UID", "${NB_UID}"), _user("${NB_UID}")],
+		[_nr_env("NB_UID", "${NB_UID}"), _nr_env("U", "${NB_UID}"), _user("${U}:0")],
 	] {
 		count(_nr(deny)) == 0 with input as array.concat([_base_arg, _from_chained], tail)
 	}
+
+	# Not in a UBI-based stage, where no parent sets it: there the re-export is empty.
+	count(_nr(deny)) == 1 with input as [_from_ubi, _nr_env("NB_UID", "${NB_UID}"), _user("${NB_UID}")]
 
 	# A builder stage's ARG is not visible in the final stage, so it does not count.
 	count(_nr(deny)) == 0 with input as [

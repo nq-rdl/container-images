@@ -26,7 +26,8 @@
 #     fails escape-directive-backtick and escape-directive-backtick-uid;
 #   - accepting any unresolved USER in a chained image, not only a bare reference to a variable
 #     the stage does not declare, fails nonroot-chained-USER___NB_UID_0 and
-#     nonroot-chained-ARG_NB_UID_USER___NB_UID_;
+#     nonroot-chained-ARG_NB_UID_USER___NB_UID_; testing the declaration at the USER, not
+#     where the leftover reference was written, fails nonroot-variable-chained-reexport;
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
@@ -227,6 +228,14 @@ FROM ${BASE_CONTAINER}
 USER ${NB_UID}
 EOF
 
+# Also through a no-op re-export: the ENV reads the parent's NB_UID.
+run_case nonroot-variable-chained-reexport policy-fixture <<'EOF'
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+FROM ${BASE_CONTAINER}
+ENV NB_UID=${NB_UID}
+USER ${NB_UID}
+EOF
+
 # But only a bare reference to a variable the stage does not declare. Every reference is
 # expanded, wherever it sits and however deep (BuildKit gives Config.User=root for each of
 # these); what is left over beyond that one bare reference is this build's to set. One case
@@ -237,7 +246,7 @@ FROM ${BASE_CONTAINER}'
 # shellcheck disable=SC2016
 for form in 'ARG X=oot|USER r${X}' 'ARG A=ro|ARG B=ot|USER ${A}${B}' \
     'ARG A=root|ARG B=${A}|ARG C=${B}|ARG D=${C}|USER ${D}' 'ARG Z=0|USER 0${Z}' \
-    'USER ${NB_UID}0' 'ARG NB_UID|USER ${NB_UID}'; do
+    'USER ${NB_UID}0' 'ARG NB_UID|USER ${NB_UID}' 'ARG NB_UID|ENV NB_UID=${NB_UID}|USER ${NB_UID}'; do
   run_case "nonroot-chained-$(printf '%s' "$form" | tr -c 'A-Za-z0-9' '_')" policy-fixture <<EOF
 ${CHAINED}
 $(printf '%s\n' "$form" | tr '|' '\n')

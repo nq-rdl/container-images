@@ -173,6 +173,8 @@ _steps(words) := {w | some segs in words; some w in _step(segs)}
 # through their own references, up to eight in all (USER r${X} with ARG X=oot gives "root";
 # ENV U=${A} with ARG A=0 gives "0"). A result that still contains "$" has a part this file
 # does not set (or a chain longer than eight); each rule decides whether that fails closed.
-expand_word(s, i) := {concat("", [text | some [_, text] in segs]) |
-	some segs in _steps(_steps(_steps(_steps(_steps(_steps(_steps(_steps({[[i, s]]}))))))))
-}
+expand_word(s, i) := {concat("", [text | some [_, text] in segs]) | some segs in expand_segments(s, i)}
+
+# The same values as lists of [index, text] segments: a reference left in a value was written
+# at its segment's index (ENV NB_UID=${NB_UID} leaves the ${NB_UID} it read, written at the ENV).
+expand_segments(s, i) := _steps(_steps(_steps(_steps(_steps(_steps(_steps(_steps({[[i, s]]}))))))))
