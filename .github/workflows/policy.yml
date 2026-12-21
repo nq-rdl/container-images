@@ -16,13 +16,19 @@ jobs:
   conftest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install conftest
         run: |
+          set -euo pipefail
+          # Keep in step with the conftest version in pixi.lock.
           CONFTEST_VERSION=0.68.0
-          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
-            | tar xz -C /usr/local/bin conftest
+          # SHA-256 of conftest_0.68.0_Linux_x86_64.tar.gz from the release's checksums.txt.
+          CONFTEST_SHA256=6b17eb541b1f9389aa05df651f42ee899609c96802609977a9ef2479e37611b3
+          curl -fsSL -o "${RUNNER_TEMP}/conftest.tar.gz" \
+            "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          echo "${CONFTEST_SHA256}  ${RUNNER_TEMP}/conftest.tar.gz" | sha256sum -c -
+          tar xzf "${RUNNER_TEMP}/conftest.tar.gz" -C /usr/local/bin conftest
 
       # The *_test.rego unit tests for every package under policy/. They run first so
       # that a broken rule fails here, not as a confusing corpus result below.
@@ -42,7 +48,7 @@ jobs:
   workflow-tags:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate build workflow tag compliance
         run: bash tests/test-build-workflow-tags.sh
