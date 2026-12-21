@@ -1,0 +1,3 @@
+kind: Security
+body: Scheduled Trivy rescan pins its actions to commit SHAs, verifies the yq download, and scans each distinct image once instead of once per tag
+time: 2026-12-21T05:35:46.227247927Z
