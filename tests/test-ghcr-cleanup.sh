@@ -37,7 +37,9 @@
 # deleted pinned 112/113 (exit 0); it now aborts the package. (c)'s plan-snapshot check was
 # added red too: the plan file got `applied` only after the last package had been applied.
 # (q) pins the non-404 listing errors (403, 500): treating every listing error as a 404 SKIP
-# (exit 0) passed every other case; it fails 8 checks of (q).
+# (exit 0) passed every other case; it fails 8 checks of (q). Likewise (f) now covers all five
+# busy statuses and (l2) a verify failure on a repo-pinned root and on its child: querying only
+# queued/in_progress, or verifying only tagged roots, used to pass.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -488,7 +490,8 @@ check "(e) delete set" "$(sorted "$(plan_delete multi-ubi9)")" "108 109 110 111 
 check "(e) KEEP 115 (6 days old)" "$(why multi-ubi9 115)" younger-than-min-age
 
 # ---------------------------------------------------------------------------
-# (f) Busy guard: a queued/in-progress build.yml run -> exit 0, nothing listed or deleted.
+# (f) Busy guard: a build.yml run in any not-yet-finished status (queued, in_progress, waiting,
+#     requested, pending) -> exit 0, nothing listed or deleted.
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== (f) busy guard ==="
@@ -501,6 +504,12 @@ check_grep "(f) says a build is running" "build\.yml.*in_progress"
 n=$(grep -c 'repos/test-org/test-repo/actions/workflows/build.yml/runs?status=' "$STATE/gh.log" || true)
 if [ "$n" -ge 1 ]; then pass_case "(f) build.yml runs queried in GITHUB_REPOSITORY"
 else fail_case "(f) build.yml runs queried in GITHUB_REPOSITORY (no such gh call)"; fi
+for st in queued waiting requested pending; do
+  GH_BUSY_STATUS=$st GHCR_CLEANUP_BUSY_WORKFLOWS=build.yml GITHUB_REPOSITORY=test-org/test-repo \
+    run_purge --apply --keep-superseded 0 --plan-out "$PLAN"
+  check "(f) ${st}: exit 0, no package listed" "$RC $(grep -c '/packages/' "$STATE/gh.log" || true)" "0 0"
+  check_grep "(f) ${st}: says a build.yml run is ${st}" "build\.yml: 1 run\(s\) ${st}"
+done
 
 echo ""
 echo "=== (g) busy guard re-checked before apply ==="
@@ -569,6 +578,19 @@ CRANE_VERIFY_FAIL="$(D 103)" run_purge --apply --package multi-ubi9 --keep-super
 check "(l) exit 1" "$RC" 1
 check "(l) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
 check_grep "(l) restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+
+# Verify walks the repo-pinned roots too, not only the tagged ones: 112 is pinned by
+# images/chain-ubi9/Containerfile, 113 is its child.
+for vc in "112:the repo-pinned root" "113:the child of the repo-pinned root"; do
+  v=${vc%%:*}
+  echo ""
+  echo "=== (l2) post-apply verify fails on ${vc#*:} ${v} ==="
+  CRANE_VERIFY_FAIL="$(D "$v")" run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+  check "(l2) ${v}: exit 1" "$RC" 1
+  check "(l2) ${v}: verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
+  check_grep "(l2) ${v}: the missing digest is named" "VERIFY FAILED multi-ubi9: $(D "$v")"
+  check_grep "(l2) ${v}: restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+done
 
 # ---------------------------------------------------------------------------
 # (m) Usage errors exit 2 before any API call.
