@@ -33,8 +33,10 @@ import data.helpers
 #
 # These are word-level views of a shell command, not a shell: an option-shaped VALUE
 # (curl -d -k) counts as the option; variables, brace expansion and command output are not
-# expanded (curl -${X}k, curl -{k,s}, curl `echo -k`); $CURL -k, aliases, abbreviated long
-# options (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
+# expanded (curl -${X}k, curl -{k,s}, curl `echo -k`), except that a reference in front of a
+# flag or of curl is read as empty (${EMPTY}--insecure, curl $EMPTY-k, ${EMPTY}curl -k), so
+# curl -o ${NAME}-k.tgz counts as -k; $CURL -k, aliases, abbreviated long options
+# (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
 # them) and scripts COPY'd into the build are not seen either.
 
 # [label, key, views, url_groups, written]: key keeps items apart; views, in the order a message
@@ -239,25 +241,33 @@ _excerpt(m) := trim_space(regex.replace(regex.replace(m, `^(?:[\s;&|(./='"\x60]|
 # option (-o, -H, ...) the rest of the cluster is that option's value (-okubectl).
 _curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
 
+# Variable references and quotes that may come out empty in front of a word: ${EMPTY}--insecure,
+# $EMPTY-k and "${EMPTY}"-k are bare flags once the shell is done, and ${EMPTY}curl is curl.
+# Fail-closed: any reference there counts as empty, so curl -o ${NAME}-k.tgz reads as -k.
+_empty_prefix := `(?:\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\})|['"])*`
+
 # curl as a command word: at the start, after a separator, a path (/usr/bin/curl), a quote
-# (sh -c 'curl ...') or a backtick (\x60 is a backtick; rego raw strings cannot hold one). Its
-# arguments run to the next unquoted ; & | newline or backtick: quoted strings and backslash
-# escapes are stepped over whole, so a ; inside -H 'Accept: a;q=1' does not end the scan and
-# a -k inside -H 'X-Flag: -k' is not an option. The option may start with a quote: a rebuilt
-# view single-quotes a word that holds a shell character (curl -k$(true) reads as '-k$').
-_curl_command := `(?:^|[\s;&|(/'"\x60])curl\s(?:(?:[^;&|\n'"\x60\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s)?`
+# (sh -c 'curl ...') or a backtick (\x60 is a backtick; rego raw strings cannot hold one), maybe
+# after an empty prefix. Its arguments run to the next unquoted ; & | newline or backtick:
+# quoted strings and backslash escapes are stepped over whole, so a ; inside -H 'Accept: a;q=1'
+# does not end the scan and a -k inside -H 'X-Flag: -k' is not an option. An option may follow
+# an empty prefix, which also covers the quote a rebuilt view puts round a word that holds a
+# shell character (curl -k$(true) reads as '-k$', and ${EMPTY}curl as '${EMPTY}curl', so the
+# command name may end in that closing quote).
+_curl_command := sprintf(`(?:^|[\s;&|(/'"\x60])%scurl['"]?\s(?:(?:[^;&|\n'"\x60\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s)?%s`, [_empty_prefix, _empty_prefix])
 
 # A flag starts after whitespace, a shell operator, = (FLAGS=--insecure), a quote or a backtick,
-# and ends at whitespace, a shell operator or redirection, a closing quote or backtick, a "$"
-# (an expansion that may come out empty: --insecure${EMPTY}, --insecure$(true)), or the end of
-# the text: `--insecure; true` and `sh -c '... --insecure'` end the flag as a space does. No
-# option name goes on with a "$", so the last is fail-closed at no cost.
-_flag_start := `(?:^|[\s;&|(=\x60'"])`
+# then an empty prefix, and ends at whitespace, a shell operator or redirection, a closing quote
+# or backtick, a "$" (an expansion that may come out empty: --insecure${EMPTY},
+# --insecure$(true)), or the end of the text: `--insecure; true` and `sh -c '... --insecure'`
+# end the flag as a space does. No option name goes on with a "$", so the last is fail-closed at
+# no cost.
+_flag_start := sprintf(`(?:^|[\s;&|(=\x60'"])%s`, [_empty_prefix])
 
 _flag_end := `(?:[\s;&|)<>\x60'"$]|$)`
 
 _tls_bypass_patterns := {
-	"curl -k": sprintf(`%s'?-[%s]*k`, [_curl_command, _curl_noarg_short]),
+	"curl -k": sprintf(`%s-[%s]*k`, [_curl_command, _curl_noarg_short]),
 	"--insecure": sprintf(`%s--(?:proxy-|doh-)?insecure(?:=(?i:true|t|1))?%s`, [_flag_start, _flag_end]),
 	"wget certificate check off": `--no-check-certificate|(?i)check_certificate\s*=\s*off\b`,
 	"pip/uv trusted or insecure host": _trusted_host_pattern,
@@ -303,7 +313,7 @@ _set_value := `["'\[]*[^\s"'\[\];&|)<>\x60\\=-][^\s"'\[\];&|)<>\x60\\]*`
 # Where a config key starts, and what may come between `set` and the key (its options).
 _key_start := `(?:^|[^A-Za-z0-9_-]|\\n)`
 
-_set_verb := `(?:^|[\s;&|(])set\s+(?:-\S+\s+)*`
+_set_verb := sprintf(`(?:^|[\s;&|(])%sset\s+(?:-\S+\s+)*`, [_empty_prefix])
 
 # After a config file's delimiter: spaces, or a newline written as \n in a printf string.
 _line_gap := `(?:\s|\\n)*`

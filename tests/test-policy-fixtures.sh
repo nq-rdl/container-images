@@ -43,7 +43,8 @@
 #     transport-quoted-option-values (a nested line's escaped quotes); removing RUN words' quotes with helpers.shell_word (no $'...'
 #     or $"...") instead of _run_word fails transport-bash-quoting;
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
-#     ending a flag without "$" fails transport-flag-end-expansions;
+#     ending a flag without "$" fails transport-flag-end-expansions, and starting one (or the
+#     curl command name) only right after a separator fails transport-flag-start-expansions;
 #   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
 #     transport-add-forms, and taking an exec-form source as written fails
 #     transport-add-exec-quoting; not expanding its variables (no helpers.expand_word) fails
@@ -445,6 +446,30 @@ RUN kubectl apply -f /tmp/x.yaml --insecure-skip-tls-verify$(true)
 ONBUILD RUN curl --insecure$(true) -o /tmp/c https://example.com/c
 # expect: [no_tls_bypass]
 RUN helm upgrade --install x /tmp/chart --kube-insecure-skip-tls-verify
+USER 1001
+EOF
+
+# So does an expansion in front of a flag, or of the command name. (Each RUN gives a different
+# excerpt: conftest reports a repeated message once.)
+run_case transport-flag-start-expansions policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_tls_bypass]
+RUN curl -fsS -o /tmp/a https://example.com/a ${EMPTY}--insecure
+# expect: [no_tls_bypass]
+RUN curl $EMPTY-k -o /tmp/b https://example.com/b
+# expect: [no_tls_bypass]
+RUN curl ${EMPTY:-}-sSk -o /tmp/c https://example.com/c
+# expect: [no_tls_bypass]
+RUN ["sh", "-c", "curl -o /tmp/d https://example.com/d ${EMPTY}--proxy-insecure"]
+# expect: [no_tls_bypass]
+RUN ${EMPTY}curl -k -o /tmp/e https://example.com/e
+USER 1001
+EOF
+
+run_case transport-flag-start-expansions-values policy-fixture <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+RUN curl -fsSL -o /tmp/${NAME}-linux.tgz https://example.com/a
+RUN curl -fsSL -H "X-Flag: ${V}-k" -o /tmp/b https://example.com/b
 USER 1001
 EOF
 

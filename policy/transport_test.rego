@@ -277,6 +277,38 @@ test_flag_ends_at_shell_delimiters if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x --insecure${EMPTY}")
 }
 
+# An expansion that may come out empty also leaves a bare flag when it comes first in the word
+# (${EMPTY}--insecure is --insecure), and before the command name (${EMPTY}curl is curl).
+test_flag_starts_after_an_expansion if {
+	every c in [
+		"curl https://x ${EMPTY}--insecure",
+		"curl https://x $EMPTY--insecure",
+		"curl ${EMPTY}-k https://x",
+		"curl $EMPTY-k https://x",
+		"curl ${EMPTY:-}-k https://x",
+		"curl ${EMPTY}-sSk https://x",
+		"curl -fsS ${A}${B}-k https://x",
+		"curl \"${EMPTY}\"-k https://x",
+		"curl https://x ${EMPTY}--proxy-insecure",
+		"${EMPTY}curl -k https://x",
+		"pip config ${EMPTY}set global.trusted-host pypi.org",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _exec(["sh", "-c", "curl https://x ${EMPTY}--insecure"])
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _exec(["curl", "${EMPTY}-k", "https://x"])
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `${EMPTY}--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x ${EMPTY}--insecure")
+
+	# Text after the expansion that is not the option is still not one.
+	every c in [
+		"curl -fsSL -o /tmp/${NAME}-linux.tgz https://x",
+		"curl -fsSL https://x/${VERSION}-k.tgz -o /tmp/a",
+		"curl -fsSL -H \"X-Flag: ${V}-k\" https://x",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+}
+
 # The word-by-word RUN view sets operators apart, which hides the flag patterns' own end
 # anchors; they are checked here on text no view rebuilds (a RUN as written, an ENV value).
 test_flag_patterns_end_at_delimiters if {
