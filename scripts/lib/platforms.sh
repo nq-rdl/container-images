@@ -31,7 +31,9 @@
 #       at manifests[N]: ...", "has an invalid index platform at manifests[N]: ...").
 #
 #   missing_platforms "<have>" <want>...
-#       <have> is index_platforms output. Prints, one per line and once, each wanted platform
+#       <have> is index_platforms output. Every argument is data, never a jq option: a <want>
+#       such as '-r', '--' or '--arg' is an invalid wanted platform (status 1) like any other.
+#       Prints, one per line and once, each wanted platform
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
 #       Platforms compare in canonical form, containerd's platforms.Normalize spelling (see
 #       canonical in platforms.jq): arm64 = arm64/v8, arm64/9 = arm64/v9, arm = arm/v7,
@@ -96,6 +98,11 @@ canonical_platforms() {
 missing_platforms() {
   local have=$1
   shift
+  # The wanted platforms are data, never jq options: jq still parses options after --args, so
+  # '-r', '-c' or '--arg' would be taken as one (status 0 or 2 instead of the data verdict). The
+  # '--' after --args ends option parsing, so every value lands in $ARGS.positional verbatim; it
+  # must come after the program, since jq 1.6 rejects a '--' before it (1.7 and 1.8 accept both).
+  # <have> is safe as it is: --arg takes its value verbatim.
   # shellcheck disable=SC2016  # $have and $ARGS are jq variables, not shell ones
   _platforms_jq --null-input --arg have "$have" '
     include "platforms";
@@ -104,5 +111,5 @@ missing_platforms() {
       | reduce ($ARGS.positional[] | canonical_platform("wanted") | select(IN($h[]) | not)) as $m
           ([]; if any(.[]; . == $m) then . else . + [$m] end)
       | ("ok", .[])
-    ) catch ("error " + tostring)' --args "$@"
+    ) catch ("error " + tostring)' --args -- "$@"
 }

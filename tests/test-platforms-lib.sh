@@ -32,6 +32,8 @@
 # found: architecture "amd64 linux/arm64" came out as two platforms, a numeric variant vanished.
 # The containerd alias cases (i386, armhf, armel, arm64 9/9.0/v9.0, macos) were added before
 # canonical knew those aliases; 16 of them failed.
+# The option-like wanted values (-c, --, -x, -r, --arg, ...) were added before missing_platforms
+# ended jq's option parsing with '--'; 37 of them failed (status 0: taken as a jq option, or 2).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -402,6 +404,30 @@ ok_is "no platforms: nothing printed" ""
 for bad in linux "" linux/ linux/arm/v7/x "linux/amd64 linux/arm64"; do
   run_canonical linux/amd64 "$bad"
   err_has "'$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
+done
+
+echo ""
+echo "=== wanted / <have> values are data, never jq options ==="
+# A wanted platform that starts with '-' used to reach jq's option parser: -r and -c were taken
+# as options (so 'canonical_platforms linux/amd64 -r' succeeded and the guard bootstrap-skipped),
+# --arg ate the next values, -h printed help: status 0 or 2, never the data verdict. Each must be
+# an invalid wanted platform (status 1), first or after a valid one, as must an empty value and
+# one with a newline.
+for bad in -c -- -x -r --arg --args --jsonargs -L -h --help -n -e "" "$(printf 'linux/amd64\nlinux/arm64')"; do
+  json=$(jq -nr --arg v "$bad" '$v | tojson')
+  run_canonical linux/amd64 "$bad"
+  err_has "canonical_platforms linux/amd64 $json -> invalid wanted platform (data, status 1)" "invalid wanted platform $json"
+  run_canonical "$bad" linux/amd64
+  err_has "canonical_platforms $json linux/amd64 -> invalid wanted platform (data, status 1)" "invalid wanted platform $json"
+  run_missing "linux/amd64" linux/amd64 "$bad"
+  err_has "missing_platforms <have> linux/amd64 $json -> invalid wanted platform (data, status 1)" "invalid wanted platform $json"
+done
+run_canonical --arg w0 linux/amd64
+err_has "canonical_platforms --arg w0 linux/amd64 -> invalid wanted platform \"--arg\"" 'invalid wanted platform "--arg"'
+# <have> is passed with --arg, which takes its value verbatim: a dash-leading one is an index entry.
+for bad in -c -- -r --arg; do
+  run_missing "$bad" linux/amd64
+  err_has "missing_platforms '$bad' linux/amd64 -> invalid index platform (data, status 1)" "invalid index platform \"$bad\""
 done
 
 # ---------------------------------------------------------------------------

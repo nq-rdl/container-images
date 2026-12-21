@@ -49,6 +49,9 @@
 # SKIP (exit 0, strict or not) until the guard validated its platforms (canonical_platforms)
 # before the tag probe; they FAILED first. (r5) and (s1) moved to that earlier check and now
 # assert no registry call; (s2) keeps a jq failure inside index_platforms covered.
+# (u1) to (u3) an image.yaml value '-r', '--arg' or '--' with the parent tag unpublished: jq took
+# '-r' and '--' as options and '--arg' as one missing its operands, so canonical_platforms passed
+# (SKIP, exit 0) or failed as a jq error; they FAILED first and now fail as invalid wanted platforms.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -610,6 +613,30 @@ done <<'TABLE'
 (t1) platform 'linux'|linux
 (t2) platform 'linux//v7'|linux//v7
 (t3) platform 'linux/arm/v7/x'|linux/arm/v7/x
+TABLE
+
+echo ""
+echo "=== (u) image.yaml platform values are data, checked as written; parent tag unpublished ==="
+# Each value must reach canonical_platforms as written and fail there, strict or not, before the
+# tag probe whose bootstrap SKIP would otherwise hide it.
+# <label>|<item line as written in image.yaml, after a valid '  - linux/amd64'>|<value as JSON>
+while IFS='|' read -r label item want; do
+  reset_case
+  make_cf child "$R:1.0@$PH"
+  printf 'name: test\nplatforms:\n  - linux/amd64\n%s\n' "$item" > "$REPO/images/child/image.yaml"
+  stub "$R:1.0" 1 "" "$ABSENT_TAG"
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: blamed on image.yaml, value shown as written" \
+      "FAIL: images/child/Containerfile: platforms in images/child/image.yaml: invalid wanted platform $want"
+    refute "$label${strict:+, strict}: no bootstrap SKIP" '^SKIP: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(u1) value '-r' (jq took it as an option)|  - -r|"-r"
+(u2) value '--arg' (jq took it as an option)|  - --arg|"--arg"
+(u3) value '--'|  - --|"--"
 TABLE
 
 # ---------------------------------------------------------------------------
