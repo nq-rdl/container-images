@@ -180,6 +180,40 @@ test_denies_quoted_options if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl '-k' https://x")
 }
 
+# A flag ends at any shell delimiter, not only at a space: ; && || | & ( ) > a backtick, a
+# closing quote, or the end of a continued line. kubectl's explicit =false is still allowed.
+test_flag_ends_at_shell_delimiters if {
+	every c in [
+		"curl https://x --insecure; true",
+		"curl https://x --insecure&& true",
+		"curl https://x --insecure|| true",
+		"curl https://x --insecure| tee /tmp/log",
+		"curl https://x --insecure& wait",
+		"(curl https://x --insecure)",
+		"X=`curl https://x --insecure`",
+		"sh -c 'curl https://x --insecure'",
+		"curl https://x --insecure>/dev/null",
+		"curl https://x    --insecure",
+		"kubectl apply -f x.yaml --insecure-skip-tls-verify; true",
+		"kubectl apply -f x.yaml --insecure-skip-tls-verify=TRUE&& true",
+		"sh -c 'helm repo add x https://x --insecure-skip-tls-verify'",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _run(c)
+	}
+	every c in [
+		"kubectl apply -f x.yaml --insecure-skip-tls-verify=false; true",
+		"kubectl --insecure-skip-tls-verify=false&& true",
+		"sh -c 'helm repo add x https://x --insecure-skip-tls-verify=false'",
+	] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _run(c)
+	}
+
+	# ENV and ARG values are shell words too: the quotes come off before a tool reads them.
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("CURL_FLAGS", "\"--insecure\"")
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg("CURL_FLAGS=--insecure")
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `--insecure` turns off TLS or host verification (--insecure); trust the CA instead (DES: encryption in transit)"} with input as _run("curl https://x --insecure; true")
+}
+
 test_tls_bypass_message if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -fsSLk` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl -fsSLk https://x -o /tmp/a")
 

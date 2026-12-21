@@ -43,16 +43,19 @@ _fetch_items contains [label, [instr, 0], _run_views(instr), _run_views(instr)[_
 	kind == "run"
 }
 
-# ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form).
-_fetch_items contains [label, [instr, j], [text], text] if {
+# ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form). An ENV
+# value or ARG default is a shell word to BuildKit, so it is also read with its quotes removed
+# (ENV CURL_FLAGS="--insecure" holds --insecure).
+_fetch_items contains [label, [instr, j], [text, sprintf("%s=%s", [name, helpers.shell_word(value)])], text] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
 	j % 3 == 0
-	text := sprintf("%s=%s", [name, instr.Value[j + 1]])
+	value := instr.Value[j + 1]
+	text := sprintf("%s=%s", [name, value])
 }
 
-_fetch_items contains [label, [instr, v], [v], v] if {
+_fetch_items contains [label, [instr, v], [v, helpers.shell_word(v)], v] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
@@ -109,14 +112,14 @@ _shell_quote(w) := w if regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
 _shell_quote(w) := concat("", ["'", replace(w, "'", `'\''`), "'"]) if not regex.match(`^[A-Za-z0-9_@%+=:,./-]+$`, w)
 
 # The first match of pattern across views (views in order, matches in order), for the message,
-# without the leading separator the pattern anchors on (whitespace, ; & | ( . / a quote or
-# backtick, or a literal \n inside a printf string).
+# without the leading separator the pattern anchors on (whitespace, ; & | ( . / = a quote or
+# backtick, or a literal \n inside a printf string) or the delimiter a flag pattern ends on.
 _first_hit(pattern, views) := hits[0] if {
 	hits := [_excerpt(m) | some v in views; some m in regex.find_n(pattern, v, -1)]
 	count(hits) > 0
 }
 
-_excerpt(m) := trim_space(regex.replace(m, `^(?:[\s;&|(./'"\x60]|\\n)+`, ""))
+_excerpt(m) := trim_space(regex.replace(regex.replace(m, `^(?:[\s;&|(./='"\x60]|\\n)+`, ""), `[\s;&|)<>'"\x60]+$`, ""))
 
 # Short curl options that take no argument. In a cluster such as -fsSLk, a "k" is the
 # insecure flag only if every letter before it is one of these; after an argument-taking
@@ -130,9 +133,16 @@ _curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
 # a -k inside -H 'X-Flag: -k' is not an option.
 _curl_command := `(?:^|[\s;&|(/'"\x60])curl\s(?:(?:[^;&|\n'"\x60\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s)?`
 
+# A flag starts after whitespace, a shell operator, = (FLAGS=--insecure), a quote or a backtick,
+# and ends at whitespace, a shell operator or redirection, a closing quote or backtick, or the
+# end of the text: `--insecure; true` and `sh -c '... --insecure'` end the flag as a space does.
+_flag_start := `(?:^|[\s;&|(=\x60'"])`
+
+_flag_end := `(?:[\s;&|)<>\x60'"]|$)`
+
 _tls_bypass_patterns := {
 	"curl -k": sprintf(`%s-[%s]*k`, [_curl_command, _curl_noarg_short]),
-	"--insecure": `(?:^|\s)--(?:proxy-|doh-)?insecure(?:=(?:true|1)\b|\s|$)`,
+	"--insecure": sprintf(`%s--(?:proxy-|doh-)?insecure(?:=(?i:true|t|1))?%s`, [_flag_start, _flag_end]),
 	"wget certificate check off": `--no-check-certificate|(?i)check_certificate\s*=\s*off\b`,
 	"pip/uv trusted or insecure host": `(?i)trusted[-_]host|UV_INSECURE_HOST|allow[-_]insecure[-_]host`,
 	"sslverify off": `(?i)(?:^|[^A-Za-z0-9_]|\\n)sslverify\s*=\s*["']?(?:0|false|no|off)\b`,
@@ -143,7 +153,7 @@ _tls_bypass_patterns := {
 	"conda ssl_verify off": `(?i)ssl_verify(?:\s*[=:]\s*|\s+)["']?(?:false|0|no)\b`,
 	"pixi tls-no-verify": `(?i)tls[-_]no[-_]verify`,
 	"aws --no-verify-ssl": `--no-verify-ssl\b`,
-	"kubectl/helm --insecure-skip-tls-verify": `--insecure-skip-tls-verify(?:=(?:true|1))?(?:\s|$)`,
+	"kubectl/helm --insecure-skip-tls-verify": sprintf(`--insecure-skip-tls-verify(?:=(?i:true|t|1))?%s`, [_flag_end]),
 	"podman/skopeo/buildah tls-verify off": `--(?:src-|dest-)?tls-verify(?:=|\s+)(?:false|0)\b`,
 	"ssh StrictHostKeyChecking=no": `(?i)StrictHostKeyChecking(?:\s*=\s*|\s+)["']?no\b`,
 }

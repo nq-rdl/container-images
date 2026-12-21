@@ -28,7 +28,8 @@
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
-#     transport-quoted-options;
+#     transport-quoted-options and transport-delimiters;
+#   - ending --insecure at whitespace only fails transport-delimiters (the ENV line);
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -319,6 +320,24 @@ RUN curl -fsSL"k" -o /tmp/c https://example.com/c
 RUN sh -c "curl -fsS '-k' -o /tmp/d https://example.com/d"
 RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/e https://example.com/e
 RUN curl -fsSL -H "X-Flag: -k" -o '/tmp/-k' https://example.com/f
+USER 1001
+EOF
+
+# A flag ends at any shell delimiter or closing quote, and continuation lines join with spaces.
+run_case transport-delimiters policy-fixture <<EOF
+FROM ${UBI}
+# expect: [no_tls_bypass]
+RUN curl -fsS -o /tmp/a https://example.com/a --insecure; true
+# expect: [no_tls_bypass]
+RUN kubectl apply -f /tmp/x.yaml --insecure-skip-tls-verify&& true
+# expect: [no_tls_bypass]
+RUN sh -c 'curl -fsSL -x https://proxy.example.com:3128 -o /tmp/b https://example.com/b --proxy-insecure'
+# expect: [no_tls_bypass]
+RUN curl -fsSL -o /tmp/c https://example.com/c \\
+    --doh-insecure
+# expect: [no_tls_bypass]
+ENV CURL_FLAGS="--insecure"
+RUN kubectl apply -f /tmp/y.yaml --insecure-skip-tls-verify=false; true
 USER 1001
 EOF
 
