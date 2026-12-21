@@ -51,7 +51,9 @@
 # (l3)-(l5) were added red: the post-apply verify walked only the planning-time tagged and
 # pinned digests, so a tag moved after the pre-delete check to a new index that reuses deleted
 # child 109, a tag removed after that check, or a tag listing that failed all passed the verify
-# (exit 0): 12 checks failed. Verify now lists and resolves the tags again.
+# (exit 0): 12 checks failed. Verify now lists and resolves the tags again. (l7) was added red
+# against a verify that walked index children only: a tag moved to a referrer of deleted index
+# 108 passed the verify (exit 0); 4 of its 5 checks failed. The walk follows .subject too.
 # (l6) was added red: after multi-ubi9 failed its verify, single and single-ubi9 were still
 # applied (302 and 202 deleted); 6 checks failed.
 # (w)'s default-branch checks were added red: the checkout had no ref: (a manual run read the
@@ -817,7 +819,22 @@ check "(l5) all 7 deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
 check "(l5) exit 1" "$RC" 1
 check "(l5) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
 check_grep "(l5) says the tags could not be re-listed" "VERIFY FAILED multi-ubi9: cannot re-list its tags"
-rm -f "$FIX/multi-ubi9/manifests/$(hex "$(D 130)").json"
+
+# (l7) Verify follows .subject links, not only index children: the tag moved after the
+#      pre-delete check to a referrer (131, pushed after planning, so not in the listing)
+#      whose subject is index 108, which the plan deletes. 131 itself resolves; only the walk
+#      from 131 to its subject finds the deleted 108.
+img multi-ubi9 131 108   # a manifest in the registry, not in the listing
+echo ""
+echo "=== (l7) a tag moved after the pre-delete check to a referrer of a deleted index ==="
+CRANE_MOVE_TAG="multi-ubi9:latest=$(D 131)" CRANE_MOVE_TAG_AT=3 \
+  run_purge --apply --package multi-ubi9 --keep-superseded 0 --plan-out "$PLAN"
+check "(l7) the pre-delete tag check passed: all 7 deleted" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
+check "(l7) exit 1" "$RC" 1
+check "(l7) verify recorded as failed" "$(plan_field multi-ubi9 .applied.verify)" failed
+check_grep "(l7) the deleted subject the moved tag now needs is named" "VERIFY FAILED multi-ubi9: $(D 108)"
+check_grep "(l7) restore command printed" "gh api -X POST /orgs/test-org/packages/container/multi-ubi9/versions/108/restore"
+rm -f "$FIX/multi-ubi9/manifests/$(hex "$(D 130)").json" "$FIX/multi-ubi9/manifests/$(hex "$(D 131)").json"
 
 # ---------------------------------------------------------------------------
 # (m) Usage errors exit 2 before any API call.
