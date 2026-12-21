@@ -433,7 +433,7 @@ plan_package() {
       result "$pkg" abort "cannot read manifest ${dig}: $(oneline "$d/jq.err" 200)"
       return
     fi
-  done < <(jq -r '.[].name | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$d/versions.json")
+  done < <(jq -r -L "$SCRIPTS" 'include "ghcr-cleanup-manifest"; .[].name | select(is_digest)' "$d/versions.json")
   if ! jq -s from_entries "$d/manifests.ndjson" > "$d/manifests.json" 2> "$d/jq.err" \
      || ! jq -n --arg pkg "$pkg" --slurpfile v "$d/versions.json" --slurpfile t "$d/tags.json" \
         --slurpfile p "$d/pins.json" --slurpfile a "$d/absent.json" --slurpfile m "$d/manifests.json" \

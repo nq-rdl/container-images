@@ -30,7 +30,9 @@
 # (referrer-of-kept), recursively.
 #
 # Fail-closed: status "abort" (delete nothing in this package) when
-#   - the input is malformed (bad version entry, duplicate digest, bad number);
+#   - the input is malformed (bad version entry, duplicate digest, a tag target or repo pin that
+#     is not a digest, bad number). A digest is exactly "sha256:" and 64 hex digits
+#     (ghcr-cleanup-manifest.jq's is_digest);
 #   - a registry tag points at a digest missing from the listing (a push raced the listing);
 #   - a repo pin is missing from the listing and not in absent_pins: the registry may still
 #     serve it, so the listing is incomplete and the pinned image's children could be in it
@@ -52,7 +54,7 @@
 # child, referrer -> subject), so an interrupted run never leaves a kept index without a child.
 # `parents` lists those referencing versions; the caller skips a version whose parent's DELETE
 # failed.
-# Works on jq 1.7 (CI) and 1.8 (pixi).
+# Works on jq 1.6, 1.7 (CI) and 1.8 (pixi).
 
 include "ghcr-cleanup-manifest" {search: "./"};
 
@@ -64,7 +66,6 @@ def last_active:
   [ .created_at, .updated_at | if type == "string" then epoch_or_null else null end ]
   | if any(. == null) then null else max end;
 def api_tags: (.metadata.container.tags // []) | map(select(type == "string"));
-def is_digest: type == "string" and test("^sha256:[0-9a-f]{64}$");
 def set: map({key: ., value: true}) | from_entries;
 # Child digests of the manifest of digest `.` (an index's .manifests[].digest), and its
 # .subject.digest or null. Strict (ghcr-cleanup-manifest.jq): the input is checked first (the
@@ -108,6 +109,8 @@ def nonneg_int: type == "number" and . >= 0 and . == floor;
     then $in | abort("malformed version entries (need numeric id and sha256 name)")
   elif ($vs | map(.name) | unique | length) != ($vs | length) then $in | abort("duplicate digests in the versions listing")
   elif ($td | type) != "object" or ([ $td[] | select(is_digest | not) ] | length) > 0 then $in | abort("malformed tag_digests")
+  elif (($in.pins // []) | if type == "array" then any(.[]; is_digest | not) else true end)
+    then $in | abort("malformed pins (need a list of sha256 digests)")
   elif ($m | type) != "object" then $in | abort("malformed manifests")
   elif ([ $in.now, $in.min_age_days, $in.keep_superseded, $in.max_delete ] | all(nonneg_int) | not)
     then $in | abort("now, min_age_days, keep_superseded and max_delete must be non-negative integers")

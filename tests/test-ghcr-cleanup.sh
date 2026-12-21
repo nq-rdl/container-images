@@ -80,6 +80,16 @@
 # whose subject is a string was deleted as an orphan, exit 0. 16 of (t)'s 20 checks and all 5
 # of (o11)'s abort checks failed. Planning and the selector now read manifests as verify does
 # (scripts/ghcr-cleanup-manifest.jq) and abort the package before any DELETE.
+# (o12) and the "ends in a newline" cases of (t), (o11) and (l8) were added red: the digest
+# checks ended in `$`, which in jq's regex (Oniguruma, jq 1.6 to 1.8) also matches before a
+# final newline, so "sha256:<64 hex>\n" passed as a digest. Old referrer 120 whose subject
+# digest ends in "\n" was then planned as an orphan and deleted, exit 0. A tagged index child
+# that ends in "\n" aborted only as "not in the versions listing" (it is listed), verify
+# reported an empty digest instead of the manifest, a version name that ends in "\n" was
+# planned (ok, 1 deletion), and a tag target or repo pin that ends in "\n" aborted as unlisted.
+# 12 of the 19 new checks failed on jq 1.6, 1.7 and 1.8.1. A digest is now matched with \A and
+# \z (is_digest in ghcr-cleanup-manifest.jq), and the selector aborts on a malformed repo pin
+# instead of skipping it.
 # (u) was added red (review 5002048819): the repo pins were read once, from the checkout, and
 # nothing looked at the default branch again, so a merge that changed a pin file during the run
 # did not stop the deletions: with the head moved and a pin file changed, renamed away or
@@ -1171,7 +1181,9 @@ printf '{%s, "manifests": [{"digest": null}]}\n' "$OCI_INDEX" > "$STATE/body.nul
 printf '{%s, "manifests": ["%s"]}\n' "$OCI_INDEX" "$(D 104)" > "$STATE/body.bareref"
 printf '{%s, "subject": "%s"}\n' "$OCI_MANIFEST" "$(D 104)" > "$STATE/body.substring"
 printf '{%s, "subject": {}}\n' "$OCI_MANIFEST" > "$STATE/body.subempty"
+printf '{%s, "manifests": [{"digest": "%s\\n"}]}\n' "$OCI_INDEX" "$(D 102)" > "$STATE/body.nlref"
 for vc in "103:html:a body that is not JSON" "101:array:a JSON array" "101:null:JSON null" \
+          "101:nlref:an index whose child digest ends in a newline" \
           "102:empty:an empty body" "101:badref:an index whose child digest is empty" \
           "101:mstring:an index whose manifests is a string" \
           "101:nodigest:an index whose child has no digest" \
@@ -1227,10 +1239,15 @@ printf '{%s, "manifests": "%s"}\n' "$OCI_INDEX" "$(D 102)" > "$STATE/plan.mstrin
 printf '{%s, "manifests": [{"digest": "%s"}, {"mediaType": "application/vnd.oci.image.manifest.v1+json"}, {"digest": "%s"}]}\n' \
   "$OCI_INDEX" "$(D 102)" "$(D 104)" > "$STATE/plan.nodigest"
 printf '{%s, "subject": "%s"}\n' "$OCI_MANIFEST" "$(D 103)" > "$STATE/plan.substring"
+printf '{%s, "manifests": [{"digest": "%s"}, {"digest": "%s\\n"}, {"digest": "%s"}]}\n' \
+  "$OCI_INDEX" "$(D 102)" "$(D 103)" "$(D 104)" > "$STATE/plan.nlchild"
+printf '{%s, "subject": {"digest": "%s\\n"}}\n' "$OCI_MANIFEST" "$(D 103)" > "$STATE/plan.nlsubject"
 for vc in "101:two:a tagged index whose body is two JSON objects, the second listing fewer children" \
           "101:mstring:a tagged index whose manifests is a string" \
           "101:nodigest:a tagged index whose child has no digest" \
-          "120:substring:a referrer whose subject is a string"; do
+          "120:substring:a referrer whose subject is a string" \
+          "101:nlchild:a tagged index whose child digest ends in a newline" \
+          "120:nlsubject:a referrer whose subject digest ends in a newline"; do
   v=${vc%%:*}; body=${vc#*:}; body=${body%%:*}; what=${vc#*:*:}
   echo ""
   echo "=== (t) planning: crane manifest $(D "$v") returns ${what} ==="
@@ -1637,7 +1654,9 @@ else
   for mc in 'manifests is a string@@{"manifests": "D2"}' 'a child that is a bare string@@{"manifests": ["D2"]}' \
             'a child without a digest@@{"manifests": [{"digest": "D2"}, {"size": 1}]}' \
             'a subject that is a string@@{"manifests": [{"digest": "D2"}], "subject": "D2"}' \
-            'a subject with a short digest@@{"manifests": [{"digest": "D2"}], "subject": {"digest": "sha256:2"}}'; do
+            'a subject with a short digest@@{"manifests": [{"digest": "D2"}], "subject": {"digest": "sha256:2"}}' \
+            'a child digest that ends in a newline@@{"manifests": [{"digest": "D2\n"}]}' \
+            'a subject digest that ends in a newline@@{"manifests": [{"digest": "D2"}], "subject": {"digest": "D2\n"}}'; do
     what=${mc%%@@*}; m1=${mc#*@@}; m1=${m1//D2/$(D 2)}
     out=$(sel "[$V1,$V2OLD]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":$m1,\"$(D 2)\":{}}")
     check "(o11) ${what}: the package aborts, naming the manifest it cannot read" \
@@ -1648,6 +1667,29 @@ else
   check "(o11) control: a readable index (a null subject, a null manifests) keeps its old child" \
     "$(jq -r '[.status, (.delete | length), ([.keep[] | "\(.id)=\(.why)"] | join(","))] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
     "ok 0 1=tagged,2=child-of-kept"
+
+  # (o12) A digest is exactly "sha256:" and 64 hex digits. jq's regex `$` also matches before a
+  # final newline (Oniguruma, jq 1.6 to 1.8), so a version name, registry tag target or repo
+  # pin that ends in "\n" used to pass as a digest: old untagged version 2 listed under such a
+  # name was planned for deletion, and the tag target and the pin aborted only as unlisted.
+  # Each now aborts the package as malformed, naming the field.
+  V2NL=$(jq -c '.name += "\n"' <<<"$V2OLD")
+  out=$(sel "[$V1,$V2NL]" "{\"latest\":\"$(D 1)\"}" "{\"$(D 1)\":{},\"$(D 2)\\n\":{}}")
+  check "(o12) a version name that ends in a newline: the package aborts as malformed" \
+    "$(jq -r '[.status, (.reason // "" | startswith("malformed version entries")), (.delete | length)] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+    "abort true 0"
+  out=$(sel "[$V1,$V2OLD]" "{\"latest\":\"$(D 1)\\n\"}" "{\"$(D 1)\":{},\"$(D 2)\":{}}")
+  check "(o12) a registry tag target that ends in a newline: the package aborts as malformed" \
+    "$(jq -r '[.status, (.reason // "" | startswith("malformed tag_digests")), (.delete | length)] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+    "abort true 0"
+  out=$(jq -n --argjson v "[$V1,$V2OLD]" --arg p "$(D 2)"$'\n' --argjson now "$NOW" \
+      --argjson m "{\"$(D 1)\":{},\"$(D 2)\":{}}" \
+      '{package: "p", versions: $v, tag_digests: {}, pins: [$p], manifests: $m, now: $now,
+        min_age_days: 30, keep_superseded: 0, max_delete: 100}' \
+    | jq -c -f "$SELECT" 2>&1 || true)
+  check "(o12) a repo pin that ends in a newline: the package aborts as malformed, deleting nothing" \
+    "$(jq -r '[.status, (.reason // "" | startswith("malformed pins")), (.delete | length)] | map(tostring) | join(" ")' <<<"$out" 2>/dev/null)" \
+    "abort true 0"
 fi
 
 # ---------------------------------------------------------------------------

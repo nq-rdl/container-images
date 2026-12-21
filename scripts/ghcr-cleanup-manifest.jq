@@ -1,19 +1,23 @@
 # The one strict reading of a registry manifest for the GHCR cleanup (issue #64), shared by
 # scripts/ghcr-purge.sh (planning, and the post-delete verify) and scripts/ghcr-cleanup-select.jq,
 # so the references planning keeps and the references verify checks are read the same way.
-# Tested by tests/test-ghcr-cleanup.sh. Works on jq 1.7 (CI) and 1.8 (pixi).
+# Tested by tests/test-ghcr-cleanup.sh. Works on jq 1.6, 1.7 (CI) and 1.8 (pixi).
 #
 # A manifest is ONE JSON object. Its `manifests`, when present and not null, is a list of
 # descriptors (objects), and its `subject`, when present and not null, is a descriptor; every
-# child and subject descriptor has a sha256 digest. Anything else is an error, never "no
-# references": a reference skipped while reading would leave the version it names unreachable,
-# so deletable.
+# child and subject descriptor has a sha256 digest (is_digest). Anything else is an error,
+# never "no references": a reference skipped while reading would leave the version it names
+# unreachable, so deletable.
 #
 # Use: jq -n -L scripts 'include "ghcr-cleanup-manifest"; read_manifest ...' <body file>
 # (the selector includes it relative to its own file).
 
+# is_digest: exactly "sha256:" and 64 lowercase hex digits. \A and \z, not ^ and $: jq's regex
+# `$` also matches before a final newline, so "sha256:<64 hex>\n" would pass as a digest.
+def is_digest: type == "string" and test("\\Asha256:[0-9a-f]{64}\\z");
+
 def manifest_digest:
-  if type == "string" and test("^sha256:[0-9a-f]{64}$") then . else error("reference \(tojson) is not a digest") end;
+  if is_digest then . else error("reference \(tojson) is not a digest") end;
 
 # manifest_children: the digest of each of a manifest's .manifests[] (an index's children).
 def manifest_children:
