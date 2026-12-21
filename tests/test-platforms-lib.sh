@@ -387,7 +387,7 @@ echo ""
 echo "=== declared_platforms: block sequence, default, and parse errors ==="
 run_declared $'name: x\nplatforms:\n  - linux/amd64\n  - linux/arm64\ntags:\n  - "1.0"\n'
 ok_is "block sequence: items in order, block ends at the next top-level key" "$(printf 'linux/amd64\nlinux/arm64')"
-run_declared $'platforms: # build targets\n  # a comment line inside the block\n  - "linux/amd64"   # trailing comment\n  -   linux/arm/v7\n'
+run_declared $'platforms: # build targets\n  # a comment line inside the block\n  - "linux/amd64"   # trailing comment\n  -   linux/arm/v7  \n'
 ok_is "quotes, comments and extra spaces are stripped" "$(printf 'linux/amd64\nlinux/arm/v7')"
 # Valid YAML that the awk reader does not take: it fails loudly rather than defaulting.
 run_declared $'platforms:\n- linux/amd64\n'
@@ -427,6 +427,8 @@ CRLF line endings|name: x\r\nplatforms:\r\n  - linux/amd64\r\n  - linux/arm64\r\
 UTF-8 byte order mark before the key|\0357\0273\0277platforms:\n  - linux/amd64\n  - linux/arm64\n
 document start marker with a comment (--- # c)|# c\n--- # doc\nname: x\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
 document end marker, then comments|platforms:\n  - linux/amd64\n  - linux/arm64\n... # end\n\n# trailing comment\n
+comments holding ': ' and a quote after a value or a key|about: a # see: "x\nbuild: # see: "y\n  k: 'v' # and: "z\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+multi-line plain value (continuation lines more indented)|about: a\n  b\n  c\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
 one-line quoted values, [ ] lists, block scalars, anchors and aliases before the key|description: "a \\"quoted\\" value"\nsummary: 'it''s fine'\nabout: Jupyter's "notebook" [stack] {x}\nnotes: \x7c\n  free text, with: colons\n  and #hashes\nanchors: &a\n  k: v\ncopy: *a\nmatrix:\n  - version: "3.11"\n    tags: ["3.11", 'x', plain]\n  - tags: []\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
 TABLE
 
@@ -477,6 +479,20 @@ TABLE
 # after. A differential check against PyYAML and yq (6319 files: every images/*/image.yaml,
 # hand-written variants and seeded mutations, under mawk, gawk, BWK awk and busybox awk) found no
 # file that PyYAML or yq reads where this reader prints another list with status 0.
+# Every rule of the reader whose removal changes what it prints now has a row here that fails
+# without it. The third PR #123 review found rules no row exercised: with one removed (skipping an
+# anchor or tag, checking what follows an alias, reading on after a quoted key, a `- ` entry or a
+# quoted scalar, stripping a BOM only on line 1) the reader printed linux/arm64 with status 0 for
+# a file PyYAML and yq read as the linux/amd64 default, and this suite stayed green. Two more
+# turned up while pinning those: `?` in the indicator list, and a tab after a nested key's colon
+# (yq reads the default there; PyYAML refuses the file). The rows from "multi-line quoted value
+# after an anchor" on, the indicator loop below, the comment, multi-line plain value and `n` item
+# rows and the trailing spaces in the stripped-item case were added for them, and for the rules
+# whose removal only admits YAML that PyYAML and yq refuse, or only refuses more. Mutation check
+# (not committed): 71 copies of the reader, each with one rule removed or loosened. Before these
+# rows the suite passed 31 of them; now it fails on 67. The 4 it passes drop `*`, `!`, `|` or `>`
+# from the indicator list, which simple() handles before reaching it: they print the same as the
+# reader on all 19107 files of the differential corpus.
 echo ""
 echo "=== declared_platforms: any other top-level layout is an error, never the default ==="
 while IFS='|' read -r label text want; do
@@ -510,7 +526,29 @@ lone CR line ends (YAML line breaks awk does not split on)|name: x\rplatforms:\r
 LS (U+2028) inside a line|description: x\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: description: x\0342\0200\0250platforms: [linux/amd64, linux/arm64])
 NEL (U+0085) inside a comment|# c\0302\0205platforms: [linux/amd64, linux/arm64]\nname: x\n|line 1: # c\0302\0205platforms: [linux/amd64, linux/arm64])
 PS (U+2029) line ends|name: x\0342\0200\0251platforms:\0342\0200\0251  - linux/arm64\n|line 1: name: x\0342\0200\0251platforms:
+multi-line quoted value after an anchor|name: x\ndescription: &a "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2: description: &a "b)
+multi-line quoted value after a tag|name: x\ndescription: !!str "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2: description: !!str "b)
+multi-line quoted value after an alias key|x: &a k\ny:\n  *a : "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 3:   *a : "b)
+multi-line quoted value after a double-quoted nested key|build:\n  "a": "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   "a": "b)
+multi-line quoted value after a single-quoted nested key|build:\n  'a': 'b\nplatforms:\n  - linux/arm64\nz: c'\n|line 2:   'a': 'b)
+multi-line quoted value in a - entry|owners:\n  - "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   - "b)
+UTF-8 byte order mark on a later line|name: x\n\0357\0273\0277platforms:\n  - linux/arm64\n|line 2: \0357\0273\0277platforms:)
+quoted nested key, tab before the colon (yq reads a key)|build:\n  "a"\t: "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   "a"\t: "b)
+content after ... on its line|name: x\n... foo\nplatforms:\n  - linux/arm64\n|line 2: ... foo)
+content after a block scalar header|notes: \x7c x\n  text\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: notes: \x7c x)
+anchor name with a flow indicator (&[a, b])|description: &[a, b]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: description: &[a, b])
+alias name with a flow indicator (*[a])|x: &a k\ncopy: *[a]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: copy: *[a])
+multi-line quoted value after a nested ? key|build:\n  ? "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   ? "b)
+multi-line quoted value after a nested key and a tab|build:\n  k:\t"b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   k:\t"b)
+comment inside a [ ] list (it continues on the next line)|tags: [a #b]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: tags: [a #b])
 TABLE
+
+# A value may not start with any other YAML indicator. PyYAML and yq refuse most of these; they
+# read `:a` and `?a` as plain scalars, which this reader refuses all the same.
+for c in ',' ']' '}' '%' '@' '`' ':' '?'; do
+  run_declared "x: ${c}a"$'\nplatforms:\n  - linux/amd64\n  - linux/arm64\n'
+  err_has "a value starting with $c -> error, not the default" "uses an unsupported image.yaml layout (line 1: x: ${c}a)"
+done
 
 echo ""
 echo "=== declared_platforms: an item the reader cannot parse is an error ==="
@@ -535,6 +573,7 @@ nested sequence item|platforms:\n  - - linux/arm64\n|line 2:   - - linux/arm64
 escaped double-quoted item|platforms:\n  - "linux\\x2farm64"\n|line 2:   - "linux\\x2farm64"
 single-quoted item with an escaped quote|platforms:\n  - 'linux''/arm64'\n|line 2:   - 'linux''/arm64'
 YAML bool item (yes)|platforms:\n  - linux/amd64\n  - yes\n|line 3:   - yes
+YAML 1.1 bool item (n)|platforms:\n  - n\n|line 2:   - n
 YAML null item|platforms:\n  - Null\n|line 2:   - Null
 YAML number item|platforms:\n  - 1.0\n|line 2:   - 1.0
 YAML date item|platforms:\n  - 2001-12-14\n|line 2:   - 2001-12-14
