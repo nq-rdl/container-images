@@ -33,6 +33,12 @@
 # the race / unfetchable / dangling / max-delete aborts, the unparseable-timestamp rule,
 # keep-superseded, the tag re-check, the failed-parent skip, the busy re-check, the post-apply
 # verify, the pin-regex boundary, the 404 skip or the name/directory check fails a case.
+#
+# (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
+# to false and needs vars.GHCR_CLEANUP_APPLY, permissions {} with packages: write as the only
+# write scope, a non-cancelling concurrency group, SHA-pinned actions, the local crane action,
+# this test as pre-flight, inputs passed via env only, and the plan artifact. Written red
+# (workflow missing); each of 13 single-line workflow mutations fails a check.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -623,6 +629,84 @@ else
   out=$(sel "[$V1]" "{}" "{\"$(D 1)\":{}}")
   check "(o5) API-tagged version kept although the registry lists no tag" \
     "$(jq -r '[.status, .keep[0].why] | join(" ")' <<<"$out" 2>/dev/null)" "ok tagged"
+fi
+
+# ---------------------------------------------------------------------------
+# (w) Static checks on .github/workflows/ghcr-cleanup.yml (comment lines ignored, so prose
+#     cannot satisfy a check).
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (w) ghcr-cleanup.yml ==="
+WF="$REPO_ROOT/.github/workflows/ghcr-cleanup.yml"
+if [ ! -f "$WF" ]; then
+  fail_case "(w) .github/workflows/ghcr-cleanup.yml missing"
+else
+  WF_BODY=$(grep -vE '^[[:space:]]*#' "$WF")
+  w_has() { if grep -qE -- "$2" <<<"$WF_BODY"; then pass_case "(w) $1"; else fail_case "(w) $1 (no /$2/)"; fi; }
+  # block <ERE for the opening line>: that line and the more-indented lines under it.
+  block() {
+    awk -v re="$1" '
+      { match($0, /^ */); ind = RLENGTH }
+      on && $0 !~ /^ *$/ && ind <= bind { on = 0 }
+      !on && $0 ~ re { on = 1; bind = ind; print; next }
+      on { print }' <<<"$WF_BODY"
+  }
+  # Bodies of every run: step (block scalars and one-liners).
+  RUN_BODIES=$(awk '
+    { match($0, /^ */); ind = RLENGTH }
+    inrun && $0 !~ /^ *$/ && ind <= rind { inrun = 0 }
+    inrun { print; next }
+    /^ *(- )?run:/ {
+      rind = ind + ($0 ~ /^ *- / ? 2 : 0); v = $0; sub(/^ *(- )?run:[ ]*/, "", v)
+      if (v ~ /^[|>]/) inrun = 1; else print v
+    }' <<<"$WF_BODY")
+
+  w_has "weekly schedule" "^    - cron: '[0-9]+ [0-9]+ \* \* [0-6]'"
+  w_has "workflow_dispatch trigger" '^  workflow_dispatch:'
+  APPLY_IN=$(block '^      apply:')
+  if grep -qE '^ +type: boolean' <<<"$APPLY_IN" && grep -qE '^ +default: false' <<<"$APPLY_IN"; then
+    pass_case "(w) input apply is a boolean defaulting to false"
+  else fail_case "(w) input apply is a boolean defaulting to false (got: $(tr '\n' ' ' <<<"$APPLY_IN"))"; fi
+  for i in package min_age_days; do
+    if [ -n "$(block "^      ${i}:")" ]; then pass_case "(w) input ${i}"; else fail_case "(w) input ${i}"; fi
+  done
+  w_has "top-level permissions: {}" '^permissions: \{\}[[:space:]]*$'
+  writes=$({ grep -oE '^ +[a-z-]+: write' <<<"$WF_BODY" || true; } | tr -d ' ' | sort -u | paste -sd' ' -)
+  check "(w) the only write scope is packages: write" "$writes" "packages:write"
+  JOB_PERMS=$(block '^    permissions:')
+  for p in 'contents: read' 'actions: read' 'packages: write'; do
+    if grep -qE "^ +${p}([[:space:]]|$)" <<<"$JOB_PERMS"; then pass_case "(w) job permission ${p}"
+    else fail_case "(w) job permission ${p}"; fi
+  done
+  CONC=$(block '^concurrency:')
+  if grep -qE '^ +group: ghcr-cleanup[[:space:]]*$' <<<"$CONC" && grep -qE '^ +cancel-in-progress: false' <<<"$CONC"; then
+    pass_case "(w) concurrency group ghcr-cleanup, cancel-in-progress: false"
+  else fail_case "(w) concurrency group ghcr-cleanup, cancel-in-progress: false"; fi
+  w_has "timeout-minutes" '^    timeout-minutes: [0-9]+'
+  bad_uses=$(grep -E '^[[:space:]]*(- )?uses:' <<<"$WF_BODY" \
+    | grep -vE "uses:[[:space:]]*(\./[^[:space:]]+|[^@[:space:]]+@[0-9a-f]{40}[[:space:]]+# v[0-9][^[:space:]]*)[[:space:]]*$" || true)
+  check "(w) every uses: is local or pinned to a 40-hex SHA with a # vX comment" "$bad_uses" ""
+  w_has "crane from ./.github/actions/setup-crane" 'uses:[[:space:]]*\./\.github/actions/setup-crane[[:space:]]*$'
+  test_line=$({ grep -nE 'bash tests/test-ghcr-cleanup\.sh' <<<"$WF_BODY" || true; } | head -n 1 | cut -d: -f1)
+  run_line=$({ grep -nE 'scripts/ghcr-purge\.sh' <<<"$WF_BODY" || true; } | head -n 1 | cut -d: -f1)
+  if [ -n "$test_line" ] && [ -n "$run_line" ] && [ "$test_line" -lt "$run_line" ]; then
+    pass_case "(w) hermetic test runs before scripts/ghcr-purge.sh"
+  else fail_case "(w) hermetic test runs before scripts/ghcr-purge.sh (test line '${test_line}', script line '${run_line}')"; fi
+  APPLY_ENV=$(grep -E '^ +APPLY:' <<<"$WF_BODY" || true)
+  if grep -qF "vars.GHCR_CLEANUP_APPLY == 'true'" <<<"$APPLY_ENV" \
+     && grep -qF "github.event_name == 'schedule'" <<<"$APPLY_ENV" && grep -qF "inputs.apply" <<<"$APPLY_ENV"; then
+    pass_case "(w) APPLY needs vars.GHCR_CLEANUP_APPLY == 'true' and (schedule or inputs.apply)"
+  else fail_case "(w) APPLY needs vars.GHCR_CLEANUP_APPLY == 'true' and (schedule or inputs.apply) (got: ${APPLY_ENV})"; fi
+  apply_lines=$(grep -E -- '--apply' <<<"$RUN_BODIES" || true)
+  # shellcheck disable=SC2016  # $APPLY is matched literally in the workflow's run: script
+  if [ -n "$apply_lines" ] && ! grep -vqE '"\$APPLY" = "?true"?' <<<"$apply_lines"; then
+    pass_case "(w) --apply is passed only when \$APPLY is true"
+  else fail_case "(w) --apply is passed only when \$APPLY is true (lines: ${apply_lines:-none})"; fi
+  # shellcheck disable=SC2016  # a literal ${{ is what must not appear in run: scripts
+  check "(w) no \${{ }} expression inside run: scripts (inputs go through env)" \
+    "$(grep -F '${{' <<<"$RUN_BODIES" || true)" ""
+  w_has "plan uploaded as an artifact" 'uses: actions/upload-artifact@'
+  w_has "artifact kept 30 days (the restore window)" '^ +retention-days: 30[[:space:]]*$'
 fi
 
 # ---------------------------------------------------------------------------

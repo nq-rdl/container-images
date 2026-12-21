@@ -1,0 +1,103 @@
+name: GHCR Cleanup
+
+# Deletes GHCR versions of this repo's images that nothing can pull any more (issue #64).
+# scripts/ghcr-purge.sh lists every version, registry tag and manifest of each allowlisted package;
+# scripts/ghcr-cleanup-select.jq keeps everything reachable from a tag, a digest pinned in the repo,
+# a version younger than min_age_days or the newest superseded build (with every platform child,
+# attestation and referrer), and selects the rest. Any doubt aborts that package.
+#
+# REPORT-ONLY unless both: the repository variable GHCR_CLEANUP_APPLY is 'true', AND the run is
+# the weekly schedule or a manual run with `apply` ticked. Runbook (dry-run review, enabling,
+# restores): CONTRIBUTING.md, "GHCR retention & cleanup". Every run uploads its plan, with the
+# version ids a restore needs.
+
+on:
+  schedule:
+    # Sundays 03:17 UTC: clear of the daily Trivy rescan (14:00) and Monday's base-drift (07:00).
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Delete the selected versions (also needs repository variable GHCR_CLEANUP_APPLY=true)'
+        type: boolean
+        default: false
+      package:
+        description: 'Only this allowlisted package, e.g. bun-ubi9 (empty: all)'
+        type: string
+        default: ''
+      min_age_days:
+        description: 'Keep untagged versions active within this many days (minimum 1)'
+        type: string
+        default: '30'
+
+permissions: {}
+
+# One cleanup at a time: a second trigger waits for the running one instead of cancelling it
+# mid-delete. build.yml deliberately has NO concurrency group, shared or its own: GitHub keeps
+# only one pending run per group and cancels the older pending one, and build.yml builds only
+# the images changed since the previous push, so a cancelled pending build would never publish
+# its images. Overlap with a build is handled by the script instead: a min-age far longer than a
+# build, a busy guard that skips the run while any build.yml run is queued or in progress
+# (checked again before deleting), a re-check of every tag right before a package's deletions,
+# parents-first deletion and a post-delete verify.
+concurrency:
+  group: ghcr-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read    # checkout
+      actions: read     # busy guard: list queued / in-progress build.yml runs
+      packages: write   # list and delete package versions (the only write scope)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pre-flight: the selector and script must pass their hermetic tests before touching GHCR.
+      - name: Test GHCR cleanup (offline, hermetic)
+        run: bash tests/test-ghcr-cleanup.sh
+
+      # Pinned, checksum-verified crane (version == pixi.lock).
+      - uses: ./.github/actions/setup-crane
+
+      # Private packages need it to read manifests; public ones work either way.
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Plan, and delete when enabled
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ORG: ${{ github.repository_owner }}
+          GHCR_CLEANUP_BUSY_WORKFLOWS: build.yml
+          APPLY: ${{ vars.GHCR_CLEANUP_APPLY == 'true' && (github.event_name == 'schedule' || inputs.apply == true) }}
+          PACKAGE: ${{ inputs.package }}
+          MIN_AGE_DAYS: ${{ inputs.min_age_days || '30' }}
+          PLAN: ${{ runner.temp }}/ghcr-cleanup-plan.json
+        run: |
+          set -euo pipefail
+          args=(--min-age-days "$MIN_AGE_DAYS" --plan-out "$PLAN")
+          if [ -n "$PACKAGE" ]; then args+=(--package "$PACKAGE"); fi
+          if [ "$APPLY" = "true" ]; then args+=(--apply); fi
+          if [ "$APPLY" != "true" ]; then
+            echo "::notice::Report only. Deleting needs repository variable GHCR_CLEANUP_APPLY=true and the schedule or apply=true."
+          fi
+          bash scripts/ghcr-purge.sh "${args[@]}"
+
+      # The plan lists every KEEP/DELETE decision and, after an apply, the deleted version ids
+      # (restorable for 30 days). Absent only when the run ended before planning (busy guard,
+      # usage error), which the log shows.
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ghcr-cleanup-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ghcr-cleanup-plan.json
+          retention-days: 30
+          if-no-files-found: ignore

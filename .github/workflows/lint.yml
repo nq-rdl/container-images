@@ -62,7 +62,7 @@ jobs:
 
   # Hermetic (stub gh + stub crane, temp sandbox): needs only bash and the runner's jq. Here
   # rather than in validate-base-pins.yml because Lint runs on every PR, so a change to the
-  # cleanup script, selector, workflow or test is always tested.
+  # cleanup script, selector, test or ghcr-cleanup.yml (checked statically) is always tested.
   ghcr-cleanup-tests:
     runs-on: ubuntu-latest
     steps:
