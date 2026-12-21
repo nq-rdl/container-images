@@ -352,9 +352,24 @@ test_denies_commands_that_enable_a_bypass if {
 	}
 	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("GIT_SSL_NO_VERIFY", "0")
 
-	# A bare ARG declares a --build-arg that turns the bypass on.
-	every v in ["GIT_SSL_NO_VERIFY", "PIP_TRUSTED_HOST", "UV_INSECURE_HOST", "PIXI_TLS_NO_VERIFY"] {
+	# An ARG of a variable that switches a bypass on exists to let a --build-arg do so, whatever
+	# its default: a --build-arg overrides the default, and RUN sees ARGs in its environment.
+	# One finding per ARG, also when the default itself turns the bypass on.
+	every v in [
+		"GIT_SSL_NO_VERIFY", "PIP_TRUSTED_HOST", "UV_INSECURE_HOST", "PIXI_TLS_NO_VERIFY",
+		"GIT_SSL_NO_VERIFY=", "PIP_TRUSTED_HOST=", "UV_INSECURE_HOST=\"\"", "PIXI_TLS_NO_VERIFY=",
+		"PIXI_TLS_NO_VERIFY=false", "PIP_TRUSTED_HOST=pypi.org", "GIT_SSL_NO_VERIFY=1",
+		"NODE_TLS_REJECT_UNAUTHORIZED", "NODE_TLS_REJECT_UNAUTHORIZED=1", "NODE_TLS_REJECT_UNAUTHORIZED=0",
+		"PYTHONHTTPSVERIFY=1", "NPM_CONFIG_STRICT_SSL=true", "CONDA_SSL_VERIFY=true",
+	] {
 		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg(v)
+		count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _onbuild("ARG", [v])
+	}
+	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] ARG `PIXI_TLS_NO_VERIFY=false` lets a --build-arg turn off TLS or host verification (pixi tls-no-verify), whatever its default; remove the ARG and trust the CA instead (DES: encryption in transit)"} with input as _arg("PIXI_TLS_NO_VERIFY=false")
+
+	# Only the exact name: an ARG that merely contains one is read like any other.
+	every v in ["PIP_TRUSTED_HOSTS_FILE=/etc/hosts.txt", "MY_GIT_SSL_NO_VERIFY_NOTE=x"] {
+		count(_tag(deny, "[no_tls_bypass]")) == 0 with input as _arg(v)
 	}
 }
 

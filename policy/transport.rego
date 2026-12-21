@@ -259,7 +259,7 @@ _tls_bypass_patterns := {
 #     global.trusted-host <h>, pixi config set [--global] tls-no-verify true);
 #   - an assignment of a non-empty value to the environment variable (PIP_TRUSTED_HOST=<h>,
 #     export UV_INSECURE_HOST=<h>, ENV PIXI_TLS_NO_VERIFY=true);
-#   - a bare ARG of the variable, which only exists to let a --build-arg switch it on.
+#   - an ARG of the variable, with or without a default (_arg_switches below).
 #
 # Key names take the spellings the tools accept: pip maps "_" to "-" in config names
 # (trusted_host), and pixi reads tls_no_verify as tls-no-verify; uv rejects
@@ -285,13 +285,11 @@ _trusted_host_pattern := concat("|", [
 	sprintf(`(?i)%s(?:[A-Za-z0-9_]+\.)?(?:trusted[-_]host\s*[=:]|allow-insecure-host\s*=)%s%s`, [_key_start, _line_gap, _set_value]),
 	sprintf(`(?i)%s(?:[A-Za-z0-9_]+\.)?(?:trusted[-_]host|allow-insecure-host)\s+%s`, [_set_verb, _set_value]),
 	sprintf(`(?i)(?:^|[^A-Za-z0-9_])(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)=%s`, [_set_value]),
-	`(?i)^(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)$`,
 ])
 
 _git_no_verify_pattern := concat("|", [
 	`(?i)http\.(?:[^\s=]+\.)?sslverify\s+["']?(?:0|false|no|off)\b`,
 	`(?i)(?:^|[^A-Za-z0-9_])GIT_SSL_NO_VERIFY=["']*[^\s"';&|)<>\x60\\]*`,
-	`(?i)^GIT_SSL_NO_VERIFY$`,
 ])
 
 _pixi_no_verify_pattern := concat("|", [
@@ -299,7 +297,6 @@ _pixi_no_verify_pattern := concat("|", [
 	sprintf(`(?i)(?:^|[^A-Za-z0-9_])PIXI_TLS_NO_VERIFY=%s`, [_set_value]),
 	sprintf(`(?i)%stls[-_]no[-_]verify\s*=%s%s`, [_key_start, _line_gap, _set_value]),
 	sprintf(`(?i)%stls[-_]no[-_]verify\s+%s`, [_set_verb, _set_value]),
-	`(?i)^PIXI_TLS_NO_VERIFY$`,
 ])
 
 # A match that sets the setting to an explicit off value, for the patterns read as booleans. (A
@@ -322,10 +319,41 @@ _sig_bypass_patterns := {
 
 deny contains msg if {
 	some [cmd, _, views, _] in _fetch_items
+	not _is_arg_switch(cmd, views)
 	some name, pattern in _tls_bypass_patterns
 	excerpt := _first_hit(name, pattern, views)
 	not waived("no_tls_bypass")
 	msg := sprintf("[no_tls_bypass] %s `%s` turns off TLS or host verification (%s); trust the CA instead (DES: encryption in transit)", [cmd, excerpt, name])
+}
+
+# The environment variables that switch a bypass on, by the pattern name they belong to. An ARG
+# of one exists to let a --build-arg switch it on, whatever its default (none, empty, or an off
+# value such as PIXI_TLS_NO_VERIFY=false): a --build-arg overrides the default, and RUN sees
+# ARGs in its environment. So the ARG itself is denied, once, in place of the value patterns.
+# ENV is not ARG: an empty or off ENV value is no bypass, and only the value patterns read it.
+_arg_switches := {
+	"git TLS verification off": `(?i)^GIT_SSL_NO_VERIFY\b`,
+	"pip/uv trusted or insecure host": `(?i)^(?:PIP_TRUSTED_HOST|UV_INSECURE_HOST)\b`,
+	"pixi tls-no-verify": `(?i)^PIXI_TLS_NO_VERIFY\b`,
+	"NODE_TLS_REJECT_UNAUTHORIZED=0": `(?i)^NODE_TLS_REJECT_UNAUTHORIZED\b`,
+	"PYTHONHTTPSVERIFY=0": `(?i)^PYTHONHTTPSVERIFY\b`,
+	"npm/yarn strict-ssl off": `(?i)^NPM_CONFIG_STRICT_SSL\b`,
+	"conda ssl_verify off": `(?i)^CONDA_SSL_VERIFY\b`,
+}
+
+_arg_switch_name(cmd, views) := name if {
+	cmd in {"ARG", "ONBUILD ARG"}
+	some name, switch in _arg_switches
+	regex.match(switch, views[0])
+}
+
+_is_arg_switch(cmd, views) if _arg_switch_name(cmd, views)
+
+deny contains msg if {
+	some [cmd, _, views, _] in _fetch_items
+	name := _arg_switch_name(cmd, views)
+	not waived("no_tls_bypass")
+	msg := sprintf("[no_tls_bypass] %s `%s` lets a --build-arg turn off TLS or host verification (%s), whatever its default; remove the ARG and trust the CA instead (DES: encryption in transit)", [cmd, views[1], name])
 }
 
 deny contains msg if {

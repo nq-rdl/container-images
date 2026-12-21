@@ -43,7 +43,8 @@
 #   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone, or taking any
 #     word after the key as a value (2>/dev/null, a grep path), fails
 #     transport-hardening-commands; matching the keys in kebab-case only, or pip.conf with
-#     "=" only, fails transport-enabling-forms;
+#     "=" only, fails transport-enabling-forms, as does denying only a bare ARG of a
+#     bypass variable (not one with an empty or off default);
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
 #   - comparing the waiver snapshot without json.marshal fails register-add-waiver and
 #     register-remove-waiver (a compile error, not a test failure);
@@ -530,6 +531,7 @@ RUN env -u GIT_SSL_NO_VERIFY git config --global --unset http.sslVerify || true
 RUN PIXI_TLS_NO_VERIFY=false pixi config set tls-no-verify false
 RUN pip config unset global.trusted-host 2>/dev/null || true
 RUN pixi config unset tls-no-verify 2>/dev/null; grep -q trusted-host /etc/pip.conf || true
+ENV PIP_TRUSTED_HOST= PIXI_TLS_NO_VERIFY=false
 USER 1001
 EOF
 
@@ -553,6 +555,13 @@ RUN printf '[global]\\ntrusted-host: pypi.org\\n' > /etc/pip.conf
 RUN printf 'tls_no_verify = true\\n' > /root/.pixi/config.toml
 # expect: [no_tls_bypass]
 ARG GIT_SSL_NO_VERIFY
+# An ARG of such a variable is a --build-arg hook whatever its default.
+# expect: [no_tls_bypass] [no_tls_bypass]
+ARG PIP_TRUSTED_HOST= UV_INSECURE_HOST=""
+# expect: [no_tls_bypass]
+ARG PIXI_TLS_NO_VERIFY=false
+# expect: [no_tls_bypass]
+ONBUILD ARG NODE_TLS_REJECT_UNAUTHORIZED=1
 USER 1001
 EOF
 
