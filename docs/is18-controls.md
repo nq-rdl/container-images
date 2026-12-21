@@ -1,0 +1,133 @@
+# IS18, DES and Essential Eight: container image controls
+
+This page maps the Queensland Government *Information and cyber security policy* (IS18)
+to the controls this repository enforces on the images it builds. It records each control's
+limits and the waivers that are in force.
+
+> **Scope.** These are technical controls and the evidence that they run. They are **not**
+> IS18 compliance. IS18 compliance is an organisational attestation: an agency runs an ISMS
+> based on ISO 27001, manages security risk, picks its Essential Eight maturity targets,
+> obtains security assurance and has its accountable officer attest to it (IS18 Requirements
+> 1 to 5). An agency can cite this page as evidence for the container images it deploys. It
+> cannot use it in place of that process. Runtime configuration (TLS on the service,
+> `securityContext`, network policy, secrets management, backups) belongs to the deployment,
+> not to the image.
+
+## Source requirements
+
+- **IS18 v10.0.0** (effective June 2026), *Requirement 3: Agencies must meet minimum
+  information security requirements*. Agencies must comply with the *Data encryption
+  standard* (DES) and implement the ASD *Essential Eight* strategies. Requirement 3 also
+  names the QGISCF and QGAF, which are classification and authentication frameworks with
+  nothing to enforce in an image.
+- **DES Final v2.0.0** (effective March 2025): "All network traffic SHALL be encrypted
+  using ASD Approved Cryptographic Protocols [ISM-0469] where possible", "HTTPS SHALL be
+  used for all web site and web application traffic [ISM-1552]", algorithms must be
+  ASD-approved (AACA) [ISM-0471], and keys "stored with either a suitable passphrase or
+  appropriate access controls".
+- **ASD Essential Eight**: patch applications, patch operating systems, multi-factor
+  authentication, restrict administrative privileges, application control, restrict
+  Microsoft Office macros, user application hardening, regular backups.
+
+Links: [IS18](https://www.forgov.qld.gov.au/information-technology/queensland-government-enterprise-architecture-qgea/qgea-directions-and-guidance/qgea-policies-standards-and-guidelines/information-security-policy-is18),
+[DES](https://www.forgov.qld.gov.au/information-technology/queensland-government-enterprise-architecture-qgea/qgea-directions-and-guidance/qgea-policies-standards-and-guidelines/data-encryption-standard).
+
+## How the rules run
+
+| What | Policy | Runs in |
+|---|---|---|
+| Containerfile rules (package `main`) | `policy/*.rego` | `pixi run policy-check-containerfiles`, the pre-commit `conftest` hook (staged Containerfiles), `policy.yml` |
+| `image.yaml` rules (package `image_meta`) | `policy/image-meta/*.rego` | `pixi run policy-check-image-meta`, `policy.yml` |
+| Rule unit tests | `policy/**/*_test.rego` | `pixi run policy-verify` (`conftest verify`), `policy.yml` |
+| Rules run by the real parser on fixtures | `tests/test-policy-fixtures.sh` | `pixi run test-policy-fixtures`, `policy.yml` |
+
+`pixi run policy-check` runs all of these. `policy.yml` runs on pull requests that touch
+`images/`, `policy/` or `tests/`, and again on `main` after merge. It has a `paths:` filter,
+so it cannot be a required status check (see [branch-protection.md](branch-protection.md)).
+Every policy message starts with its rule id, for example `[nonroot_user]`.
+
+## Control mapping
+
+| IS18 Req 3 source | Control | Enforcement | Where | Limits | Waivers |
+|---|---|---|---|---|---|
+| E8: restrict administrative privileges | Images do not run as root | `[nonroot_user]` (deny); hadolint DL3002 for an explicit final `USER root` | `policy/nonroot_user.rego`, `.hadolint.yaml` | Reads the final stage's last `USER` as written. A variable `USER ${NB_UID}` is accepted unresolved. Chained images must restate `USER`. `runAsNonRoot` and dropped capabilities are set by the deployment. The docker-stacks images keep upstream's opt-in `GRANT_SUDO` path in `start.sh`, which applies only when the container is started as root. | 7, see [register](#waiver-register) |
+| E8: patch applications, patch operating systems | Bases and packages stay patched; unsupported images are retired | UBI bases pinned by digest (`tests/test-base-images-pinned.sh`, `tests/test-chained-bases-pinned.sh`); `base-drift.yml` opens bump PRs weekly; Trivy scans every build and rescans published images daily (`trivy-scheduled-rescan.yml`); `[image_owners]`, `[support_status]`, `[support_eol]` | `build.yml`, `base-drift.yml`, `policy/image-meta/support.rego` | Trivy is report-only (`exit-code: '0'`), CRITICAL/HIGH, unfixed CVEs ignored; results go to code scanning. Patch latency is the time to merge a drift PR. `support.eol` is declared by the owner, not derived from upstream. | none |
+| E8: application control (build-time part) | Only expected, verified software enters an image | UBI or `ghcr.io/nq-rdl/` bases only (`base_image.rego`); hadolint `trustedRegistries` (DL3026); digest pins; `[no_signature_bypass]`; `[no_remote_add]`; build provenance and SBOM attestations | `policy/base_image.rego`, `policy/transport.rego`, `build.yml` | Application control is an execution control on the running system; an image can only contribute build integrity. Checking `curl` downloads with `sha256sum -c` is a reviewed convention, not a rule. | none |
+| DES: encryption in transit (ISM-0469, ISM-1552) | Build-time fetches use verified TLS | `[no_tls_bypass]`, `[no_plaintext_http]` | `policy/transport.rego` | Build time only. The TLS a service offers at runtime (versions, cipher suites, ingress) is configured by the deployment. Rules match known tool flags and settings. They read Containerfile text only: heredoc `RUN` bodies and scripts `COPY`'d into the build are not inspected. | none |
+| DES: key management (keys kept under access control) | No credentials baked into an image | `[no_secret_env_arg]`; gitleaks (pre-commit and `lint.yml`); Trivy's image scan, whose default scanners include secrets | `policy/secrets.rego`, `.gitleaks.toml` | Checks ENV and ARG *names*. A secret written to a file by a `RUN` step is left to gitleaks and Trivy. | none |
+| DES: approved algorithms (ISM-0471) | System crypto policy rejects weak algorithms | Planned, see below | | Images use the UBI9 `DEFAULT` crypto policy. | none |
+| E8: multi-factor authentication, Office macros, user application hardening, regular backups | n/a | n/a | n/a | Endpoint, identity and operations controls; a server image has no part in them. | n/a |
+
+### Rule reference
+
+| Rule id | Checks | Exempt or accepted |
+|---|---|---|
+| `nonroot_user` | The final stage ends on a `USER` that is not `root` or UID 0, with any group. A waived image that already passes gets a stale-waiver warning. | Variable `USER` values |
+| `image_title` | For `images/<name>/Containerfile`, the final-stage `org.opencontainers.image.title` is `<name>`. Waivers are keyed on it, so a copied Containerfile cannot keep another image's waivers. | Files outside `images/<name>/` |
+| `no_tls_bypass` | `curl -k` (also in clusters such as `-fsSLk`), `--insecure`, `--proxy-insecure`, `wget --no-check-certificate`, pip/uv trusted or insecure hosts, `sslverify=0`, `http.sslVerify false`, `GIT_SSL_NO_VERIFY`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, npm/yarn `strict-ssl` off, `PYTHONHTTPSVERIFY=0`, conda `ssl_verify` off, pixi `tls-no-verify`, `--no-verify-ssl`, `--insecure-skip-tls-verify`, `--tls-verify=false`, ssh `StrictHostKeyChecking=no`. Every stage; `RUN`, `ONBUILD RUN`, `ENV`, `ARG`. | |
+| `no_signature_bypass` | `--nogpgcheck`, `gpgcheck=0`, `rpm --nosignature` or `--nodigest`, apt unauthenticated sources, `apk --allow-untrusted`. | `repo_gpgcheck`, `localpkg_gpgcheck` |
+| `no_plaintext_http` | `http://` in `RUN`, `ENV`, `ARG` or an `ADD` source. | Loopback hosts; values of `*_proxy` variables (a proxy URL is `http://` by design, and the traffic through it is still TLS); `HEALTHCHECK`, `CMD`, `ENTRYPOINT` |
+| `no_remote_add` | An `http(s)://`, `git://`, `git@` or `ssh://` `ADD` source has `--checksum=`. | |
+| `no_secret_env_arg` | ENV or ARG names containing a whole credential token: `PASSWORD`, `PASSWD`, `PASSPHRASE`, `SECRET`, `TOKEN`, `CREDENTIAL(S)`, or `API`/`ACCESS`/`PRIVATE`/`SECRET`/`AUTH`/`CLIENT`/`SIGNING`/`ENCRYPTION`/`MASTER` + `KEY`. | Public keys (`SPARK_GPG_KEY`), look-alikes (`TOKENIZERS_PARALLELISM`); names ending `_FILE`, `_PATH`, `_DIR`, `_URL`; absolute-path values |
+| `image_owners` | `owners` lists at least one non-empty entry. | |
+| `support_status` | `support.status` is `stable`, `experimental` or `deprecated`. | |
+| `support_eol` | `support.eol` is a `"YYYY-MM-DD"` date, the last supported day. Warns from 60 days before it and on the one grace day after it; denies from the second day after it (00:00 UTC). | |
+
+The `support_eol` deny reads the clock, so a pull request can fail only because a date has
+passed. That is deliberate: the 60-day warning is the notice, and the fix is to retire the
+image or to extend `support.eol` after review.
+
+## Waiver register
+
+Waivers live in `policy_waivers` in `policy/waivers.rego`, keyed by rule id and the image's
+directory name (which `[image_title]` keeps equal to its title label). A waiver covers one
+rule for one image and nothing else. An image whose final stage has no title label is
+never waived.
+
+| Rule | Image | Why | Removed by |
+|---|---|---|---|
+| `nonroot_user` | `r-base-ubi9` | No `USER` in the final stage (jamovi chain root) | #116 |
+| `nonroot_user` | `jamovi-deps-ubi9` | No `USER` in the final stage | #116 |
+| `nonroot_user` | `jamovi-ubi9` | No `USER` in the final stage | #116 |
+| `nonroot_user` | `starrocks-allin1-ubi9` | No `USER` in the final stage | #117 |
+| `nonroot_user` | `starrocks-be-ubi9` | Ends on `USER root`; the StarRocks Operator sets the runtime user | #117 |
+| `nonroot_user` | `starrocks-cn-ubi9` | Ends on `USER root`; the StarRocks Operator sets the runtime user | #117 |
+| `nonroot_user` | `starrocks-fe-ubi9` | Ends on `USER root`, matching upstream `fe-ubi`; the Operator sets the runtime user | #117 |
+
+### Adding or removing a waiver
+
+Adding a waiver is a policy change, not a formality. Fix the image where you can.
+Otherwise, one pull request:
+
+1. Names a tracking issue that will remove the waiver. If none exists, open one.
+2. Adds the entry to `policy_waivers` (`"<image dir>": "#<issue>"` under the rule id) and
+   updates the exact snapshot in `policy/waivers_test.rego`. That test fails otherwise, so
+   the change is a deliberate two-file diff.
+3. Adds a row to the register above, with the reason.
+
+When the tracking issue's work lands, the same three places lose the entry in the same pull
+request. Until then, a waived image that already passes `nonroot_user` produces a
+stale-waiver warning in the policy check.
+
+## Evidence
+
+- `policy.yml` run logs: rule unit tests, fixture tests and the corpus results for each PR
+  and for each merge to `main`.
+- Trivy SARIF in the repository's code scanning alerts, from builds and the daily rescan.
+- Build provenance and SBOM (CycloneDX) attestations for every pushed image, from
+  `actions/attest-build-provenance` and `actions/attest-sbom` in `build.yml`. They are
+  verified through the GitHub attestation API.
+- The waiver register's git history: who accepted which exception, when, and under which issue.
+
+## Planned
+
+- **OpenSCAP Essential Eight scan** (#118). A report-only scheduled scan of the published
+  images with the SCAP Security Guide `e8` profile, tailored to container-applicable rules.
+  It checks in-image configuration conftest cannot see: crypto policy, SUID files, `gpgcheck`
+  in repo files, sudoers, accounts, `rpm -V`.
+- **Crypto-policy hardening** (DES approved algorithms, ISM-0471). Evaluate
+  `update-crypto-policies --set DEFAULT:NO-SHA1` (or stricter) per image, then enforce it
+  through a rule or the OpenSCAP scan once JVM, JDBC and TLS 1.2 peers are confirmed to work.
+  Not yet tracked by an issue.
+- **Non-root images** for the jamovi chain (#116) and StarRocks (#117), which empties the
+  waiver register.

@@ -142,8 +142,28 @@ Tags are digest-pinned in git, so rollback is a git revert:
   Pin runtime versions via `ARG`.
 - Include OCI labels: `org.opencontainers.image.title`, `.description`, `.source`, `.vendor`, `.licenses`
 - Set `org.opencontainers.image.vendor` to `"Research Data Laboratory"` — this value must be consistent across all images
-- Consider using a non-root `USER` where the application supports it
+- Keep `org.opencontainers.image.title` in the final stage equal to the image's directory
+  name (`[image_title]`); policy waivers are keyed on it
+- End the final stage on a non-root `USER` (`[nonroot_user]`), e.g. `USER 1001`. Chained
+  images restate it, because the policy cannot see the parent image. An image that cannot
+  run as non-root yet needs a waiver: an entry in `policy_waivers` (`policy/waivers.rego`)
+  naming a tracking issue, the snapshot in `policy/waivers_test.rego` updated, and a row in
+  the [waiver register](docs/is18-controls.md#waiver-register). As with a base-image
+  exception, adding one is a policy change, not a formality.
+- Never turn off TLS verification or package signature checks (`curl -k`, `--insecure`,
+  `sslverify=0`, `--nogpgcheck`, `gpgcheck=0`, ...; `[no_tls_bypass]`,
+  `[no_signature_bypass]`). Behind a TLS-intercepting proxy, trust its CA instead
+- Fetch over `https://`, not `http://` (`[no_plaintext_http]`; loopback and `*_proxy`
+  values are exempt)
+- A remote `ADD` needs `--checksum=` (`[no_remote_add]`); the usual idiom is `curl -fsSL`
+  followed by `sha256sum -c`
+- No credentials in `ENV` or `ARG` (`[no_secret_env_arg]`): both persist in the image. Pass
+  build secrets with `RUN --mount=type=secret`
 - Clean up package caches (`microdnf clean all`)
+
+These rules are the repository's IS18 / DES / Essential Eight controls. What each one
+covers, its limits and the current waivers are in
+[`docs/is18-controls.md`](docs/is18-controls.md).
 
 ## Local checks
 
