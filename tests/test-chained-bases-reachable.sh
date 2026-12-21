@@ -21,6 +21,8 @@
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
 #   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
+#   * platforms line the reader cannot take whole (a continuation,
+#     a block scalar, a multi-line quoted or flow value)             -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -82,23 +84,63 @@ is_absent_error() {
 # Only block-sequence syntax is supported (a `platforms:` line followed by `- value` items);
 # inline flow-sequence (`platforms: [a, b]`) is NOT parsed. The caller fails loudly when a
 # `platforms:` key is present but nothing parses, rather than silently under-checking.
-# Prints one value per item, empty ones included. Only YAML syntax is dropped: the "-", the
-# padding around the value (a CR before the newline included), a comment ("#" after a space or
-# tab) and one pair of matching quotes. Everything else is kept as written for canonical_platforms
-# to judge: "linux/amd 64" and "" fail there instead of reading as linux/amd64 or vanishing.
+# Prints "=<value>" per item, empty ones included (the "=" keeps an empty last value from being
+# stripped by $(...)). Only YAML syntax is dropped: the "-", the padding around the value (a CR
+# before the newline included), a comment ("#" after a space or tab) and one pair of matching
+# quotes. Everything else is kept as written for canonical_platforms to judge: "linux/amd 64" and
+# "" fail there instead of reading as linux/amd64 or vanishing.
+# Fail-closed on a value this reader cannot see whole. Inside the block every line must be blank,
+# a comment, or a "- " item at the first item's indentation, and no item may start a block scalar
+# (| or >) or a flow collection ([ or {). YAML folds a more-indented line into the value above
+# ('- linux/amd64' then '    linux/arm64' is the one value "linux/amd64 linux/arm64"), so a
+# continuation, a block scalar body, the next line of a multi-line quoted value or a nested node
+# is refused: it prints only the reason, naming the line, and exits 2.
 # LC_ALL=C: bytes, so only ASCII padding goes (a U+00A0 stays in the value and fails).
 read_platforms() {
   LC_ALL=C awk -v sq="'" '
-    /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
-    inblk && /^[^[:space:]#]/  { inblk=0 }
-    inblk && /^[[:space:]]*-/ {
-      v = $0
-      sub(/^[[:space:]]*-/, "", v); sub(/[ \t]#.*$/, "", v)
-      sub(/^[ \t]+/, "", v); sub(/[ \t\r]+$/, "", v)
+    # show: the line in double quotes, with \, " and tab escaped (no gsub: its replacement
+    # escapes differ between awks).
+    function show(s,   i, c, out) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" || c == "\"") out = out "\\" c
+        else if (c == "\t") out = out "\\t"
+        else out = out c
+      }
+      return "\"" out "\""
+    }
+    function refuse(why) {
+      bad = "line " NR " " show(line) " " why \
+            "; write each platform as a one-line \"- os/arch[/variant]\" item"
+      exit 2
+    }
+    /^platforms:[[:space:]]*(#.*)?$/ { inblk = 1; next }
+    inblk && /^[^[:space:]#]/ { inblk = 0 }
+    !inblk { next }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*(#.*)?$/) next          # blank or comment-only line
+      if (line !~ /^[ \t]*-([ \t]|$)/)
+        refuse("is not a \"- <platform>\" item (YAML reads it as part of a multi-line value" \
+               " or as a nested node)")
+      match(line, /^[ \t]*/)
+      if (n == 0) ind = substr(line, 1, RLENGTH)
+      else if (substr(line, 1, RLENGTH) != ind)
+        refuse("is indented differently from the first item (YAML reads a more-indented one" \
+               " as part of the value above)")
+      v = substr(line, RLENGTH + 2)
+      sub(/[ \t]#.*$/, "", v); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
       q = substr(v, 1, 1)
+      if (q == "|" || q == ">") refuse("starts a block scalar (| or >)")
+      if (q == "[" || q == "{") refuse("starts a flow sequence or mapping")
       if (length(v) >= 2 && (q == "\"" || q == sq) && substr(v, length(v)) == q)
         v = substr(v, 2, length(v) - 2)
-      print v
+      vals[++n] = v
+    }
+    END {
+      if (bad != "") { print bad; exit 2 }
+      for (i = 1; i <= n; i++) print "=" vals[i]
     }
   ' "$1"
 }
@@ -124,9 +166,16 @@ for cf in images/*/Containerfile; do
   if [ ! -f "$yaml" ]; then
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
+  # A platforms block read_platforms cannot see whole (a continuation line, a block scalar, a
+  # multi-line quoted or flow value) fails here, before any registry call, naming the line.
+  if ! plat=$(read_platforms "$yaml"); then
+    fail "$cf: platforms in ${yaml}: ${plat:-cannot be read (awk failed)}"; continue
+  fi
   # A read loop, not mapfile: bash 3.2 (macOS /bin/bash) has no mapfile.
   WANT=()
-  while IFS= read -r p; do WANT+=("$p"); done < <(read_platforms "$yaml")
+  if [ -n "$plat" ]; then
+    while IFS= read -r p; do WANT+=("${p#=}"); done <<<"$plat"
+  fi
   # Fail loudly if image.yaml declares platforms we could not parse (e.g. flow-sequence syntax)
   # instead of silently defaulting to linux/amd64 and under-checking coverage.
   if [ "${#WANT[@]}" -eq 0 ] && grep -qE '^platforms:' "$yaml"; then

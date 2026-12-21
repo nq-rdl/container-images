@@ -31,6 +31,12 @@
 #   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7)
 #   M5 `if ! bad=$(canonical_platforms ...)` -> `if false` (early image.yaml platform check)
 #                                                           -> (r5), (s1), (t1), (t2), (t3)
+#   M6 read_platforms skips a non-item line (`next`) instead of refusing it
+#                                                           -> (y1), (y2), (y6), (y7), (y11)-(y13)
+#   M7 no indentation check / no block-scalar check / no flow check / '-' with no space after it
+#      taken as an item                              -> (y10) / (y3)-(y5) / (y8), (y9) / (y12)
+#   M8 comment lines inside the block not skipped           -> (v1), (z1)
+#   M9 the guard ignores read_platforms' refusal (`|| true`) -> (y1)-(y13)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
@@ -63,6 +69,13 @@
 # quotes were kept, so (u12) '' failed as the value '' and (v1) failed on 'linux/arm64'. (v2)
 # CRLF passed before and after. Under bash 3.2 (macOS /bin/bash) every case failed with
 # "mapfile: command not found" until the guard filled WANT with a read loop.
+#
+# (y1) to (y13) FAILED against the read_platforms that judged only what it saw on each item's own
+# line: (y1) and (y2) a continuation line, (y10) a more-indented '- ' line and (y12)
+# '-linux/amd64' PASSED (registry called; YAML's folded value was never checked), and the rest
+# failed without naming the line: (y11) as "has a 'platforms:' key but none parsed", the others on
+# the item's first line ('invalid wanted platform "|-"', '"\"linux/arm64"', ...). (z1), comment
+# and blank lines in the block, passed before and after.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -693,6 +706,56 @@ expect "(v1) double- and single-quoted, commented, padded values: PASS" 0 \
 printf 'name: test\r\nplatforms:\r\n  - linux/amd64\r\n  - "linux/arm64"\r\n' > "$REPO/images/child/image.yaml"
 run_guard strict
 expect "(v2) CRLF line endings: PASS" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64$"
+
+echo ""
+echo "=== (y) a platforms line the reader cannot take whole -> FAIL naming the line, no registry call ==="
+# YAML folds a more-indented line into the item above ('- linux/amd64' then '    linux/arm64' is
+# the one value "linux/amd64 linux/arm64"), and a block scalar, a multi-line quoted value or a
+# flow collection is not a one-line platform either. The reader used to validate what it saw on
+# the item's own line and skip the rest. The parent is published and its index has every platform
+# named, so a reader that drops or splits a line PASSes; a reader that takes it whole must FAIL
+# before any registry call, naming the line.
+# <label>~<platforms block, after 'name: test\nplatforms:\n'; printf %b>~<the reason after
+# "platforms in images/child/image.yaml: "> ('~': the YAML has '|')
+while IFS='~' read -r label body want; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf 'name: test\nplatforms:\n%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 linux/s390x unknown/unknown
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: the line is named" \
+      "FAIL: images/child/Containerfile: platforms in images/child/image.yaml: $want"
+    refute "$label${strict:+, strict}: no PASS" '^PASS: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(y1) folded continuation of a plain value (YAML: "linux/amd64 linux/arm64")~  - linux/amd64\n    linux/arm64\n~line 4 "    linux/arm64" is not a "- <platform>" item
+(y2) continuation after a blank line (YAML: one value over two lines)~  - linux/amd64\n\n    linux/arm64\n~line 5 "    linux/arm64" is not a "- <platform>" item
+(y3) literal block scalar item over two lines~  - |-\n    linux/amd64\n    linux/arm64\n~line 3 "  - |-" starts a block scalar
+(y4) folded block scalar item with indicators and a comment~  - >2- # one line\n    linux/amd64\n~line 3 "  - >2- # one line" starts a block scalar
+(y5) block scalar item after a valid one~  - linux/amd64\n  - |\n    linux/arm64\n~line 4 "  - |" starts a block scalar
+(y6) multi-line double-quoted item (YAML: "linux/arm64 linux/s390x")~  - linux/amd64\n  - "linux/arm64\n    linux/s390x"\n~line 5 "    linux/s390x\"" is not a "- <platform>" item
+(y7) multi-line single-quoted item (YAML: "linux/amd64 linux/arm64")~  - 'linux/amd64\n    linux/arm64'\n~line 4 "    linux/arm64'" is not a "- <platform>" item
+(y8) flow sequence item~  - [linux/amd64, linux/arm64]\n~line 3 "  - [linux/amd64, linux/arm64]" starts a flow sequence or mapping
+(y9) flow mapping item~  - {os: linux, architecture: amd64}\n~line 3 "  - {os: linux, architecture: amd64}" starts a flow sequence or mapping
+(y10) more-indented '- ' line (YAML: "linux/amd64 - linux/arm64")~  - linux/amd64\n    - linux/arm64\n~line 4 "    - linux/arm64" is indented differently from the first item
+(y11) nested mapping instead of items~  linux: amd64\n~line 3 "  linux: amd64" is not a "- <platform>" item
+(y12) '-linux/amd64' without a space (YAML: the string "-linux/amd64")~  -linux/amd64\n~line 3 "  -linux/amd64" is not a "- <platform>" item
+(y13) block mapping item over two lines~  - os: linux\n    architecture: amd64\n~line 4 "    architecture: amd64" is not a "- <platform>" item
+TABLE
+
+echo ""
+echo "=== (z) comment and blank lines inside the platforms block are not items -> PASS ==="
+reset_case
+make_cf child "$R:1.0@$DG"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+printf 'name: test\nplatforms:\n  # amd64 first\n\n  - linux/amd64   # x86\n    \n# a column-0 comment\n  - linux/arm64\n      # a deeper comment\nother: x\n' \
+  > "$REPO/images/child/image.yaml"
+run_guard strict
+expect "(z1) comment lines (any indentation) and blank lines between items: PASS" 0 \
   "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64$"
 
 # ---------------------------------------------------------------------------
