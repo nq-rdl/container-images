@@ -23,6 +23,8 @@
 #   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
 #   * platforms line the reader cannot take whole (a continuation,
 #     a block scalar, a multi-line quoted or flow value)             -> FAIL, before any registry call
+#   * a second top-level platforms key, or a top-level line that is
+#     not a plain `name:` key (quoted, anchored or merge key, ...)   -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -95,6 +97,13 @@ is_absent_error() {
 # ('- linux/amd64' then '    linux/arm64' is the one value "linux/amd64 linux/arm64"), so a
 # continuation, a block scalar body, the next line of a multi-line quoted value or a nested node
 # is refused: it prints only the reason, naming the line, and exits 2.
+# Fail-closed on a platforms key this reader cannot see, too: yq (build.yml) reads the last of two
+# platforms keys, and reads a quoted, anchored, tagged, explicit ("? "), escaped or merged ("<<")
+# key, or an indented or flow top-level mapping, like a plain one. So every top-level line must be
+# blank, a comment, a plain `name:` key at column 0 (`platforms:` at most once), or a first `---`;
+# an indented line must follow such a key. Anything else (a BOM before line 1's key included) is
+# refused the same way, and is not parsed. `platforms:` with a value after the colon is left to
+# the caller's "none parsed" check.
 # LC_ALL=C: bytes, so only ASCII padding goes (a U+00A0 stays in the value and fails).
 read_platforms() {
   LC_ALL=C awk -v sq="'" '
@@ -110,30 +119,59 @@ read_platforms() {
       }
       return "\"" out "\""
     }
-    function refuse(why) {
-      bad = "line " NR " " show(line) " " why \
-            "; write each platform as a one-line \"- os/arch[/variant]\" item"
+    function refuse(why, fix) {
+      bad = "line " NR " " show(line) " " why "; " fix
       exit 2
     }
-    /^platforms:[[:space:]]*(#.*)?$/ { inblk = 1; next }
-    inblk && /^[^[:space:]#]/ { inblk = 0 }
-    !inblk { next }
+    function refuse_item(why) {
+      refuse(why, "write each platform as a one-line \"- os/arch[/variant]\" item")
+    }
+    function refuse_top(why) {
+      refuse(why, "write each top-level key as a plain \"name:\" line at column 0, with one" \
+                  " \"platforms:\" key")
+    }
     {
       line = $0; sub(/\r$/, "", line)
       if (line ~ /^[[:space:]]*(#.*)?$/) next          # blank or comment-only line
+    }
+    line !~ /^[ \t]/ {                                 # column 0: a top-level line
+      inblk = 0
+      if (line ~ /^---([ \t]+(#.*)?)?$/) {
+        if (seen) refuse_top("starts a second YAML document (yq reads each one)")
+        seen = 1; next
+      }
+      seen = 1
+      if (line !~ /^[A-Za-z_][A-Za-z0-9_.-]*:([ \t]|$)/)
+        refuse_top("is not a plain top-level \"name:\" key (the only top-level form this reader" \
+                   " takes; YAML may read a platforms key there)")
+      haskey = 1
+      if (line !~ /^platforms:/) next
+      if (keyline)
+        refuse_top("is a second top-level platforms key (the first is on line " keyline \
+                   "; yq reads only the last one)")
+      keyline = NR
+      if (line ~ /^platforms:[ \t]*(#.*)?$/) inblk = 1
+      next
+    }
+    !haskey {
+      refuse_top("is indented before any top-level key (YAML reads an indented mapping as the" \
+                 " top level)")
+    }
+    !inblk { next }
+    {
       if (line !~ /^[ \t]*-([ \t]|$)/)
-        refuse("is not a \"- <platform>\" item (YAML reads it as part of a multi-line value" \
-               " or as a nested node)")
+        refuse_item("is not a \"- <platform>\" item (YAML reads it as part of a multi-line" \
+                    " value or as a nested node)")
       match(line, /^[ \t]*/)
       if (n == 0) ind = substr(line, 1, RLENGTH)
       else if (substr(line, 1, RLENGTH) != ind)
-        refuse("is indented differently from the first item (YAML reads a more-indented one" \
-               " as part of the value above)")
+        refuse_item("is indented differently from the first item (YAML reads a more-indented one" \
+                    " as part of the value above)")
       v = substr(line, RLENGTH + 2)
       sub(/[ \t]#.*$/, "", v); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
       q = substr(v, 1, 1)
-      if (q == "|" || q == ">") refuse("starts a block scalar (| or >)")
-      if (q == "[" || q == "{") refuse("starts a flow sequence or mapping")
+      if (q == "|" || q == ">") refuse_item("starts a block scalar (| or >)")
+      if (q == "[" || q == "{") refuse_item("starts a flow sequence or mapping")
       if (length(v) >= 2 && (q == "\"" || q == sq) && substr(v, length(v)) == q)
         v = substr(v, 2, length(v) - 2)
       vals[++n] = v
@@ -167,7 +205,8 @@ for cf in images/*/Containerfile; do
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
   # A platforms block read_platforms cannot see whole (a continuation line, a block scalar, a
-  # multi-line quoted or flow value) fails here, before any registry call, naming the line.
+  # multi-line quoted or flow value), a second platforms key, or a top-level line that is not a
+  # plain `name:` key fails here, before any registry call, naming the line.
   if ! plat=$(read_platforms "$yaml"); then
     fail "$cf: platforms in ${yaml}: ${plat:-cannot be read (awk failed)}"; continue
   fi

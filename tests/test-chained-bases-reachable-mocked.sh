@@ -35,8 +35,19 @@
 #                                                           -> (y1), (y2), (y6), (y7), (y11)-(y13)
 #   M7 no indentation check / no block-scalar check / no flow check / '-' with no space after it
 #      taken as an item                              -> (y10) / (y3)-(y5) / (y8), (y9) / (y12)
-#   M8 comment lines inside the block not skipped           -> (v1), (z1)
-#   M9 the guard ignores read_platforms' refusal (`|| true`) -> (y1)-(y13)
+#   M8 comment lines not skipped (in the block or at the top level)
+#                                                           -> (v1), (z1), (z20)
+#   M9 the guard ignores read_platforms' refusal (`|| true`) -> (y1)-(y13), (z2)-(z16)
+#   M10 no second-platforms-key refusal                     -> (z2), (z3)
+#   M11 a second `---` accepted                             -> (z4)
+#   M12 no plain `name:` check on a top-level line          -> (z5)-(z12), (z14)-(z16)
+#   M13 an indented line before any top-level key skipped   -> (z13)
+#   M14 a space allowed before a top-level key's colon      -> (z7)
+#   M15 anything allowed straight after a top-level key's colon -> (z15)
+#   M16 `---` refused as the first line too                 -> (z4), (z23)
+#   M17 any top-level key starting "platforms" taken as the key -> (z21)
+#   M18 a nested `platforms:` opens the block               -> (z22)
+#   M19 a value after `platforms:` opens the block too      -> (z18), (z19)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
 # which turned (g) and (l4) red.)
 #
@@ -76,6 +87,13 @@
 # failed without naming the line: (y11) as "has a 'platforms:' key but none parsed", the others on
 # the item's first line ('invalid wanted platform "|-"', '"\"linux/arm64"', ...). (z1), comment
 # and blank lines in the block, passed before and after.
+#
+# (z2) to (z16) PASSED, registry called, against the reader that knew only plain `platforms:`
+# lines and ignored every other top-level line: (z2) checked the first key's linux/amd64, (z3) and
+# (z4) both keys' platforms, where yq reads only the last key (or each document); (z5)-(z14) and
+# (z16) checked the default linux/amd64 where yq reads linux/arm64; (z15) checked linux/arm64 from
+# a file yq cannot read. (z17)-(z19) already FAILED as "none parsed", and the controls (z20)-(z23)
+# passed, before and after.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -757,6 +775,99 @@ printf 'name: test\nplatforms:\n  # amd64 first\n\n  - linux/amd64   # x86\n    
 run_guard strict
 expect "(z1) comment lines (any indentation) and blank lines between items: PASS" 0 \
   "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64$"
+
+echo ""
+echo "=== (z) a second or non-plain top-level platforms key -> FAIL naming the line, no registry call ==="
+# yq (and so build.yml) reads the last of two platforms keys, and reads a quoted, anchored, tagged,
+# explicit, escaped or merged platforms key, or an indented or flow top-level mapping, like a plain
+# one. The reader saw only the first plain `platforms:` line, so the guard checked linux/amd64 (the
+# first list, or the default) while the build built linux/arm64. The parent's index has every
+# platform named, so a reader that takes the first key or defaults PASSes; it must FAIL instead.
+# <label>~<image.yaml; printf %b>~<the reason after "platforms in images/child/image.yaml: ">
+while IFS='~' read -r label body want; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: the line is named" \
+      "FAIL: images/child/Containerfile: platforms in images/child/image.yaml: $want"
+    refute "$label${strict:+, strict}: no PASS" '^PASS: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(z2) a second key with a flow list (yq: the last, linux/arm64)~name: test\nplatforms:\n  - linux/amd64\nplatforms: [linux/arm64]\n~line 4 "platforms: [linux/arm64]" is a second top-level platforms key (the first is on line 2
+(z3) a second key with a block list (yq: the last, linux/arm64)~name: test\nplatforms:\n  - linux/amd64\nplatforms:\n  - linux/arm64\n~line 4 "platforms:" is a second top-level platforms key (the first is on line 2
+(z4) a second YAML document with its own platforms key~name: test\nplatforms:\n  - linux/amd64\n---\nplatforms:\n  - linux/arm64\n~line 4 "---" starts a second YAML document
+(z5) a double-quoted key~name: test\n"platforms":\n  - linux/arm64\n~line 2 "\"platforms\":" is not a plain top-level "name:" key
+(z6) a single-quoted key~name: test\n'platforms':\n  - linux/arm64\n~line 2 "'platforms':" is not a plain top-level "name:" key
+(z7) a space before the colon~name: test\nplatforms :\n  - linux/arm64\n~line 2 "platforms :" is not a plain top-level "name:" key
+(z8) an anchor before the key~name: test\n&a platforms:\n  - linux/arm64\n~line 2 "&a platforms:" is not a plain top-level "name:" key
+(z9) a tag before the key~name: test\n!!str platforms:\n  - linux/arm64\n~line 2 "!!str platforms:" is not a plain top-level "name:" key
+(z10) an explicit '? ' key~name: test\n? platforms\n: [linux/arm64]\n~line 2 "? platforms" is not a plain top-level "name:" key
+(z11) an escape in a double-quoted key (YAML: "platforms")~name: test\n"pl\\x61tforms": [linux/arm64]\n~line 2 "\"pl\\x61tforms\": [linux/arm64]" is not a plain top-level "name:" key
+(z12) a merge key that brings in a platforms key~name: test\nd: &d\n  platforms: [linux/arm64]\n<<: *d\n~line 4 "<<: *d" is not a plain top-level "name:" key
+(z13) the whole top-level mapping indented~  name: test\n  platforms:\n    - linux/arm64\n~line 1 "  name: test" is indented before any top-level key
+(z14) a top-level flow mapping~{name: test, platforms: [linux/arm64]}\n~line 1 "{name: test, platforms: [linux/arm64]}" is not a plain top-level "name:" key
+(z15) '#' straight after the colon (YAML: no key; yq cannot read the file)~name: test\nplatforms:#c\n  - linux/arm64\n~line 2 "platforms:#c" is not a plain top-level "name:" key
+TABLE
+# A UTF-8 byte order mark before the key: yq reads it as `platforms:`, the reader saw no key.
+bom=$'\xef\xbb\xbf'
+reset_case
+make_cf child "$R:1.0@$DG"
+printf '%splatforms:\n  - linux/arm64\n' "$bom" > "$REPO/images/child/image.yaml"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+for strict in "" strict; do
+  run_guard "$strict"
+  expect "(z16) a UTF-8 byte order mark before the key${strict:+, strict}: FAIL, exit 1" 1 \
+    "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+  contains "(z16) a UTF-8 byte order mark before the key${strict:+, strict}: the line is named" \
+    "FAIL: images/child/Containerfile: platforms in images/child/image.yaml: line 1 \"${bom}platforms:\" is not a plain top-level \"name:\" key"
+  refute "(z16) a UTF-8 byte order mark before the key${strict:+, strict}: no PASS" '^PASS: '
+  no_calls "(z16) a UTF-8 byte order mark before the key${strict:+, strict}: no registry call"
+done
+
+echo ""
+echo "=== (z) a value on the platforms: line -> FAIL as none parsed, no registry call ==="
+# The reader takes items only from a block under a bare `platforms:`; with anything but a comment
+# after the colon it parses none, and the guard already failed the image on that.
+while IFS='~' read -r label body; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 unknown/unknown
+  run_guard strict
+  expect "$label: FAIL, exit 1" 1 \
+    "^FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' key but none parsed"
+  no_calls "$label: no registry call"
+done <<'TABLE'
+(z17) a flow list on the key line~name: test\nplatforms: [linux/arm64]\n
+(z18) a tag after the key~name: test\nplatforms: !!seq\n  - linux/arm64\n
+(z19) an anchor after the key~name: test\nplatforms: &p\n  - linux/arm64\n
+TABLE
+
+echo ""
+echo "=== (z) what is not a second or non-plain top-level platforms key -> read as yq reads it ==="
+# yq 4.44.6 and PyYAML agree on each: no top-level platforms key in (z20) and (z22), so the default
+# linux/amd64; the one key's linux/arm64 in (z21) and (z23). The index has only what yq reads, so a
+# reader that takes a decoy's platform, the default where there is a key, or refuses the file,
+# FAILs.
+# <label>~<image.yaml; printf %b>~<the one platform yq reads, and the index has>
+while IFS='~' read -r label body plat; do
+  reset_case
+  make_cf child "$R:1.0@$DG"
+  printf '%b' "$body" > "$REPO/images/child/image.yaml"
+  ok_parent "$R:1.0" "$R@$DG" "$plat" unknown/unknown
+  run_guard strict
+  expect "$label: PASS" 0 "^PASS: images/child/Containerfile: $R@$DG resolves and covers $plat$"
+done <<'TABLE'
+(z20) a commented-out key~name: test\n# platforms:\n#   - linux/arm64\n~linux/amd64
+(z21) keys and a value that only contain the word, around the key~name: test\nplatforms_note: x\nplatforms:\n  - linux/arm64\nx_platforms: [linux/s390x]\ndescription: "platforms: [linux/s390x]"\n~linux/arm64
+(z22) a platforms key nested under another key (YAML: base.platforms)~name: test\nbase:\n  platforms:\n    - linux/arm64\n~linux/amd64
+(z23) a '---' document start before the mapping~---\nname: test\nplatforms:\n  - linux/arm64\n~linux/arm64
+TABLE
 
 # ---------------------------------------------------------------------------
 echo ""
