@@ -219,11 +219,14 @@ fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 
 # run_script_rc: invoke the real script from inside SANDBOX with stub crane on PATH.
 # Captures combined stdout+stderr in $OUTPUT and exit code in $SCRIPT_EXIT.
+# GITHUB_ACTIONS is set from FAKE_GITHUB_ACTIONS (default empty), never inherited, so the suite
+# behaves the same on a CI runner (where GITHUB_ACTIONS=true) and locally.
 run_script_rc() {
   local rc=0
   OUTPUT=$(
     cd "$SANDBOX"
     PATH="$SANDBOX/bin:$PATH" \
+    GITHUB_ACTIONS="${FAKE_GITHUB_ACTIONS:-}" \
     NEW_DIGEST="$NEW_DIGEST" \
     REAL_OLD_DIGEST="$REAL_OLD_DIGEST" \
     CRANE_LOG="$CRANE_LOG" \
@@ -848,6 +851,63 @@ chmod +x "$JQSHIM/jq"
 PATH="$JQSHIM:$PATH" CRANE_MODE=new_digest run_script_rc "images/test-img-z3"
 assert_refused "(z3) jq crash in missing_platforms" "test-img-z3" "$ORIGINAL_CONTENT" \
   "cannot check ${NEW_REF} against .*cannot be checked: jq failed: jq: error: simulated crash"
+
+# ---------------------------------------------------------------------------
+# Output hygiene: base-drift.yml runs this script every week, so a routine repin must not print
+# advice meant for the one-off bootstrap or for a person.
+#   (aa) real digest -> new digest, no placeholder comment: no NOTE (nothing was expected)
+#   (ab) real old digest but a BOOTSTRAP PLACEHOLDER comment the rewrite did not match: NOTE
+#   (ac) the "Next: add a changie fragment" hint is printed locally, not under GITHUB_ACTIONS=true
+#        (a base-drift bump PR takes no fragment; it is labelled skip-changelog)
+# (j) already covers the NOTE for an all-zeros placeholder pin with a bespoke comment.
+# ---------------------------------------------------------------------------
+NOTE_LINE="NOTE: BOOTSTRAP PLACEHOLDER comment not found or already updated"
+
+echo ""
+echo "=== (aa) routine repin of a real digest -> no bootstrap NOTE ==="
+reset_images
+make_cf "test-img-aa" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+CRANE_MODE=new_digest run_script_rc "images/test-img-aa"
+assert_repinned "(aa) routine repin" "test-img-aa"
+if grep -qF "$NOTE_LINE" <<<"$OUTPUT"; then
+  fail_case "(aa) routine repin: bootstrap NOTE printed although no placeholder was involved (output: $OUTPUT)"
+else
+  pass_case "(aa) routine repin: no bootstrap NOTE"
+fi
+
+echo ""
+echo "=== (ab) real old digest, unmatched BOOTSTRAP PLACEHOLDER comment -> NOTE ==="
+reset_images
+make_cf "test-img-ab" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+sed -i 's|^ARG BASE_CONTAINER=|# BOOTSTRAP PLACEHOLDER (hand-written, not the template wording)\nARG BASE_CONTAINER=|' \
+  "$SANDBOX/images/test-img-ab/Containerfile"
+CRANE_MODE=new_digest run_script_rc "images/test-img-ab"
+assert_repinned "(ab) unmatched placeholder comment" "test-img-ab"
+if grep -qF "$NOTE_LINE" <<<"$OUTPUT"; then
+  pass_case "(ab) unmatched placeholder comment: NOTE printed"
+else
+  fail_case "(ab) unmatched placeholder comment: NOTE missing (output: $OUTPUT)"
+fi
+
+echo ""
+echo "=== (ac) 'Next:' changie hint locally, not under GITHUB_ACTIONS=true ==="
+reset_images
+make_cf "test-img-ac" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+CRANE_MODE=new_digest run_script_rc "images/test-img-ac"
+if [ "$SCRIPT_EXIT" -eq 0 ] && grep -q '^Next: add a changie' <<<"$OUTPUT"; then
+  pass_case "(ac) local run: exit 0 and the 'Next:' hint is printed"
+else
+  fail_case "(ac) local run: expected exit 0 and the 'Next:' hint, got exit $SCRIPT_EXIT (output: $OUTPUT)"
+fi
+reset_images
+make_cf "test-img-ac" "${REF_TAG}@${REAL_OLD_DIGEST}" "no"
+FAKE_GITHUB_ACTIONS=true CRANE_MODE=new_digest run_script_rc "images/test-img-ac"
+assert_repinned "(ac) GITHUB_ACTIONS=true" "test-img-ac"
+if grep -q '^Next:' <<<"$OUTPUT"; then
+  fail_case "(ac) GITHUB_ACTIONS=true: 'Next:' hint printed in CI (output: $OUTPUT)"
+else
+  pass_case "(ac) GITHUB_ACTIONS=true: no 'Next:' hint"
+fi
 
 # ---------------------------------------------------------------------------
 # Summary

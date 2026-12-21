@@ -175,7 +175,8 @@ for cf in "${CFS[@]}"; do
   # the expected wording. The replacement is idempotent: if the comment already says "pinned"
   # (from a prior run), neither pattern matches, so the file is untouched at the comment level.
   # If the comment wording does not match the known placeholder block (bespoke comment, already
-  # updated, or no comment at all), the sed is a no-op and we note it in the 'Next:' output.
+  # updated, or no comment at all), the rewrite is a no-op; the NOTE below flags it when a
+  # comment update was expected.
   #
   # The placeholder pattern has two slightly different openings in the two jamovi Containerfiles:
   #   "a BOOTSTRAP PLACEHOLDER digest. r-base-ubi9 is not published yet,"
@@ -207,14 +208,20 @@ for cf in "${CFS[@]}"; do
   echo "REPIN: $cf — ${old} -> ${new}"
   CHANGED=$((CHANGED + 1))
 
-  if ! $COMMENT_WAS_UPDATED; then
+  # NOTE only where a comment update was expected: the pin replaced was the all-zeros bootstrap
+  # placeholder, or a BOOTSTRAP PLACEHOLDER comment with other wording is still in the file. A
+  # routine repin of a real digest (base-drift.yml, weekly) has no placeholder comment to update.
+  if ! $COMMENT_WAS_UPDATED \
+     && { [[ "$old" =~ ^sha256:0{64}$ ]] || grep -qF "BOOTSTRAP PLACEHOLDER" "$cf"; }; then
     echo "       NOTE: BOOTSTRAP PLACEHOLDER comment not found or already updated in $cf"
   fi
 done
 
 echo ""
 echo "Repinned ${CHANGED}, skipped ${SKIPPED}, errors ${ERRORS}."
-if [ "$CHANGED" -gt 0 ]; then
+# Advice for a person repinning by hand; not printed in CI, where base-drift.yml commits the
+# change to a bump PR that takes no changie fragment.
+if [ "$CHANGED" -gt 0 ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
   echo "Next: add a changie 'Fixed' fragment ('changie new'), run"
   echo "'pixi run policy-check-chained-bases-reachable' to confirm all pins PASS, then commit."
 fi
