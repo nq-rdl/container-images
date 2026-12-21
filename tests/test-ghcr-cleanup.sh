@@ -68,7 +68,11 @@
 # script with the stub gh and a stub sleep: idle -> proceeds, a cleanup active for some polls ->
 # backs off 15s/30s/60s/120s then proceeds (one in_progress probe per look while it waits, the
 # full five-status check before it proceeds), an API error or an answer without total_count ->
-# fails, the timeout -> fails (default 90 min), plus `check` and usage errors. (g2) was added red: the
+# fails, the timeout -> fails (default 90 min), plus `check` and usage errors. run_lock runs
+# the lock under a watchdog (120 s; (y0) tests it): with the stub sleep, a lock whose timeout
+# branch is gone spun forever and hung the suite. Mutation evidence (temp copy): with that
+# branch removed the suite now ends red, (y5) failing 3 checks with RC 124, after the
+# watchdog's 2 x 120 s. (g2) was added red: the
 # busy guard looked once, before the first package's tag re-check, not right before each
 # package's first DELETE; (g3) was added red: a build starting after multi-ubi9's DELETEs did
 # not stop single and single-ubi9 (7 checks failed between them). (h2) pins the fail-closed
@@ -1261,15 +1265,58 @@ printf '%s\n' "$*" >> "$STUB_STATE/sleep.log"
 STUB
 chmod +x "$SLEEPBIN/sleep"
 # run_lock <args...>: run the lock script (GITHUB_REPOSITORY from $LOCK_REPO, default
-# test-org/test-repo). Sets $OUTPUT and $RC.
+# test-org/test-repo). Sets $OUTPUT and $RC. With the stub sleep a wait that never ends (e.g.
+# one whose timeout branch is gone) would spin forever, so lock_watchdog kills a run still going
+# after $LOCK_WATCHDOG seconds (default 120; a normal run takes well under one): RC is then 124
+# and OUTPUT says so, and the case's checks fail instead of the suite hanging. Portable: a
+# background loop with the real sleep, ps and kill, not GNU timeout.
+LOCK_RUNS=0
 run_lock() {
-  local rc=0
+  local rc=0 pid limit="${LOCK_WATCHDOG:-120}" mark
+  LOCK_RUNS=$((LOCK_RUNS + 1))
+  mark="$STATE/lock-done.${LOCK_RUNS}"
   : > "$STATE/gh.log"; : > "$STATE/calls.log"; : > "$STATE/sleep.log"; : > "$STATE/deleted.log"
-  rm -f "$STATE"/count.*
-  OUTPUT=$(PATH="$SLEEPBIN:$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$ORG" \
-    GITHUB_REPOSITORY="${LOCK_REPO-test-org/test-repo}" bash "$LOCK" "$@" 2>&1) || rc=$?
+  # lock.out exists even if the child dies before its redirection (e.g. killed for memory):
+  # that is a failed case (its RC), never a `cat` error that ends the suite under set -e.
+  : > "$STATE/lock.out"
+  rm -f "$STATE"/count.* "$STATE/lock-killed"
+  PATH="$SLEEPBIN:$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$ORG" TMPDIR="$SANDBOX" \
+    GITHUB_REPOSITORY="${LOCK_REPO-test-org/test-repo}" bash "$LOCK" "$@" > "$STATE/lock.out" 2>&1 &
+  pid=$!
+  lock_watchdog "$pid" "$limit" "$mark" > /dev/null 2>&1 &
+  wait "$pid" || rc=$?
+  : > "$mark"   # the watchdog sees it within a second and ends; nothing ever signals it
+  OUTPUT=$(cat "$STATE/lock.out" 2> /dev/null || true)
+  if [ -f "$STATE/lock-killed" ]; then
+    rc=124
+    OUTPUT+=$'\n'"WATCHDOG: killed after ${limit}s: the lock run did not end"
+  fi
   RC=$rc
 }
+# lock_watchdog <pid> <seconds> <mark file> (in the background): once <seconds> have passed
+# without <mark file>, TERM and then KILL <pid>. It signals <pid> only while ps shows it as a
+# child of this suite ($$), so a pid that was reused after the lock ended is never hit, and it
+# ends by itself once <mark file> appears or the sandbox is gone. The watchdog itself is never
+# signalled: a bash subshell signalled right after its fork can still run the EXIT trap it
+# inherited, which here is rm -rf "$SANDBOX".
+lock_watchdog() {
+  trap - EXIT
+  local pid=$1 limit=$2 mark=$3 i=0
+  ours() { [ ! -e "$mark" ] && [ "$(ps -o ppid= -p "$pid" 2> /dev/null | tr -d ' ')" = "$$" ]; }
+  while [ "$i" -lt "$limit" ]; do
+    sleep 1
+    if [ -e "$mark" ] || [ ! -d "$STATE" ]; then return 0; fi
+    i=$((i + 1))
+  done
+  if ours; then : > "$STATE/lock-killed"; kill -TERM "$pid" 2> /dev/null || true; fi
+  sleep 1
+  if ours; then kill -KILL "$pid" 2> /dev/null || true; fi
+}
+# (y0) The watchdog itself: a "lock" that never ends is killed, with RC 124.
+printf '#!/usr/bin/env bash\nexec %q 600\n' "$(type -P sleep)" > "$SANDBOX/hang.sh"
+LOCK="$SANDBOX/hang.sh" LOCK_WATCHDOG=2 run_lock wait ghcr-cleanup.yml
+check "(y0) run_lock's watchdog kills a lock run that never ends: RC 124" "$RC" 124
+check_grep "(y0) ... and says so" "^WATCHDOG: killed after 2s"
 sleeps() { paste -sd' ' - < "$STATE/sleep.log"; }
 # runs_queried: "<workflow>:<status> ..." in query order.
 runs_queried() {
