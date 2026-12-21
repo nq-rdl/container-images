@@ -20,6 +20,12 @@ test_denies_tls_bypass_in_run if {
 		"curl -k https://x -o /tmp/a",
 		"curl -fsSLk https://x -o /tmp/a",
 		"curl -fsSL -o /tmp/a -k https://x",
+		"/usr/bin/curl -k https://x -o /tmp/a",
+		"X=`curl -k https://x`",
+		"sh -c 'curl -k https://x'",
+		"curl -H 'Accept: a;q=1' -k https://x",
+		"curl -H \"X-A: a|b\" -fsSL -k https://x",
+		"curl -d it\\'s -k https://x",
 		"curl --insecure https://x",
 		"curl --proxy-insecure -x https://proxy:3128 https://x",
 		"crane digest --insecure registry.local/x:1",
@@ -95,6 +101,9 @@ test_allows_tls_near_misses if {
 		"curl -fsSL -o /tmp/k.tgz https://x && tar -xzkf /tmp/k.tgz",
 		"curl -fsSL https://x | tar -xzkf -",
 		"curl -K /etc/curlrc https://x",
+		"curl -H 'X-Flag: -k' https://x",
+		"curl -fsSL https://x | xargs -n1 echo -k",
+		"/opt/mycurl -k https://x",
 		"wget -k https://x",
 		"echo sslverify=1 >> /etc/dnf/dnf.conf",
 		"git config --global http.sslVerify true",
@@ -115,6 +124,11 @@ test_allows_tls_near_misses if {
 
 test_tls_bypass_message if {
 	_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -fsSLk` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run("curl -fsSLk https://x -o /tmp/a")
+
+	# The separator before curl (a path, a backtick, a quote) is not part of the quoted match.
+	every c in ["/usr/bin/curl -k https://x", "X=`curl -k https://x`", "sh -c 'curl -k https://x'"] {
+		_tag(deny, "[no_tls_bypass]") == {"[no_tls_bypass] RUN `curl -k` turns off TLS or host verification (curl -k); trust the CA instead (DES: encryption in transit)"} with input as _run(c)
+	}
 }
 
 # --- no_signature_bypass ---------------------------------------------------------------

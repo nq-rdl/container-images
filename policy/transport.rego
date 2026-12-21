@@ -52,16 +52,24 @@ _add_sources[i] := array.slice(instr.Value, 0, count(instr.Value) - 1) if {
 }
 
 # The part of the text that matched, for the message, without the leading separator the
-# pattern anchors on (whitespace, ; & | ( . or a literal \n inside a printf string).
-_matched(pattern, text) := trim_space(regex.replace(regex.find_n(pattern, text, 1)[0], `^(?:[\s;&|(.]|\\n)+`, ""))
+# pattern anchors on (whitespace, ; & | ( . / a quote or backtick, or a literal \n inside a
+# printf string).
+_matched(pattern, text) := trim_space(regex.replace(regex.find_n(pattern, text, 1)[0], `^(?:[\s;&|(./'"\x60]|\\n)+`, ""))
 
 # Short curl options that take no argument. In a cluster such as -fsSLk, a "k" is the
 # insecure flag only if every letter before it is one of these; after an argument-taking
 # option (-o, -H, ...) the rest of the cluster is that option's value (-okubectl).
 _curl_noarg_short := `0-9aBfgGhiIjJlLMnNOpqRsSvVZ#:`
 
+# curl as a command word: at the start, after a separator, a path (/usr/bin/curl), a quote
+# (sh -c 'curl ...') or a backtick (\x60 is a backtick; rego raw strings cannot hold one). Its
+# arguments run to the next unquoted ; & | newline or backtick: quoted strings and backslash
+# escapes are stepped over whole, so a ; inside -H 'Accept: a;q=1' does not end the scan and
+# a -k inside -H 'X-Flag: -k' is not an option.
+_curl_command := `(?:^|[\s;&|(/'"\x60])curl\s(?:(?:[^;&|\n'"\x60\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s)?`
+
 _tls_bypass_patterns := {
-	"curl -k": sprintf(`(?:^|[\s;&|(])curl\s(?:[^;&|\n]*\s)?-[%s]*k`, [_curl_noarg_short]),
+	"curl -k": sprintf(`%s-[%s]*k`, [_curl_command, _curl_noarg_short]),
 	"--insecure": `(?:^|\s)--(?:proxy-|doh-)?insecure(?:=(?:true|1)\b|\s|$)`,
 	"wget certificate check off": `--no-check-certificate|(?i)check_certificate\s*=\s*off\b`,
 	"pip/uv trusted or insecure host": `(?i)trusted[-_]host|UV_INSECURE_HOST|allow[-_]insecure[-_]host`,

@@ -21,6 +21,8 @@
 #   - emptying policy_waivers in policy/waivers.rego fails the waived-* cases;
 #   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
+#   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
+#     fails transport-violations or transport-near-misses;
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations.
 #
@@ -206,6 +208,8 @@ RUN curl -fsSLk https://example.com/a -o /tmp/a
 # expect: [no_tls_bypass]
 RUN ["curl", "--insecure", "-o", "/tmp/b", "https://example.com/b"]
 # expect: [no_tls_bypass]
+RUN /usr/bin/curl -fsSL -H 'Accept: a;q=1' -k -o /tmp/c https://example.com/c
+# expect: [no_tls_bypass]
 RUN dnf install -y --setopt=sslverify=0 tar && dnf clean all
 # expect: [no_signature_bypass]
 RUN printf '[r]\ngpgcheck=0\n' > /etc/yum.repos.d/r.repo
@@ -231,6 +235,7 @@ RUN curl -fsSL --retry 3 --retry-all-errors -o /tmp/k.tgz https://example.com/k.
 RUN printf '%s\n' '[alma]' 'gpgcheck=1' 'repo_gpgcheck=0' > /etc/yum.repos.d/alma.repo
 RUN curl -fsS http://localhost:8080/health || true
 RUN export https_proxy=http://proxy.example.com:3128 && curl -fsSL -o /tmp/k https://example.com/k
+RUN curl -fsSL -H 'X-Flag: -k' -o /tmp/h https://example.com/h
 ADD --checksum=sha256:${SUM} https://example.com/ok.tgz /tmp/
 FROM ${UBI}
 HEALTHCHECK CMD curl -fsS http://example.com/ || exit 1
