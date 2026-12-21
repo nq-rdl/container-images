@@ -156,7 +156,8 @@ Tags are digest-pinned in git, so rollback is a git revert:
 - Fetch over `https://`, not `http://` (`[no_plaintext_http]`; loopback and `*_proxy`
   values are exempt)
 - A remote `ADD` needs `--checksum=` (`[no_remote_add]`); the usual idiom is `curl -fsSL`
-  followed by `sha256sum -c`
+  followed by `sha256sum -c`. A remote `ONBUILD ADD` is always denied, because the policy
+  cannot see its flags
 - No credentials in `ENV` or `ARG` (`[no_secret_env_arg]`): both persist in the image. Pass
   build secrets with `RUN --mount=type=secret`
 - Clean up package caches (`microdnf clean all`)
