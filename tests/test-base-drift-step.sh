@@ -34,9 +34,10 @@
 #   (11)-(13) an image.yaml platforms value platforms_from_json refuses (a multi-line item, a
 #        mapping) or a file yq cannot read -> step fails before any registry call, file untouched,
 #        even though the FROM pin drifted to an index with every platform those lines name
-#   (s1)-(s3) static: the drift job's token has contents/pull-requests write and packages: read,
-#        (s1b) the discover job's only contents: read; a GHCR login between setup-crane and the
-#        drift step; the PR step still runs on changed == '1' and commits only the Containerfile.
+#   (s1)-(s3) static: the drift job's token has only contents: read and packages: read (the bump
+#        branch and PR use the App token; tests/test-base-drift-pr.sh covers that step), (s1b) the
+#        discover job's only contents: read; a GHCR login between setup-crane and the drift step;
+#        the PR step still runs on changed == '1' and commits only the Containerfile.
 # TDD: written before base-drift.yml reconciled chained pins. Against that workflow 16 checks
 # passed and 17 failed: (1), (2), (4), (9), (10) and (s3) passed; (3) and (8) left the ARG alone;
 # (5) passed its exit/changed and file checks but failed its bootstrap-SKIP output check (the
@@ -74,6 +75,7 @@ trap 'rm -rf "$SANDBOX"' EXIT
 # `pip install --user` PyYAML (how CI installs it).
 cat > "$SANDBOX/wf.py" <<'PYEOF'
 import json
+import re
 import sys
 try:
     import yaml
@@ -118,7 +120,9 @@ elif mode == "facts":
     print("login_stdin=%s" % ("--password-stdin" in (login_step.get("run") or "")))
     print("drift=%d" % first(lambda s: s.get("id") == "drift"))
     print("pr_if=%s" % pr_step.get("if", ""))
-    print("pr_add=%s" % ('git add "images/${IMAGE}/Containerfile"' in (pr_step.get("run") or "")))
+    pr_run = pr_step.get("run") or ""
+    print("pr_add=%s" % ('cf="images/${IMAGE}/Containerfile"' in pr_run
+                         and re.findall(r"^\s*git add (.*)$", pr_run, re.M) == ['"$cf"']))
 else:
     sys.exit("ERROR: unknown mode " + mode)
 PYEOF
@@ -415,10 +419,10 @@ echo ""
 echo "=== static: GHCR auth for the chained reconcile; PR step unchanged ==="
 FACTS=$("$PYTHON" -E "$SANDBOX/wf.py" facts "$WORKFLOW")
 fact() { sed -n "s/^$1=//p" <<<"$FACTS"; }
-if [ "$(fact perms_drift)" = "contents=write,packages=read,pull-requests=write" ]; then
-  pass_case "(s1) drift job token: contents/pull-requests write (bump PR) + packages: read (GHCR parents)"
+if [ "$(fact perms_drift)" = "contents=read,packages=read" ]; then
+  pass_case "(s1) drift job token: contents: read + packages: read (GHCR parents), no write scope"
 else
-  fail_case "(s1) drift job token is [$(fact perms_drift)], want [contents=write,packages=read,pull-requests=write]"
+  fail_case "(s1) drift job token is [$(fact perms_drift)], want [contents=read,packages=read]"
 fi
 if [ "$(fact perms_discover)" = "contents=read" ]; then
   pass_case "(s1b) discover job token: contents: read only"

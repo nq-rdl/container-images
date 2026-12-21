@@ -206,20 +206,18 @@ digest unreachable) until it is repinned. The next weekly or manually dispatched
 | External `FROM` digest | `FROM registry.access.redhat.com/ubi9/ubi:9.8@sha256:…` | The workflow's own `FROM` loop. |
 | Chained `ARG BASE_CONTAINER` | `ARG BASE_CONTAINER=ghcr.io/nq-rdl/<parent>:<tag>@sha256:…` | `scripts/repin-chained-base.sh images/<image>`, run by the workflow. |
 
-Both run weekly (Monday 07:00 UTC) and on `workflow_dispatch`; run it from `main`, since the
-bump branches are cut from the commit it runs on. Each image gets one `base-drift/<image>`
-branch, force-pushed by every run that finds drift, and one open
-`image(<image>): bump base image digest` PR.
+Both run weekly (Monday 07:00 UTC) and on `workflow_dispatch`; dispatch it from `main`. A run on
+any other branch is a test run: its PRs target that branch, from `base-drift-test/<branch>/<image>`.
+Each image gets one `base-drift/<image>` branch, re-pushed only when its bumped `Containerfile`
+changes, and one open `image(<image>): bump base image digest` PR.
 Before rewriting a pin, both check that the new digest is an image index covering the platforms
 in `image.yaml`. A `FROM` digest that fails that check is reported (`::error::`) and the image is
 skipped. For a chained pin, an unpublished parent is a bootstrap SKIP; any other failure
 (registry error, platform coverage, unreadable `image.yaml`) leaves the file unchanged and fails
 that image's matrix job.
 
-The PRs are opened with the workflow's `GITHUB_TOKEN`, so the repo's `pull_request` workflows
-(build, validate, changelog) do not run on them (CodeQL still does). Close and reopen the PR (or
-push to its branch) to get those checks before merging. Drift PRs add no changie fragment; label
-them `skip-changelog`, as the merged ones are.
+The PRs are opened with the release bot's App token, so the normal PR checks run on them. They
+add no changie fragment and are labelled `skip-changelog`.
 
 **Expected churn.** `build.yml`'s `bake` and `bake-jamovi` jobs run on every push to `main` that
 touches `images/**` and republish both chains, with new digests even when nothing in the chain
@@ -307,6 +305,9 @@ Tags are digest-pinned in git, so rollback is a git revert:
   tracking issue for its migration. Adding one is a policy change, not a formality.
 - Pin the base image by digest (`registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:…`);
   the `base-drift.yml` workflow opens a PR to bump the digest when the upstream tag moves.
+  These PRs run the normal PR checks and carry `skip-changelog`. The weekly run re-pushes an open
+  `base-drift/<image>` branch only if its bumped `Containerfile` changes (e.g. the digest moved
+  again), so "Update branch" on one is safe.
   Chained `ARG BASE_CONTAINER` pins are reconciled by the same workflow (see *Chained images*).
   Pin runtime versions via `ARG`.
 - Include OCI labels: `org.opencontainers.image.title`, `.description`, `.source`, `.vendor`, `.licenses`

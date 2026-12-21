@@ -57,6 +57,8 @@ test-repin-chained-base = "bash tests/test-repin-chained-base.sh"
 # step, extracted with PyYAML, for direct FROM pins and the chained ARG BASE_CONTAINER reconcile.
 test-base-drift-step = "bash tests/test-base-drift-step.sh"
 test-proxy-ca-probe-report = "bash tests/test-proxy-ca-probe-report.sh"
+# Hermetic (local bare repo as origin, stub gh): base-drift.yml's "Open or update bump PR" step.
+test-base-drift-pr = "bash tests/test-base-drift-pr.sh"
 pre-commit-install = "pre-commit install --hook-type pre-commit --hook-type pre-push"
 pre-commit-run = "pre-commit run --all-files"
 trivy-scan = "scripts/trivy-scan.sh"
@@ -93,6 +95,7 @@ depends-on = [
     "test-repin-chained-base",
     "test-base-drift-step",
     "test-proxy-ca-probe-report",
+    "test-base-drift-pr",
     "test-changie-length",
 ]
 
