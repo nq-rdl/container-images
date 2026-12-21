@@ -91,6 +91,17 @@
 # accepting an empty ref after `@`, any repository in the ref, a case-sensitive repository
 # match, any non-empty override, or no GHCR_CLEANUP_BUSY_WORKFLOWS each fail a check of (v).
 #
+# (x2) was added red: (x)'s detection failed open on valid YAML. A publishing job without the
+# wait step passed every check when hidden behind a job key with an inline comment
+# (`promote:  # retag`), a `steps: # x` line, a second steps: list (only the first was read), or
+# a *.yaml workflow (only *.yml were globbed): 9 checks failed. (x) now strips comments outside
+# quotes (strip_comments), reads every steps: list and checks each on its own, and globs both
+# extensions. It also fails closed on what it still cannot read: a line under jobs: that is
+# not a job key (e.g. a flow-style job), a job whose text publishes while none of its readable
+# steps does (a flow-style steps: list), and a workflow that publishes in no readable job
+# (e.g. a quoted "jobs": key). Mutation evidence (temp copies): undoing any one of these, or
+# load_steps' tolerance of a commented steps: line, fails a check of (x2).
+#
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
 # concurrency group, SHA-pinned actions, the local crane action, this test as a pre-flight that
@@ -1386,28 +1397,49 @@ block() {
 }
 # norm: drop indentation, trailing blanks and blank lines; squeeze inner blanks.
 norm() { sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g; /^$/d'; }
-# load_steps <text>: STEP[i] = the i-th item of the first `steps:` list in <text> (one job, or
-# a one-job workflow), de-indented so its keys start in column 0. Split with awk, whatever the
-# key order or run: style (inline, quoted or a block scalar). Fail-closed: a line the splitter
-# cannot read becomes the key `?`, which no check accepts, so an unusual layout can fail the
-# checks but never pass them.
+# load_steps <text>: STEP[i] = the i-th item of the `steps:` lists in <text> (one job, or a
+# one-job workflow), de-indented so its keys start in column 0, and STEP_LIST[i] = the number
+# (0, 1, ...) of the list it is in. EVERY list is read: a job has one, but a duplicated steps:
+# key (YAML keeps the last one) has more. Split with awk, whatever the key order or run: style
+# (inline, quoted or a block scalar); a comment after `steps:` is allowed. Fail-closed: a line
+# the splitter cannot read becomes the key `?`, which no check accepts, so an unusual layout
+# can fail the checks but never pass them.
 load_steps() {
   local steps line i=-1
   steps=$(awk '
     { match($0, /^ */); ind = RLENGTH }
     /^ *$/ { next }
-    st == 2 && (ind < iind || (ind == iind && $0 !~ /^ *- /)) { st = 3 }
-    st == 1 { if ($0 ~ /^ *- / && ind >= sind) { st = 2; iind = ind } else st = 3 }
-    st == 0 && /^ +steps:[ ]*$/ { st = 1; sind = ind; next }
+    st == 2 && (ind < iind || (ind == iind && $0 !~ /^ *- /)) { st = 0 }
+    st == 1 { if ($0 ~ /^ *- / && ind >= sind) { st = 2; iind = ind } else st = 0 }
+    st == 0 && /^ +steps:[ \t]*(#.*)?$/ { st = 1; sind = ind; n++; next }
     st != 2 { next }
-    ind == iind { print "%%"; print substr($0, iind + 3); next }
+    ind == iind { print "%%" (n - 1); print substr($0, iind + 3); next }
     ind >= iind + 2 { print substr($0, iind + 3); next }
     { print "?" $0 }' <<<"$1")
-  STEP=()
+  STEP=() STEP_LIST=()
   while IFS= read -r line; do
-    if [ "$line" = "%%" ]; then i=$((i + 1)); STEP[i]=""
+    if [[ "$line" =~ ^%%([0-9]+)$ ]]; then i=$((i + 1)); STEP[i]=""; STEP_LIST[i]=${BASH_REMATCH[1]}
     elif [ "$i" -ge 0 ]; then STEP[i]+="${line}"$'\n'; fi
   done <<<"$steps"
+}
+# strip_comments: stdin without its YAML comments. A comment starts at a `#` that begins the
+# line or follows a blank, outside single and double quotes (a backslash escapes the next
+# character, except in single quotes); it and the blanks before it are dropped, so a line that
+# was only a comment becomes empty. Per line, as for YAML and the shell alike.
+strip_comments() {
+  awk '{
+    q = ""; prev = " "; n = length($0)
+    for (i = 1; i <= n; i++) {
+      c = substr($0, i, 1)
+      if (q == "\047") { if (c == q) q = ""; prev = c; continue }
+      if (c == "\\") { i++; prev = "x"; continue }
+      if (q == "\"") { if (c == q) q = ""; prev = c; continue }
+      if (c == "#" && (prev == " " || prev == "\t")) break
+      if (c == "\"" || c == "\047") q = c
+      prev = c
+    }
+    out = substr($0, 1, i - 1); sub(/[ \t]+$/, "", out); print out
+  }'
 }
 # step_keys <step>: its keys, sorted, space-separated.
 step_keys() {
@@ -1571,7 +1603,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # (x) The publisher side of the GHCR publish lock, checked statically over EVERY workflow
-#     (comment lines ignored): each job with a step that publishes to GHCR runs
+#     (*.yml and *.yaml; comments ignored): each job with a step that publishes to GHCR runs
 #     `bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml` in a step of its own (name, env
 #     with the job token, run; no if: or continue-on-error:) before its first publishing step,
 #     and its token has actions: read. The cleanup's busy guard names every workflow that has
@@ -1587,61 +1619,174 @@ PUBLISH_RE+='|oras[[:space:]]+(push|copy|cp|tag|attach|manifest)|skopeo[[:space:
 PUBLISH_RE+='|cosign[[:space:]]+(sign|attest|copy|attach|upload)|push-to-registry:[[:space:]]*(true|\$\{\{)'
 PUBLISH_RE+='|regctl[[:space:]]+(image|manifest|tag|artifact|index)'
 WAIT_RUN='bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml'
-publishers=() publisher_files=()
-for wf in "$REPO_ROOT"/.github/workflows/*.yml; do
-  base=$(basename "$wf")
-  [ "$base" != ghcr-cleanup.yml ] || continue   # the cleanup itself (it checks, never waits)
-  body=$(grep -vE '^[[:space:]]*#' "$wf")
-  wf_perms=$(block '^permissions:' "$body")
-  # One "%%JOB <name>" line before each job's lines.
-  jobs_split=$(awk '
-    /^jobs:[[:space:]]*$/ { injobs = 1; next }
-    injobs && /^[^ ]/ { injobs = 0 }
-    !injobs { next }
-    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { n = $0; sub(/^  /, "", n); sub(/:.*/, "", n); print "%%JOB " n; next }
-    { print }' <<<"$body")
-  JN=(); JT=(); j=-1
-  while IFS= read -r line; do
-    case "$line" in
-      "%%JOB "*) j=$((j + 1)); JN[j]=${line#%%JOB }; JT[j]="" ;;
-      *) if [ "$j" -ge 0 ]; then JT[j]+="${line}"$'\n'; fi ;;
-    esac
-  done <<<"$jobs_split"
-  for j in "${!JN[@]}"; do
-    load_steps "${JT[j]}"
-    first_pub=-1 wait_i=-1
-    for i in "${!STEP[@]}"; do
-      if [ "$first_pub" -lt 0 ] && grep -qE -- "$PUBLISH_RE" <<<"${STEP[i]}"; then first_pub=$i; fi
-      if [ "$wait_i" -lt 0 ] && [ "$(step_run "${STEP[i]}")" = "$WAIT_RUN" ]; then wait_i=$i; fi
-    done
-    [ "$first_pub" -ge 0 ] || continue
-    job="${base}:${JN[j]}"
-    publishers+=("$job")
-    case " ${publisher_files[*]-} " in *" ${base} "*) ;; *) publisher_files+=("$base") ;; esac
-    if [ "$wait_i" -ge 0 ] && [ "$wait_i" -lt "$first_pub" ]; then
-      pass_case "(x) ${job}: waits for ghcr-cleanup.yml before its first publishing step"
-      check "(x) ${job}: the wait step has only name:, env: and run: (no if:, continue-on-error:)" \
-        "$(step_keys "${STEP[wait_i]}")" "env name run"
-      check "(x) ${job}: the wait step gets the job token as GH_TOKEN" \
-        "$(block '^env:' "${STEP[wait_i]}" | tail -n +2 | norm | grep -cxE 'GH_TOKEN: \$\{\{ (secrets\.GITHUB_TOKEN|github\.token) \}\}' || true)" 1
-    else
-      fail_case "(x) ${job}: waits for ghcr-cleanup.yml before its first publishing step (wait step: ${wait_i}, first publishing step: ${first_pub} of ${#STEP[@]})"
+# x_scan <workflows dir>: the publisher-side checks over the workflows (*.yml and *.yaml) in
+# <dir>, except ghcr-cleanup.yml (the cleanup itself checks, never waits). Sets X_PUBS (the
+# GHCR-publishing jobs, "<file>:<job>"), X_FILES (the files that have one), X_OK and X_BAD (the
+# checks that passed and failed, as labels). Comments are stripped first (strip_comments), and
+# each steps: list of a job is checked on its own. Fail-closed: a line under jobs: that is not
+# a job key it can read, a job whose text publishes while none of its steps that can be read
+# does (e.g. a flow-style steps: [...]), or a workflow that publishes outside any job it can
+# read, each fails a check.
+x_scan() {
+  local wf base body wf_perms jobs_split line j i l first_pub wait_i job perms bad_key sfx
+  local -a fp wt
+  X_PUBS=() X_FILES=() X_OK=() X_BAD=()
+  # x_check <label> <got> <want>
+  x_check() {
+    if [ "$2" = "$3" ]; then X_OK+=("$1"); else X_BAD+=("$1 (expected '$3', got '$2')"); fi
+  }
+  # x_pub <file> <job>: record a GHCR-publishing job.
+  x_pub() {
+    X_PUBS+=("$1:$2")
+    case " ${X_FILES[*]-} " in *" $1 "*) ;; *) X_FILES+=("$1") ;; esac
+  }
+  for wf in "$1"/*.yml "$1"/*.yaml; do
+    [ -f "$wf" ] || continue
+    base=$(basename "$wf")
+    [ "$base" != ghcr-cleanup.yml ] || continue
+    body=$(strip_comments < "$wf")
+    wf_perms=$(block '^permissions:' "$body")
+    # One "%%JOB <name>" line before each job's lines (a job key may be quoted); "%%BADKEY
+    # <line>" for a line at a job key's place that is none (a flow-style job, a key with a
+    # value, any line before the first job key).
+    jobs_split=$(awk '
+      /^jobs:[ \t]*$/ { injobs = 1; next }
+      injobs && /^[^ ]/ { injobs = 0 }
+      !injobs { next }
+      /^[ \t]*$/ { if (seen) print; next }
+      /^  [\047"]?[A-Za-z0-9_-]+[\047"]?[ \t]*:[ \t]*$/ {
+        n = $0; sub(/^  [\047"]?/, "", n); sub(/[\047"]?[ \t]*:.*$/, "", n)
+        print "%%JOB " n; seen = 1; next
+      }
+      !seen || /^  [^ ]/ { print "%%BADKEY " $0; next }
+      { print }' <<<"$body")
+    JN=(); JT=(); j=-1 bad_key=""
+    while IFS= read -r line; do
+      case "$line" in
+        "%%JOB "*) j=$((j + 1)); JN[j]=${line#%%JOB }; JT[j]="" ;;
+        "%%BADKEY "*) [ -n "$bad_key" ] || bad_key=${line#%%BADKEY } ;;
+        *) if [ "$j" -ge 0 ]; then JT[j]+="${line}"$'\n'; fi ;;
+      esac
+    done <<<"$jobs_split"
+    if [ -n "$bad_key" ]; then
+      X_BAD+=("(x) ${base}: a line under jobs: cannot be read as a job key, and could hide a publishing job: '${bad_key}'")
     fi
-    # The job's permissions: its own block, else the workflow's (GitHub uses one or the other).
-    perms=$(block '^    permissions:' "${JT[j]}")
-    [ -n "$perms" ] || perms=$wf_perms
-    if grep -qE '^ +actions: (read|write)([[:space:]]+#.*)?[[:space:]]*$|permissions: (read-all|write-all)([[:space:]]+#.*)?[[:space:]]*$' <<<"$perms"; then
-      pass_case "(x) ${job}: its token has actions: read (to see cleanup runs)"
-    else fail_case "(x) ${job}: its token has actions: read (to see cleanup runs) (permissions: $(norm <<<"$perms" | tr '\n' '|'))"; fi
+    for j in "${!JN[@]}"; do
+      job="${base}:${JN[j]}"
+      load_steps "${JT[j]}"
+      # Per steps: list, its first publishing step and its first wait step.
+      fp=() wt=()
+      for i in "${!STEP[@]}"; do
+        l=${STEP_LIST[i]}
+        if [ -z "${fp[l]:-}" ] && grep -qE -- "$PUBLISH_RE" <<<"${STEP[i]}"; then fp[l]=$i; fi
+        if [ -z "${wt[l]:-}" ] && [ "$(step_run "${STEP[i]}")" = "$WAIT_RUN" ]; then wt[l]=$i; fi
+      done
+      if [ "${#fp[@]}" -eq 0 ]; then
+        if grep -qE -- "$PUBLISH_RE" <<<"${JT[j]}"; then
+          x_pub "$base" "${JN[j]}"
+          X_BAD+=("(x) ${job}: publishes to GHCR, but its steps cannot be read (e.g. a flow-style steps: list)")
+        fi
+        continue
+      fi
+      x_pub "$base" "${JN[j]}"
+      for l in "${!fp[@]}"; do
+        first_pub=${fp[l]} wait_i=${wt[l]:--1} sfx=""
+        if [ "$l" -gt 0 ]; then sfx=" (steps: list $((l + 1)))"; fi
+        if [ "$wait_i" -ge 0 ] && [ "$wait_i" -lt "$first_pub" ]; then
+          X_OK+=("(x) ${job}: waits for ghcr-cleanup.yml before its first publishing step${sfx}")
+          x_check "(x) ${job}: the wait step has only name:, env: and run: (no if:, continue-on-error:)${sfx}" \
+            "$(step_keys "${STEP[wait_i]}")" "env name run"
+          x_check "(x) ${job}: the wait step gets the job token as GH_TOKEN${sfx}" \
+            "$(block '^env:' "${STEP[wait_i]}" | tail -n +2 | norm | grep -cxE 'GH_TOKEN: \$\{\{ (secrets\.GITHUB_TOKEN|github\.token) \}\}' || true)" 1
+        else
+          X_BAD+=("(x) ${job}: waits for ghcr-cleanup.yml before its first publishing step${sfx} (wait step: ${wait_i}, first publishing step: ${first_pub} of ${#STEP[@]})")
+        fi
+      done
+      # The job's permissions: its own block, else the workflow's (GitHub uses one or the other).
+      perms=$(block '^    permissions:' "${JT[j]}")
+      [ -n "$perms" ] || perms=$wf_perms
+      if grep -qE '^ +actions: (read|write)([[:space:]]+#.*)?[[:space:]]*$|permissions: (read-all|write-all)([[:space:]]+#.*)?[[:space:]]*$' <<<"$perms"; then
+        X_OK+=("(x) ${job}: its token has actions: read (to see cleanup runs)")
+      else X_BAD+=("(x) ${job}: its token has actions: read (to see cleanup runs) (permissions: $(norm <<<"$perms" | tr '\n' '|'))"); fi
+    done
+    case " ${X_FILES[*]-} " in *" ${base} "*) ;; *)
+      if grep -qE -- "$PUBLISH_RE" <<<"$body"; then
+        X_BAD+=("(x) ${base}: publishes to GHCR, but in no job that can be read")
+      fi ;;
+    esac
   done
-done
+}
+x_scan "$REPO_ROOT/.github/workflows"
+for m in ${X_OK[@]+"${X_OK[@]}"}; do pass_case "$m"; done
+for m in ${X_BAD[@]+"${X_BAD[@]}"}; do fail_case "$m"; done
 check "(x) the GHCR publishing jobs found (the detection is not vacuous)" \
-  "$(printf '%s\n' "${publishers[@]-}" | sort | paste -sd' ' -)" \
+  "$(printf '%s\n' ${X_PUBS[@]+"${X_PUBS[@]}"} | sort | paste -sd' ' -)" \
   "build.yml:bake build.yml:bake-jamovi build.yml:build build.yml:publish-aliases"
 BUSY_LIST=$(grep -vE '^[[:space:]]*#' "$REPO_ROOT/.github/workflows/ghcr-cleanup.yml" \
   | sed -nE 's/^[[:space:]]+GHCR_CLEANUP_BUSY_WORKFLOWS:[[:space:]]*//p' | tr ',' ' ' | tr -s ' ' '\n' | sed '/^$/d' | sort | paste -sd' ' -)
 check "(x) the cleanup's busy guard names every workflow with a GHCR publishing job" \
-  "$BUSY_LIST" "$(printf '%s\n' "${publisher_files[@]-}" | sort | paste -sd' ' -)"
+  "$BUSY_LIST" "$(printf '%s\n' ${X_FILES[@]+"${X_FILES[@]}"} | sort | paste -sd' ' -)"
+
+# (x2) The detection fails closed on valid YAML it used to read past: a publishing job without
+#      the wait step, hidden behind a job key with an inline comment, a `steps:` line with a
+#      trailing comment, a second steps: list (YAML takes the last of a duplicated key), a
+#      *.yaml workflow, or a job written as a flow mapping, must fail a check. Each control
+#      (the same workflow with the wait step in the hidden job) must pass every check.
+XFX="$SANDBOX/wf"
+# xfx <case> <hidden job waits: 0|1>: write $XFX/<case>/ with one workflow whose job `build`
+# waits and publishes, plus the case's hidden publishing job (or steps list).
+xfx() {
+  local d="$XFX/$1" f=x.yml wait="" hidden
+  rm -rf "$d"; mkdir -p "$d"
+  if [ "$2" = 1 ]; then
+    wait=$'      - name: Wait for GHCR cleanup runs to finish\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml\n'
+  fi
+  case "$1" in
+    key-comment)   hidden=$'  promote:  # retag latest\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n' ;;
+    steps-comment) hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps: # retag latest\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n' ;;
+    second-list)   hidden=$'    steps:\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n' ;;
+    yaml-ext)      f=x.yaml
+                   hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n' ;;
+    flow-job)      hidden=$'  promote: {runs-on: ubuntu-latest, steps: [{run: crane tag ghcr.io/o/a:1 latest}]}\n' ;;
+    flow-steps)    hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps: [{run: crane tag ghcr.io/o/a:1 latest}]\n' ;;
+    quoted-jobs)   hidden="" ;;
+  esac
+  # shellcheck disable=SC2016  # ${{ github.token }} is workflow text, written literally
+  {
+    printf 'name: fixture\non: push\npermissions:\n  contents: read\n  actions: read\n  packages: write\njobs:\n'
+    printf '  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n'
+    printf '      - name: Wait for GHCR cleanup runs to finish\n        env:\n          GH_TOKEN: ${{ github.token }}\n'
+    printf '        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml\n'
+    printf '      - run: docker push ghcr.io/o/a:1\n'
+    printf '%s' "$hidden"
+  } > "$d/$f"
+  if [ "$1" = quoted-jobs ]; then sed -i.bak 's/^jobs:/"jobs":/' "$d/$f" && rm -f "$d/$f.bak"; fi
+}
+echo ""
+echo "=== (x2) the publisher detection fails closed ==="
+for c in key-comment steps-comment second-list yaml-ext flow-job flow-steps quoted-jobs; do
+  xfx "$c" 0
+  x_scan "$XFX/$c"
+  case "$c" in
+    second-list) want='^\(x\) x\.yml:build: waits for ghcr-cleanup\.yml before its first publishing step \(steps: list 2\) \(' ;;
+    yaml-ext)    want='^\(x\) x\.yaml:promote: waits for ghcr-cleanup\.yml before its first publishing step \(' ;;
+    flow-job)    want='^\(x\) x\.yml: a line under jobs: cannot be read as a job key' ;;
+    flow-steps)  want='^\(x\) x\.yml:promote: publishes to GHCR, but its steps cannot be read' ;;
+    quoted-jobs) want='^\(x\) x\.yml: publishes to GHCR, but in no job that can be read' ;;
+    *)           want='^\(x\) x\.yml:promote: waits for ghcr-cleanup\.yml before its first publishing step \(' ;;
+  esac
+  check_grep_in "(x2) ${c}: the hidden publishing job without the wait step fails a check" "$want" \
+    "$(printf '%s\n' ${X_BAD[@]+"${X_BAD[@]}"})"
+  case "$c" in flow-*|quoted-*) continue ;; esac
+  xfx "$c" 1
+  x_scan "$XFX/$c"
+  check "(x2) ${c}: control, the same with the wait step, passes every check" \
+    "$(printf '%s\n' ${X_BAD[@]+"${X_BAD[@]}"})|$(printf '%s\n' ${X_OK[@]+"${X_OK[@]}"} | grep -c 'before its first publishing step' || true)" \
+    "|2"
+done
+# (w) reads its workflow without strip_comments, so load_steps itself takes a commented steps:.
+load_steps $'  j:\n    steps: # c\n      - run: a\n      - run: b\n'
+check "(x2) load_steps reads a list whose steps: line has a trailing comment" "${#STEP[@]} ${STEP_LIST[*]-}" "2 0 0"
 check "(x) ghcr-purge.sh asks scripts/ghcr-publish-lock.sh (check) for its busy guard" \
   "$(grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -cE 'ghcr-publish-lock\.sh' || true)" 1
 check "(x) ghcr-purge.sh has no run-status list of its own (one list, in the lock script)" \
