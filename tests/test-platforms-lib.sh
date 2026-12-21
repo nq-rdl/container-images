@@ -18,6 +18,10 @@
 # TDD: written before scripts/lib/platforms.{sh,jq} existed, so the first run failed (missing
 # library), and the static check failed on the three hand-written `os/architecture` filters the
 # library replaces (the guard, validate-base-pins.yml and base-drift.yml).
+# The tooling-failure cases (status 2 for a missing jq, a jq that exits non-zero or a platforms.jq
+# that does not compile, kept apart from the status-1 data verdicts) were added before that split
+# and failed against the first version of the library, which reported every failure as status 1
+# and a broken jq as "is not a non-empty image index" (base-drift then skipped the image, green).
 # Mutation evidence (temporary copies of platforms.jq, not committed): dropping the variant from
 # index_platforms, dropping the attestation filter, mapping only arm variant "7" (not "") to v7,
 # or keeping arm64's v8 variant in canonical each turn this suite red.
@@ -94,8 +98,9 @@ ATTEST_ONLY='{"manifests":[{'"$ATT"','"$UNKNOWN"'},{'"$UNKNOWN"'},{"digest":"'"$
 
 # ---------------------------------------------------------------------------
 # run_index <json>: index_platforms on <json>; sets OUT (stdout), ERR (stderr), RC.
-ERRF=$(mktemp)
-trap 'rm -f "$ERRF"' EXIT
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+ERRF="$TMPD/stderr"
 run_index() {
   local rc=0
   OUT=$(index_platforms <<<"$1" 2>"$ERRF") || rc=$?
@@ -116,12 +121,23 @@ ok_is() {
     fail_case "$1: rc=$RC stdout=[$OUT] stderr=[$ERR], want rc=0 stdout=[$2] stderr=[]"
   fi
 }
-# err_has <label> <substring>: last call failed, printed nothing on stdout, stderr contains <substring>.
+# err_has <label> <substring>: last call failed on the data (status 1), printed nothing on stdout,
+# stderr contains <substring>.
 err_has() {
-  if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && grep -qF -- "$2" <<<"$ERR"; then
+  if [ "$RC" -eq 1 ] && [ -z "$OUT" ] && grep -qF -- "$2" <<<"$ERR"; then
     pass_case "$1"
   else
-    fail_case "$1: rc=$RC stdout=[$OUT] stderr=[$ERR], want rc!=0, no stdout, stderr containing [$2]"
+    fail_case "$1: rc=$RC stdout=[$OUT] stderr=[$ERR], want rc=1, no stdout, stderr containing [$2]"
+  fi
+}
+# tool_err_has <label> <substring>: the check itself could not run (status 2: jq missing or
+# failing), nothing on stdout, stderr contains <substring>. Callers that skip on a data verdict
+# (base-drift) must not skip on this.
+tool_err_has() {
+  if [ "$RC" -eq 2 ] && [ -z "$OUT" ] && grep -qF -- "$2" <<<"$ERR"; then
+    pass_case "$1"
+  else
+    fail_case "$1: rc=$RC stdout=[$OUT] stderr=[$ERR], want rc=2, no stdout, stderr containing [$2]"
   fi
 }
 
@@ -162,9 +178,39 @@ run_index '[1,2]'
 err_has "JSON array -> error" "is not a non-empty image index"
 run_index "$GHCR_INDEX $GHCR_INDEX"
 err_has "two JSON documents -> error" "is not a non-empty image index"
+
+echo ""
+echo "=== tooling failures: status 2, never a data verdict (base-drift must fail, not skip) ==="
 rc=0; OUT=$(PATH="/nonexistent" index_platforms <<<"$GHCR_INDEX" 2>"$ERRF") || rc=$?
 ERR=$(cat "$ERRF"); RC=$rc
-err_has "jq not on PATH -> error, not a pass" "jq is not on PATH"
+tool_err_has "index_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
+rc=0; OUT=$(PATH="/nonexistent" missing_platforms linux/amd64 linux/amd64 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "missing_platforms, jq not on PATH -> status 2" "cannot be checked: jq is not on PATH"
+# A jq that exits non-zero (too old, crashing, broken install): its own error text is relayed.
+FAKEJQ="$TMPD/fake"
+mkdir -p "$FAKEJQ/bin" "$FAKEJQ/lib"
+printf '#!/bin/sh\necho "jq: error: simulated failure" >&2\nexit 5\n' > "$FAKEJQ/bin/jq"
+chmod +x "$FAKEJQ/bin/jq"
+rc=0; OUT=$(PATH="$FAKEJQ/bin:$PATH" index_platforms <<<"$GHCR_INDEX" 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "index_platforms, jq exits non-zero -> status 2 with jq's error" "cannot be checked: jq failed: jq: error: simulated failure"
+rc=0; OUT=$(PATH="$FAKEJQ/bin:$PATH" missing_platforms linux/amd64 linux/amd64 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "missing_platforms, jq exits non-zero -> status 2 with jq's error" "cannot be checked: jq failed: jq: error: simulated failure"
+# A platforms.jq that does not compile (a bad edit): a copy of the library with a syntax error.
+cp "$REPO_ROOT/scripts/lib/platforms.sh" "$REPO_ROOT/scripts/lib/platforms.jq" "$FAKEJQ/lib/"
+printf 'def broken: (;\n' >> "$FAKEJQ/lib/platforms.jq"
+rc=0; OUT=$(
+  # shellcheck source=scripts/lib/platforms.sh disable=SC1091
+  source "$FAKEJQ/lib/platforms.sh"; index_platforms <<<"$GHCR_INDEX" 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "index_platforms, platforms.jq does not compile -> status 2" "cannot be checked: jq failed: "
+rc=0; OUT=$(
+  # shellcheck source=scripts/lib/platforms.sh disable=SC1091
+  source "$FAKEJQ/lib/platforms.sh"; missing_platforms linux/amd64 linux/amd64 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+tool_err_has "missing_platforms, platforms.jq does not compile -> status 2" "cannot be checked: jq failed: "
 
 echo ""
 echo "=== missing_platforms: canonical comparison ==="

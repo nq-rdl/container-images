@@ -35,6 +35,8 @@
 # and (r6) linux/arm against arm/v6 FAILED against the old `os/arch` + `grep -qw` check and pass
 # now. (r2) arm64 against arm64/v8 and (r7) arm/v6 against arm/v7 passed before too; they guard
 # against an exact-match regression.
+# (s) a jq that is on PATH but fails at run time is reported as a jq failure; it FAILED while the
+# library turned any jq failure into "is not a non-empty image index".
 #
 # The guard sources scripts/lib/platforms.sh relative to its own path, so a mutant copy goes in a
 # temp tree next to a scripts/lib symlink: <tmp>/tests/guard.sh + <tmp>/scripts/lib -> scripts/lib.
@@ -473,6 +475,19 @@ make_yaml child linux/arm/v6
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7
 run_guard
 expect "(r7) want arm/v6, index arm/v7: FAIL" 1 "^FAIL: .*missing linux/arm/v6 "
+
+echo ""
+echo "=== (s) jq on PATH but failing at run time -> FAIL with jq's error, not a data verdict ==="
+reset_case
+make_cf child "$R:1.0@$DG"; make_yaml child linux/amd64
+ok_parent "$R:1.0" "$R@$DG" linux/amd64
+mkdir -p "$SANDBOX/badjqbin"
+printf '#!/bin/sh\necho "jq: error: simulated failure" >&2\nexit 5\n' > "$SANDBOX/badjqbin/jq"
+chmod +x "$SANDBOX/badjqbin/jq"
+RUN_PATH="$STUBBIN:$SANDBOX/badjqbin:$TOOLBIN" run_guard strict
+expect "(s) failing jq: FAIL, exit 1, jq's error reported" 1 \
+  "^FAIL: images/child/Containerfile: $R@$DG cannot be checked: jq failed: jq: error: simulated failure"
+refute "(s) failing jq: not blamed on the index" 'is not a non-empty image index'
 
 # ---------------------------------------------------------------------------
 echo ""

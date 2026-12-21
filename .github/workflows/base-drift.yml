@@ -76,10 +76,17 @@ jobs:
             # A crane failure fails the job (set -e); a digest that is not a usable index, or that
             # misses a wanted platform, is reported and the image skipped (no bump PR).
             mf=$(crane manifest "${reftag%:*}@${new}")
-            # On failure index_platforms prints only the reason, so $have holds it.
-            if ! have=$(index_platforms <<<"$mf" 2>&1); then
+            # On failure index_platforms prints only the reason, so $have holds it. Status 1 is a
+            # verdict on the digest (skip the image); status 2 means the check could not run (jq
+            # missing or failing), which fails the job like a crane failure instead of skipping.
+            idx_rc=0
+            have=$(index_platforms <<<"$mf" 2>&1) || idx_rc=$?
+            if [ "$idx_rc" -eq 1 ]; then
               echo "::error::${reftag}@${new} ${have}; skipping ${IMAGE}"
               exit 0
+            elif [ "$idx_rc" -ne 0 ]; then
+              echo "::error::${reftag}@${new} ${have}"
+              exit 1
             fi
             if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
               echo "::error::${yaml}: ${missing}"

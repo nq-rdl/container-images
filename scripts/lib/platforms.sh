@@ -8,51 +8,66 @@
 # Source it from bash (`source scripts/lib/platforms.sh`). It sets no shell options and defines
 # only the functions below. Needs jq >= 1.6 on PATH.
 #
+# Exit status of both functions:
+#   0  success (result on stdout, nothing on stderr)
+#   1  the input is bad: a verdict on the data (reason on stderr, nothing on stdout)
+#   2  the check could not run: jq is missing or failed (jq too old, a crash, a platforms.jq that
+#      does not compile). The reason ("cannot be checked: ...", with jq's own error text) is on
+#      stderr. Callers that act on a data verdict (base-drift skips the image) must fail on 2.
+# On failure the reason is worded to follow the image reference, so
+# `x=$(index_platforms <<<"$mf" 2>&1)` gives the platforms or the reason.
+#
 #   index_platforms
 #       Reads one manifest (crane manifest output) on stdin. On success prints the runnable
 #       platforms of the image index on one line: space-separated, sorted, unique, each
 #       os/arch[/variant] exactly as the index spells it. Attestation entries (unknown/unknown,
 #       or annotated vnd.docker.reference.type=attestation-manifest) are left out.
-#       Fails (status 1) on a non-index, an empty index, an index with no runnable entry, or
-#       without jq. Then it prints nothing on stdout and only the reason on stderr, worded to
-#       follow the image reference ("is not a non-empty image index", "lists no runnable
-#       platforms (...)"), so `x=$(index_platforms <<<"$mf" 2>&1)` gives the platforms or the
-#       reason.
+#       Status 1 on a non-JSON input, a non-index, an empty index or an index with no runnable
+#       entry ("is not a non-empty image index", "lists no runnable platforms (...)").
 #
 #   missing_platforms "<have>" <want>...
 #       <have> is index_platforms output. Prints, one per line and once, each wanted platform
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
 #       Platforms compare in canonical form: arm64 = arm64/v8, arm = arm/v7, amd64 = amd64/v1,
 #       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
-#       Fails (status 1, reason on stderr, nothing on stdout) on a platform that is not
-#       os/arch[/variant], or without jq.
+#       Status 1 on a platform that is not os/arch[/variant].
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-# _platforms_jq <reason if jq itself fails> <jq args>...: runs a platforms.jq program that prints
-# "ok" and then its result lines, or a single "error <reason>" line, and relays that as described
-# above.
+# _platforms_jq <jq args>...: runs a platforms.jq program that catches every data error itself and
+# prints "ok" and then its result lines, or a single "error <reason>" line; relays that as
+# described above. Any other outcome (jq missing, jq exiting non-zero, other output) is status 2.
 _platforms_jq() {
-  local fallback=$1 out
-  shift
+  local out errf jqerr rc=0
   if ! command -v jq >/dev/null 2>&1; then
-    printf '%s\n' "cannot be checked: jq is not on PATH" >&2; return 1
+    printf '%s\n' "cannot be checked: jq is not on PATH" >&2; return 2
   fi
-  out=$(jq -r -L "$_PLATFORMS_LIB_DIR" "$@" 2>/dev/null) || out="error $fallback"
+  errf=$(mktemp) || { printf '%s\n' "cannot be checked: mktemp failed" >&2; return 2; }
+  out=$(jq -r -L "$_PLATFORMS_LIB_DIR" "$@" 2>"$errf") || rc=$?
+  jqerr=$(cat "$errf"); rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then
+    jqerr=${jqerr//$'\n'/; }
+    printf '%s\n' "cannot be checked: jq failed: ${jqerr:-exit status $rc}" >&2; return 2
+  fi
   case "$out" in
     ok) return 0 ;;
     ok$'\n'*) printf '%s\n' "${out#ok$'\n'}" ;;
     "error "*) printf '%s\n' "${out#error }" >&2; return 1 ;;
-    *) printf '%s\n' "$fallback" >&2; return 1 ;;
+    *) printf '%s\n' "cannot be checked: unexpected jq output" >&2; return 2 ;;
   esac
 }
 
 index_platforms() {
-  _platforms_jq "is not a non-empty image index (not a JSON document)" --slurp '
+  # The input is read as text and parsed inside the program, so a non-JSON input is a data error
+  # (status 1) and a jq exit status other than 0 can only mean jq itself failed (status 2).
+  # [fromjson?] rather than a nested try/catch: jq 1.6's inner try also catches errors raised
+  # further down the pipeline, which would hide the index_platforms reasons.
+  _platforms_jq --raw-input --slurp '
     include "platforms";
     try (
-      if length == 1 then .[0]
-      else error("is not a non-empty image index (expected one JSON document, got \(length))") end
+      [fromjson?]
+      | if length == 1 then .[0]
+        else error("is not a non-empty image index (not a single JSON document)") end
       | index_platforms | join(" ") | ("ok", .)
     ) catch ("error " + tostring)'
 }
@@ -61,7 +76,7 @@ missing_platforms() {
   local have=$1
   shift
   # shellcheck disable=SC2016  # $have and $ARGS are jq variables, not shell ones
-  _platforms_jq "could not compare platforms (jq failed)" --null-input --arg have "$have" '
+  _platforms_jq --null-input --arg have "$have" '
     include "platforms";
     try (
       [$have | split(" ")[] | select(. != "") | canonical_platform] as $h
