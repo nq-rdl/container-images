@@ -1203,10 +1203,10 @@ yaml_case "(s11) one leading --- is fine" s-docstart 1.0 0 "PASS: images/s-docst
 yaml_case "(s14) two --- lines before the first key" s-twodocs 1.0 1 \
   "images/s-twodocs/image.yaml has unsupported YAML: line 2" "is a YAML document marker" < "$IN"
 # Under base:, a quoted or tagged "version" key after the plain one is base.version "2.0" to PyYAML.
-{ printf '%s\n' 'name: s-dqver'; good_tail | sed 4q; printf '%s\n' '  "version": "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
+{ printf '%s\n' 'name: s-dqver'; good_tail | sed -n 1,4p; printf '%s\n' '  "version": "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
 yaml_case "(s12) a double-quoted version key under base:" s-dqver 1.0 1 \
   "images/s-dqver/image.yaml has an unsupported base layout: line 6" 'is not a "key: value" or "key:" line' < "$IN"
-{ printf '%s\n' 'name: s-tagver'; good_tail | sed 4q; printf '%s\n' '  !!str version: "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
+{ printf '%s\n' 'name: s-tagver'; good_tail | sed -n 1,4p; printf '%s\n' '  !!str version: "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
 yaml_case "(s13) a tagged version key under base:" s-tagver 1.0 1 \
   "images/s-tagver/image.yaml has an unsupported base layout: line 6" 'is not a "key: value" or "key:" line' < "$IN"
 
