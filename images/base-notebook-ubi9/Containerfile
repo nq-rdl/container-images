@@ -67,6 +67,8 @@ COPY jupyter_server_config.py docker_healthcheck.py /etc/jupyter/
 USER root
 RUN fix-permissions /etc/jupyter/
 
+# Shell form is deliberate: `|| exit 1` maps any failure to Docker's "unhealthy" code.
+# hadolint ignore=DL3025
 HEALTHCHECK --interval=3s --timeout=1s --start-period=3s --retries=3 \
     CMD /etc/jupyter/docker_healthcheck.py || exit 1
 
