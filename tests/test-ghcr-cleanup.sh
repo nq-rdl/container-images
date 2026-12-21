@@ -41,14 +41,18 @@
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
-# concurrency group, SHA-pinned actions, the local crane action, this test as pre-flight, inputs
-# passed via env only, and the plan artifact (if: always(), the same path as PLAN). The cleanup
-# step's APPLY gate, busy-guard variable, min-age default and argument lines are exact-line
-# pins. Written red (workflow missing). Mutation evidence (temp copies): each of 22 workflow
-# mutations fails a check, e.g. `&&` -> `||` or `== true` -> `!= true` in APPLY, a dropped or
-# emptied GHCR_CLEANUP_BUSY_WORKFLOWS, min-age default '1', no if: always(), APPLY=true or
-# `unset GHCR_CLEANUP_BUSY_WORKFLOWS` in the script, an extra flag, NOW_EPOCH in env. The first
-# version of (w) grepped substrings and let 14 of the 22 pass.
+# concurrency group, SHA-pinned actions, the local crane action, this test as a pre-flight that
+# a failing run cannot be waved past, inputs passed via env only, and the plan artifact
+# (if: always(), the same path as PLAN). The cleanup step's APPLY gate, busy-guard variable,
+# min-age default and argument lines are exact-line pins. Written red (workflow missing).
+# Mutation evidence (temp copies): each of 22 workflow mutations fails a check, e.g. `&&` ->
+# `||` or `== true` -> `!= true` in APPLY, a dropped or emptied GHCR_CLEANUP_BUSY_WORKFLOWS,
+# min-age default '1', no if: always(), APPLY=true or `unset GHCR_CLEANUP_BUSY_WORKFLOWS` in the
+# script, an extra flag, NOW_EPOCH in env. The first version of (w) grepped substrings and let
+# 14 of the 22 pass. The pre-flight checks split the job's steps (any key order or run: style);
+# they came after a review found that `continue-on-error: true`, `|| true` or an `if:` on the
+# pre-flight step passed every check. 15 such mutations now fail one, and 5 layout-only
+# rewrites (key order, block or quoted run:, a trailing comment, a compact list) still pass.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -763,11 +767,66 @@ else
     | grep -vE "uses:[[:space:]]*(\./[^[:space:]]+|[^@[:space:]]+@[0-9a-f]{40}[[:space:]]+# v[0-9][^[:space:]]*)[[:space:]]*$" || true)
   check "(w) every uses: is local or pinned to a 40-hex SHA with a # vX comment" "$bad_uses" ""
   w_has "crane from ./.github/actions/setup-crane" 'uses:[[:space:]]*\./\.github/actions/setup-crane[[:space:]]*$'
-  test_line=$({ grep -nE 'bash tests/test-ghcr-cleanup\.sh' <<<"$WF_BODY" || true; } | head -n 1 | cut -d: -f1)
-  run_line=$({ grep -nE 'scripts/ghcr-purge\.sh' <<<"$WF_BODY" || true; } | head -n 1 | cut -d: -f1)
-  if [ -n "$test_line" ] && [ -n "$run_line" ] && [ "$test_line" -lt "$run_line" ]; then
-    pass_case "(w) hermetic test runs before scripts/ghcr-purge.sh"
-  else fail_case "(w) hermetic test runs before scripts/ghcr-purge.sh (test line '${test_line}', script line '${run_line}')"; fi
+  # The pre-flight gates the cleanup only if a failing test stops the job before the cleanup
+  # step: so the pre-flight step has nothing but name: and run: (no continue-on-error:, if:,
+  # shell: ...), its run: is exactly the test command (no `|| true`, `|| :`, second line ...),
+  # and the cleanup step has no if: (`if: always()` would run it after a failed pre-flight).
+  # The steps are split with awk, whatever the key order or run: style (inline, quoted or a
+  # block scalar). Fail-closed: a line the splitter cannot read becomes the key `?`, which no
+  # check accepts, so an unusual layout can fail these checks but never pass them.
+  STEPS=$(awk '
+    { match($0, /^ */); ind = RLENGTH }
+    /^ *$/ { next }
+    st == 2 && (ind < iind || (ind == iind && $0 !~ /^ *- /)) { st = 3 }
+    st == 1 { if ($0 ~ /^ *- / && ind >= sind) { st = 2; iind = ind } else st = 3 }
+    st == 0 && /^ +steps:[ ]*$/ { st = 1; sind = ind; next }
+    st != 2 { next }
+    ind == iind { print "%%"; print substr($0, iind + 3); next }
+    ind >= iind + 2 { print substr($0, iind + 3); next }
+    { print "?" $0 }' <<<"$WF_BODY")
+  # step_keys <step>: its keys, sorted, space-separated.
+  step_keys() {
+    awk '/^[^ \t]/ {
+      if (match($0, /^[\047"]?[A-Za-z0-9_-]+[\047"]?[ \t]*:([ \t]|$)/)) {
+        k = substr($0, 1, RLENGTH); gsub(/[\047" \t:]/, "", k); print k
+      } else print "?" }' <<<"$1" | sort | paste -sd' ' -
+  }
+  # step_run <step>: its run: script, one command line per line, without indentation.
+  step_run() {
+    awk '
+      /^[^ \t]/ { inrun = 0 }
+      inrun { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 != "") print; next }
+      /^run[ \t]*:/ {
+        v = $0; sub(/^run[ \t]*:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); inrun = 1
+        if (v ~ /^[|>][-+0-9]*$/) next
+        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+        else sub(/[ \t]+#.*$/, "", v)
+        print v
+      }' <<<"$1"
+  }
+  STEP=(); i=-1
+  while IFS= read -r line; do
+    if [ "$line" = "%%" ]; then i=$((i + 1)); STEP[i]=""
+    elif [ "$i" -ge 0 ]; then STEP[i]+="${line}"$'\n'; fi
+  done <<<"$STEPS"
+  pre=() purge=()
+  for i in "${!STEP[@]}"; do
+    if grep -q 'tests/test-ghcr-cleanup\.sh' <<<"${STEP[i]}"; then pre+=("$i"); fi
+    if grep -q 'scripts/ghcr-purge\.sh' <<<"${STEP[i]}"; then purge+=("$i"); fi
+  done
+  if [ "${#pre[@]}" -eq 1 ] && [ "${#purge[@]}" -eq 1 ] && [ "${pre[0]}" -lt "${purge[0]}" ]; then
+    pass_case "(w) one pre-flight step runs the hermetic test, before the one cleanup step"
+    check "(w) the pre-flight step has only name: and run: (no continue-on-error:, if:, shell: ...)" \
+      "$(step_keys "${STEP[${pre[0]}]}")" "name run"
+    check "(w) the pre-flight run: is exactly the test command (no || true, || :, extra line ...)" \
+      "$(step_run "${STEP[${pre[0]}]}")" "bash tests/test-ghcr-cleanup.sh"
+    check "(w) the cleanup step has no if: (a failed pre-flight must skip it) and no continue-on-error:" \
+      "$(tr ' ' '\n' <<<"$(step_keys "${STEP[${purge[0]}]}")" | grep -xE 'if|continue-on-error' || true)" ""
+  else
+    fail_case "(w) one pre-flight step runs the hermetic test, before the one cleanup step (pre-flight: ${pre[*]:-none}, cleanup: ${purge[*]:-none} of ${#STEP[@]} steps)"
+  fi
+  check "(w) no defaults: (a default shell would apply to the pre-flight too)" \
+    "$(grep -E '^[[:space:]]*defaults[[:space:]]*:' <<<"$WF_BODY" || true)" ""
   # The cleanup step's safety values are pinned as exact lines (whitespace-normalised): a
   # substring check let `&&` -> `||`, `== true` -> `!= true`, a dropped busy-guard variable and a
   # lowered min-age default all pass.
