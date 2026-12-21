@@ -77,20 +77,24 @@
 # repeated-key, second-base: or dedent check fails (o9), (o10), (o11); skipping lines that are
 # not key lines fails (o1), (o2), (o12); dropping the bad base: line rule fails (o3), (o8).
 # Treating a comment line as a continuation now also fails (a), (o13).
-# The reader was reworked to check the whole file; the mutations above were re-run against it,
-# and each new rule was mutated too (53 mutants, every one fails the suite): the BOM strip (u7),
-# CRLF strip (r8), CR rule (r1)-(r3), (r7), line-break rule (r4)-(r6), C0, C1, U+FFFE and UTF-8
-# rules (u2)-(u5), NUL check (u1); the bare-base: rule dropped (g1), (o3), (o8), (s7), (s8), or
-# narrowed to unquoted `base` (s7), or to no space before the colon (s8); a comment not ending
-# a plain value (v4); the tab rule (o4)-(o7); document markers read as lines (s9)-(s11), ---
-# allowed later (s9), ... skipped (s10); a key regex accepting any text before ": " (s2)-(s5),
-# (s12), (s13); quote scanning without \ escapes, without '' or with \ in single quotes (p10);
-# an open quote accepted (p1)-(p5); text after a quote (s2), (s3); flow collections (p6), (p7),
-# (p9); block scalars (p8); anchors, aliases and tags (s4)-(s6); indicators (s1); ": " in a plain
-# value (v2); the top-level rule (v3); no indentless sequences, no continuation lines, an
-# indentless sequence that never ends, or no mapping inside an item (v9); any deeper line taken
-# as a continuation (v5); the deeper, line-up and item/key rules (v1), (v4)-(v8); the
-# base.version quoting rule (t1); and a "- " line accepted as a base key (o16).
+# The reader was reworked to check the whole file; the mutations above were re-run against it, and
+# each new rule was mutated too, in a hand-written list of 53 mutants that each fail the suite:
+# the BOM strip (u7), CRLF strip (r8), CR rule (r1)-(r3), (r7), line-break rule (r4)-(r6), C0, C1,
+# U+FFFE and UTF-8 rules (u2)-(u5), NUL check (u1); the bare-base: rule dropped (g1), (o3), (o8),
+# (s7), (s8), or narrowed to unquoted `base` (s7), or to no space before the colon (s8); a comment
+# not ending a plain value (v4); the tab rule (o4)-(o7); document markers read as lines
+# (s9)-(s11), --- allowed later (s9), ... skipped (s10); a key regex accepting any text before ": "
+# (s2)-(s5), (s12), (s13); quote scanning without \ escapes, without '' or with \ in single quotes
+# (p10); an open quote accepted (p1)-(p5); text after a quote (s2), (s3); flow collections (p6),
+# (p7), (p9); block scalars (p8); anchors, aliases and tags (s4)-(s6); indicators (s1); ": " in a
+# plain value (v2); the top-level rule (v3); no indentless sequences, no continuation lines, an
+# indentless sequence that never ends, or no mapping inside an item (v9); any deeper line taken as
+# a continuation (v5); the deeper, line-up and item/key rules (v1), (v4)-(v8); the base.version
+# quoting rule (t1); and a "- " line accepted as a base key (o16).
+# That list was not every mutant: review's mutants of four rules still passed the suite, each
+# making the check pass a file PyYAML rejects or reads differently. Each now fails a case: a
+# second leading --- (s14), a final ':' in a plain value (v11), a plain line at its key's own
+# column read as a continuation (v12), and a '#' with no space before it read as a comment (o17).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -102,10 +106,13 @@
 #   (o14) a ':' inside a value is read whole ("ghcr.io:443"), quoted or plain -> mismatch, exit 1
 #   (o15) `version:` with its value on the next line -> the multi-line rule, exit 1
 #   (o16) base: as a sequence of one-key mappings                     -> exit 1
+#   (o17) registry: ghcr.io#x is base.registry "ghcr.io#x"               -> mismatch, exit 1
 #   (p10) one-line quoted strings with escapes, ': ' and ' #' inside    -> exit 0
 #   (p13) every YAML escape, at the hex rules' boundaries                -> exit 0
 #   (p14) a backslash ending a double-quoted line -> the open-string message, exit 1
 #   (r8) CRLF line ends; (s11) one leading ---; (u6) UTF-8 text; (u7) a byte order mark -> exit 0
+#   (s14) two leading --- lines; (v11) a plain value ending in ':'; (v12) a plain line at its
+#       key's column after the key's value                                -> exit 1
 #   (s7), (s8) a later "base": / base : key -> the bare-base: message, exit 1
 #   (s12), (s13) a quoted or tagged version key under base: -> the key-line message, exit 1
 #   (v9) indentless sequences, mappings in items, a multi-line plain value -> exit 0
@@ -820,6 +827,14 @@ expect "(o14) a ':' inside a value" 1 \
   "images/o-portdq/image.yaml base.registry 'ghcr.io:443'" \
   "images/o-portplain/image.yaml base.registry 'ghcr.io:443'"
 reset_images
+# Likewise a '#' with no space before it is part of a plain value, not a comment: PyYAML reads
+# base.registry "ghcr.io#x", which is not the ARG's ghcr.io.
+make_chained o-hash "ghcr.io/nq-rdl/p:1.0@${D1}"
+std_yaml o-hash 'ghcr.io#x' nq-rdl/p 1.0
+run_check
+expect "(o17) a '#' with no space before it is part of the value" 1 \
+  "images/o-hash/image.yaml base.registry 'ghcr.io#x'"
+reset_images
 # "version:" with its value on the next, more-indented line: PyYAML reads "1.0"; the reader only
 # takes one-line values, so it fails via the multi-line rule instead of reading "" or guessing.
 make_chained o-nextline "ghcr.io/nq-rdl/p:1.0@${D1}"
@@ -1133,6 +1148,11 @@ yaml_case "(s10) a document end marker" s-docend 1.0 1 \
   "images/s-docend/image.yaml has unsupported YAML: line 8" "is a YAML document marker" < "$IN"
 { printf '%s\n' '--- # image metadata' 'name: s-docstart'; good_tail; } > "$IN"
 yaml_case "(s11) one leading --- is fine" s-docstart 1.0 0 "PASS: images/s-docstart/Containerfile" < "$IN"
+# Only ONE --- may come before the first key: a second one starts a second document (the first
+# empty). PyYAML raises ComposerError (expected a single document in the stream).
+{ printf '%s\n' '---' '---' 'name: s-twodocs'; good_tail; } > "$IN"
+yaml_case "(s14) two --- lines before the first key" s-twodocs 1.0 1 \
+  "images/s-twodocs/image.yaml has unsupported YAML: line 2" "is a YAML document marker" < "$IN"
 # Under base:, a quoted or tagged "version" key after the plain one is base.version "2.0" to PyYAML.
 { printf '%s\n' 'name: s-dqver'; good_tail | sed 4q; printf '%s\n' '  "version": "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
 yaml_case "(s12) a double-quoted version key under base:" s-dqver 1.0 1 \
@@ -1197,6 +1217,11 @@ yaml_case "(v1) a line that lines up with no key or item" v-align 1.0 1 \
 { printf '%s\n' 'name: v-colon' 'description: a: b'; good_tail; } > "$IN"
 yaml_case "(v2) ': ' inside a plain value" v-colon 1.0 1 \
   "images/v-colon/image.yaml has unsupported YAML: line 2" 'has ": " (or a final ":") inside a plain value' < "$IN"
+# A ':' that ends a plain value is a mapping indicator too: PyYAML raises ScannerError (mapping
+# values are not allowed here).
+{ printf '%s\n' 'name: v-endcolon' 'note: x:'; good_tail; } > "$IN"
+yaml_case "(v11) a plain value ending in ':'" v-endcolon 1.0 1 \
+  "images/v-endcolon/image.yaml has unsupported YAML: line 2" 'has ": " (or a final ":") inside a plain value' < "$IN"
 { printf '%s\n' '- x' 'name: v-root'; good_tail; } > "$IN"
 yaml_case "(v3) a top level that is not a mapping" v-root 1.0 1 \
   "images/v-root/image.yaml has unsupported YAML: line 1" "the file must be a block mapping of plain keys" < "$IN"
@@ -1215,6 +1240,11 @@ yaml_case "(v7) a sequence item where a key is expected" v-item 1.0 1 \
 { printf '%s\n' 'name: v-seqkey' 'owners:' '  - a' '  b: c'; good_tail; } > "$IN"
 yaml_case "(v8) a key where a sequence item is expected" v-seqkey 1.0 1 \
   "images/v-seqkey/image.yaml has unsupported YAML: line 4" 'is not a "- " item, but the sequence above continues here' < "$IN"
+# A plain line at the same column as the key whose value it follows does not continue that
+# value (only a deeper line would): PyYAML raises ScannerError (could not find expected ':').
+{ printf '%s\n' 'name: v-keycont'; good_tail; printf '%s\n' 'note:' '  b: x' '  y'; } > "$IN"
+yaml_case "(v12) a plain line at its key's column after the key's value" v-keycont 1.0 1 \
+  "images/v-keycont/image.yaml has unsupported YAML: line 10" 'is not a "key: value" line, but the mapping above continues here' < "$IN"
 # Guards: indentless sequences, mappings in sequence items, an empty item with its value below,
 # and a plain value continued on more-indented lines (with a blank line), all read by PyYAML
 # with the same base.
