@@ -58,6 +58,9 @@
 # Review of that reader then found these, which it passed (exit 0) though PyYAML disagrees:
 #   (k4), (k5) a "- base:" sequence item at column 0, read as the top-level base: (PyYAML and
 #       conftest have no top-level base; conftest's policy passed the file too).
+#   (v10a)-(v10d) a more-indented line after a plain value that a " #" comment ended: YAML ends
+#       a plain value at a comment, so PyYAML and conftest reject the line; the reader kept the
+#       value open and read the line as its continuation.
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -100,6 +103,7 @@
 #   (s7), (s8) a later "base": / base : key -> the bare-base: message, exit 1
 #   (s12), (s13) a quoted or tagged version key under base: -> the key-line message, exit 1
 #   (v9) indentless sequences, mappings in items, a multi-line plain value -> exit 0
+#   (v10e) a '#' with no space before it inside a multi-line plain value -> exit 0
 # (a) now quotes a-sq's base.version, which the quoting rule requires.
 set -euo pipefail
 
@@ -1171,6 +1175,24 @@ base:
 tags:
   - "1.0"
 EOF
+# A " #" comment ends a plain value (YAML), so a more-indented line after it does not continue
+# the value: PyYAML raises ParserError (expected <block end>, but found '<scalar>') for each,
+# and so does conftest. The reader kept the value open and passed them all.
+{ printf '%s\n' 'name: v-cmtkey'; good_tail; printf '%s\n' 'note: x #c' '  y'; } > "$IN"
+yaml_case "(v10a) a key's plain value ended by a comment, then a deeper line" v-cmtkey 1.0 1 \
+  "images/v-cmtkey/image.yaml has unsupported YAML: line 9" "is indented deeper than the line above it" < "$IN"
+{ printf '%s\n' 'name: v-cmtnext'; good_tail; printf '%s\n' 'note:' '  x #c' '  y'; } > "$IN"
+yaml_case "(v10b) a value on its own line ended by a comment" v-cmtnext 1.0 1 \
+  "images/v-cmtnext/image.yaml has unsupported YAML: line 10" "is indented deeper than the line above it" < "$IN"
+{ printf '%s\n' 'name: v-cmtitem'; good_tail; printf '%s\n' 'list:' '- x #c' '  y'; } > "$IN"
+yaml_case "(v10c) a sequence item ended by a comment" v-cmtitem 1.0 1 \
+  "images/v-cmtitem/image.yaml has unsupported YAML: line 10" "is indented deeper than the line above it" < "$IN"
+{ printf '%s\n' 'name: v-cmtcont'; good_tail; printf '%s\n' 'note: x' '  y #c' '  z'; } > "$IN"
+yaml_case "(v10d) a continuation line ended by a comment" v-cmtcont 1.0 1 \
+  "images/v-cmtcont/image.yaml has unsupported YAML: line 10" "is indented deeper than the line above it" < "$IN"
+# Guard: '#' with no space before it is text, not a comment: PyYAML reads note == "x#1 y".
+{ printf '%s\n' 'name: v-hash' 'note: x#1' '  y'; good_tail; } > "$IN"
+yaml_case "(v10e) a '#' inside a plain value does not end it" v-hash 1.0 0 "PASS: images/v-hash/Containerfile" < "$IN"
 
 # ---------------------------------------------------------------------------
 echo ""

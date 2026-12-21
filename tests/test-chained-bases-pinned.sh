@@ -74,7 +74,8 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #   - a document marker (--- or ...), other than one --- before the first key;
 #   - block structure YAML rejects: the first line not a key at column 0, a line that lines up
 #     with no open mapping or sequence, or one indented deeper than a line that already has a
-#     value (unless it continues a plain value, as YAML allows).
+#     value (unless it continues a plain value, as YAML allows; a " #" comment, on the value's
+#     line or a line of its own, ends the value).
 # Then, for the top-level base: block (a `base:` key at column 0; a `- base:` item there is in a
 # sequence. Only keys at the block's own indentation count, so a nested `version:` (or one under
 # `runtime:`) can never stand in for base.version), it fails:
@@ -141,7 +142,7 @@ read_base() {
         key = substr(p, 1, index(p, ":") - 1); kc = c
         p = substr(p, length(key) + 2); sub(/^ +/, "", p)
       }
-      v = p; vt = ""; perr = ""
+      v = p; vt = ""; perr = ""; hc = 0
       if (v ~ /^#/) v = ""
       nov = (v == ""); f = substr(v, 1, 1)
       if (!nov) {
@@ -155,7 +156,7 @@ read_base() {
         else if (f == "&" || f == "*" || f == "!") perr = "has an anchor (&), alias (*) or tag (!), which this check does not resolve"
         else if (index("?:,]}%@`", f) || v ~ /^-( |$)/) perr = "starts with a YAML indicator (? : , ] } % @ ` or \"- \"): quote the value (an explicit \"? \" key is not read)"
         else {
-          sub(/ +#.*$/, "", v); sub(/ +$/, "", v)
+          hc = sub(/ +#.*$/, "", v); sub(/ +$/, "", v)   # hc: a " #" comment ends the value here
           if (v ~ /: |:$/) perr = "has \": \" (or a final \":\") inside a plain value: quote the value (a key is plain letters, digits, _ . - followed by \": \")"
           vt = "p"
         }
@@ -198,7 +199,7 @@ read_base() {
       # Block structure. stc/stt/sti: the column, type (m mapping, s sequence) and indentless flag
       # of each open block; opn/oc/ot: the previous line ended in "key:" (k) or "-" (d) at column
       # oc, so this line may open a block under it; cont: a plain value may continue on lines
-      # indented deeper than column cont.
+      # indented deeper than column cont (-1 once a comment has ended it).
       if (sp < 0) {
         if (col || nd || key == "") stop("is not a top-level \"key: value\" line: the file must be a block mapping of plain keys")
         push(0, "m", 0)
@@ -207,7 +208,8 @@ read_base() {
         else if (key != "") push(col, "m", 0)
         else hold = oc                           # the value on its own line
       } else if (cont >= 0 && col > cont && !nd && key == "" && vt == "p") {
-        next                                     # a plain value continued
+        if (hc) cont = -1                        # a plain value continued, up to a comment
+        next
       } else {
         if (col > stc[sp]) stop("is indented deeper than the line above it, which already has a value (YAML reads it into that value, or rejects it)")
         while (stc[sp] > col) sp--
@@ -220,7 +222,7 @@ read_base() {
       if (nd && key != "") push(kc, "m", 0)
       opn = 0; cont = -1
       if (nov && (nd || key != "")) { opn = 1; if (key != "") { oc = kc; ot = "k" } else { oc = dc[nd]; ot = "d" } }
-      else if (vt == "p") cont = (key != "") ? kc : (nd ? dc[nd] : hold)
+      else if (vt == "p" && !hc) cont = (key != "") ? kc : (nd ? dc[nd] : hold)
     }
     END {
       if (bad != "") { print bad; exit 2 }
