@@ -46,7 +46,8 @@ so the digest in `ARG BASE_CONTAINER` is only used when building a single image 
 A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
 a block mapping of one-line `key: value` lines, indented with spaces and with a space after each
 colon (`registry:ghcr.io` is a string to YAML, not a key): `base.registry` (`ghcr.io`),
-`base.repository` (`nq-rdl/<parent>`) and `base.version` (the ARG tag).
+`base.repository` (`nq-rdl/<parent>`) and `base.version` (the ARG tag, quoted: YAML reads an
+unquoted `4.10` as the number 4.1).
 
 ```yaml
 base:

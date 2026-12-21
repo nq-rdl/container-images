@@ -24,8 +24,9 @@
 #     version: "<tag>"
 # Each line of the block is `key: value` or `key:`, indented with spaces: YAML makes a ':' a
 # mapping key only before a space or the end of the line, so `registry:ghcr.io` lines under
-# base: are one plain string, not a mapping. Values may be unquoted, 'single'- or
-# "double"-quoted, with a trailing # comment, and must fit on one line.
+# base: are one plain string, not a mapping. base.registry and base.repository may be unquoted,
+# 'single'- or "double"-quoted; base.version must be quoted (YAML reads an unquoted 1.10 as the
+# number 1.1). Values may have a trailing # comment and must fit on one line.
 # awk reads lines, so the WHOLE file must be YAML whose lines mean what they say one at a time:
 # a block mapping of plain keys, block sequences and one-line values, spaces for indentation,
 # LF or CRLF line ends, valid UTF-8. A quoted string or flow collection ([...] {...}) spanning
@@ -79,7 +80,9 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #   - a base: line that is not a bare `base:` (optionally with a # comment), or a second one;
 #   - a line at the first key's indentation that is not `key: value` or `key:`, a repeated key,
 #     or a line indented less than the first key;
-#   - a base.* value that is a block scalar, or continues on a more-indented line.
+#   - a base.* value that is a block scalar, or continues on a more-indented line;
+#   - an unquoted base.version: YAML types it (1.10 is the number 1.1, yes is true), so it must
+#     be "quoted" or 'quoted' to be the ARG tag string.
 read_base() {
   # A NUL byte: awks disagree on it (some end the line there), so look for it here.
   # shellcheck disable=SC2094  # tr and cmp only read "$1"; nothing writes it
@@ -181,6 +184,7 @@ read_base() {
               }
               val[key] = (vt == "q") ? substr(v, 2, length(v) - 2) : v
               pend = key
+              if (key == "version") { vq = (vt == "q"); vnr = NR; vraw = raw }
             }
           }
         }
@@ -219,6 +223,10 @@ read_base() {
     }
     END {
       if (bad != "") { print bad; exit 2 }
+      if (vnr && !vq && val["version"] != "") {
+        print "has an unsupported base layout: line " vnr " \"" show(vraw) "\" base.version must be quoted (\"...\" or \047...\047): unquoted, YAML reads 1.10 as the number 1.1, 2026.10 as 2026.1, yes as true and 2026-06-01 as a date"
+        exit 2
+      }
       print val["registry"]; print val["repository"]; print val["version"]
     }' "$1"
 }

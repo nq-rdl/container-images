@@ -46,6 +46,9 @@
 #   (s) a later top-level key that is "base" to YAML though it is not a plain `base:`: explicit
 #       (? base), escaped, tagged, anchored or aliased (s1)-(s6). A second YAML document, which
 #       conftest reads and PyYAML refuses (s9), or a document end (s10).
+#   (t) an unquoted base.version: YAML types it (1.10 -> 1.1, 2026.10 -> 2026.1, yes -> true,
+#       null -> None, 010 -> 8, 2026-06-01 -> a date). Quoting is now required, so an unquoted
+#       2026.6.0 (a string to YAML) fails too.
 #   (u) bytes YAML rejects: NUL, C0 and C1 controls, U+FFFE, invalid UTF-8 (u1)-(u5).
 #   (v) block structure YAML rejects: a line that lines up with nothing (v1), (v6), ": " in a
 #       plain value (v2), a top level that is not a mapping (v3), a line deeper than a complete
@@ -63,7 +66,7 @@
 # not key lines fails (o1), (o2), (o12); dropping the bad base: line rule fails (o3), (o8).
 # Treating a comment line as a continuation now also fails (a), (o13).
 # The reader was reworked to check the whole file; the mutations above were re-run against it,
-# and each new rule was mutated too (52 mutants, every one fails the suite): the BOM strip (u7),
+# and each new rule was mutated too (53 mutants, every one fails the suite): the BOM strip (u7),
 # CRLF strip (r8), CR rule (r1)-(r3), (r7), line-break rule (r4)-(r6), C0, C1, U+FFFE and UTF-8
 # rules (u2)-(u5), NUL check (u1); the bare-base: rule dropped (g1), (o3), (o8), (s7), (s8), or
 # narrowed to unquoted `base` (s7), or to no space before the colon (s8); a comment not ending
@@ -74,8 +77,8 @@
 # (p9); block scalars (p8); anchors, aliases and tags (s4)-(s6); indicators (s1); ": " in a plain
 # value (v2); the top-level rule (v3); no indentless sequences, no continuation lines, an
 # indentless sequence that never ends, or no mapping inside an item (v9); any deeper line taken
-# as a continuation (v5); the deeper, line-up and item/key rules (v1), (v4)-(v8); and a "- "
-# line accepted as a base key (o16).
+# as a continuation (v5); the deeper, line-up and item/key rules (v1), (v4)-(v8); the
+# base.version quoting rule (t1); and a "- " line accepted as a base key (o16).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -92,6 +95,7 @@
 #   (s7), (s8) a later "base": / base : key -> the bare-base: message, exit 1
 #   (s12), (s13) a quoted or tagged version key under base: -> the key-line message, exit 1
 #   (v9) indentless sequences, mappings in items, a multi-line plain value -> exit 0
+# (a) now quotes a-sq's base.version, which the quoting rule requires.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -180,16 +184,16 @@ reset_images
 make_chained a-dq "ghcr.io/nq-rdl/parent-a:1.0.0@${D1}"
 std_yaml a-dq ghcr.io nq-rdl/parent-a 1.0.0
 # Single-quoted values, a comment on the base: line, a blank line and a comment inside the block,
-# and an unquoted version with a trailing comment.
+# unquoted registry and repository, and a version with a trailing comment.
 make_chained a-sq "ghcr.io/nq-rdl/parent-b:2026.6.0@${D2}"
 make_yaml a-sq <<'EOF'
 name: a-sq
 base:  # parent image in this repo
-  registry: 'ghcr.io'
+  registry: ghcr.io
 
   # the chained parent
   repository: 'nq-rdl/parent-b'
-  version: 2026.6.0  # keep in sync with the ARG tag
+  version: '2026.6.0'  # keep in sync with the ARG tag
 EOF
 # A `runtime:` block with a different version, before and after `base:` (jamovi-ubi9 shape).
 make_chained a-decoy "ghcr.io/nq-rdl/parent-c:2.7.30@${D1}"
@@ -1005,6 +1009,29 @@ yaml_case "(s12) a double-quoted version key under base:" s-dqver 1.0 1 \
 { printf '%s\n' 'name: s-tagver'; good_tail | sed 4q; printf '%s\n' '  !!str version: "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
 yaml_case "(s13) a tagged version key under base:" s-tagver 1.0 1 \
   "images/s-tagver/image.yaml has an unsupported base layout: line 6" 'is not a "key: value" or "key:" line' < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (t) an unquoted base.version -> exit 1 (YAML types it: 1.10 is the number 1.1) ==="
+# PyYAML gives 1.10 -> 1.1, 2026.10 -> 2026.1, yes -> True, null -> None, 010 -> 8,
+# 2026-06-01 -> a date: never the ARG tag string. Quoting is required for every base.version, so
+# an unquoted 2026.6.0 (a string to YAML) fails too.
+reset_images
+for v in 1.10 2026.10 yes null 010 2026-06-01 2026.6.0; do
+  make_chained "t-$v" "ghcr.io/nq-rdl/p:${v}@${D1}"
+  printf 'name: t-%s\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: %s\ntags:\n  - "1.0"\n' "$v" "$v" \
+    | make_yaml "t-$v"
+done
+run_check
+expect "(t1) unquoted base.version values" 1 \
+  "images/t-1.10/image.yaml has an unsupported base layout: line 5 \"  version: 1.10\" base.version must be quoted" \
+  "images/t-2026.10/image.yaml has an unsupported base layout: line 5" \
+  "images/t-yes/image.yaml has an unsupported base layout: line 5" \
+  "images/t-null/image.yaml has an unsupported base layout: line 5" \
+  "images/t-010/image.yaml has an unsupported base layout: line 5" \
+  "images/t-2026-06-01/image.yaml has an unsupported base layout: line 5" \
+  "images/t-2026.6.0/image.yaml has an unsupported base layout: line 5"
+if grep -q '^PASS' <<<"$OUTPUT"; then fail_case "(t1) no unquoted base.version may pass"; else pass_case "(t1) none passes"; fi
 
 # ---------------------------------------------------------------------------
 echo ""
