@@ -31,15 +31,29 @@ build_steps_at contains [i, lower(instr.SubCmd), concat(" ", ["ONBUILD", upper(i
 
 # --- Shell words and build variables ---------------------------------------------------
 #
-# BuildKit reads USER, and ADD and COPY sources, as shell words: quotes come off, a backslash
-# outside single quotes escapes the next character, and $NAME / ${NAME} references take the
-# ARG and ENV values in scope. The dockerfile parser hands rules the text as written. These
-# helpers model that much for the rules that must see through it, and no more: they are not
-# a shell.
+# BuildKit reads USER, ADD and COPY sources (in the shell and the exec form), and ENV and ARG
+# values as shell words: quotes come off, the escape character outside single quotes escapes
+# the next character, and $NAME / ${NAME} references take the ARG and ENV values in scope. The
+# dockerfile parser hands rules the text as written. These helpers model that much for the
+# rules that must see through it, and no more: they are not a shell.
+#
+# The escape character is a backslash, or a backtick when the file starts with a
+# "# escape=`" parser directive (USER r`oot is then root, and ADD h`ttps://... a URL). The
+# parser applies the directive to line continuations but does not report it, so shell_words
+# reads a word both ways and the rules take every reading (fail-closed): a backtick has no
+# other meaning in these words, and a backslash none under the directive.
 
 # A word with its quotes and backslash escapes removed; references are left as written. Inside
 # double quotes the text is kept as is (\" stays \").
 shell_word(s) := regex.replace(s, `'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)`, "${1}${2}${3}")
+
+# The same with a backtick as the escape character.
+_shell_word_backtick(s) := regex.replace(s, "'([^']*)'|\"((?:[^\"`]|`.)*)\"|`(.)", "${1}${2}${3}")
+
+# Every reading of a word, the backslash one first: one element when they agree.
+shell_words(s) := [shell_word(s)] if shell_word(s) == _shell_word_backtick(s)
+
+shell_words(s) := [shell_word(s), _shell_word_backtick(s)] if shell_word(s) != _shell_word_backtick(s)
 
 # The variable reference a word starts with, as [name, op, word, text]: $NAME and ${NAME} have
 # op ""; ${NAME:-word} and the other ${NAME<op>word} forms have their operator and word; text
@@ -55,21 +69,23 @@ _from_indices := [i | some i, instr in input; instr.Cmd == "from"]
 # before the first FROM.
 _stage_of(i) := max(array.concat([-1], [j | some j in _from_indices; j <= i]))
 
-# ARG and ENV declarations as [index, kind, name, value, has_value], values as shell words. An
-# ARG without a default has value "" and has_value false. ONBUILD triggers declare nothing
-# here: they run in a child build.
-_declarations contains [i, "env", name, shell_word(instr.Value[j + 1]), true] if {
+# ARG and ENV declarations as [index, kind, name, value, has_value], values as shell words (one
+# declaration per reading, shell_words). An ARG without a default has value "" and has_value
+# false. ONBUILD triggers declare nothing here: they run in a child build.
+_declarations contains [i, "env", name, w, true] if {
 	some i, instr in input
 	instr.Cmd == "env"
 	some j, name in instr.Value
 	j % 3 == 0
+	some w in shell_words(instr.Value[j + 1])
 }
 
-_declarations contains [i, "arg", parts[0], shell_word(concat("=", array.slice(parts, 1, count(parts)))), count(parts) > 1] if {
+_declarations contains [i, "arg", parts[0], w, count(parts) > 1] if {
 	some i, instr in input
 	instr.Cmd == "arg"
 	some v in instr.Value
 	parts := split(v, "=")
+	some w in shell_words(concat("=", array.slice(parts, 1, count(parts))))
 }
 
 # The values variable n can have at instruction i, as [index of the declaration, value]: every

@@ -634,6 +634,27 @@ test_remote_add_reads_exec_form_sources_as_shell_words if {
 	_tag(deny, "[no_plaintext_http]") == {"[no_plaintext_http] ADD uses plaintext http://example.com/a.tgz; use https:// (DES: encryption in transit)"} with input as _exec_add(["--checksum=sha256:abc"], ["\"http://example.com/a.tgz\"", "/tmp/"])
 }
 
+# A "# escape=`" directive makes the backtick BuildKit's escape character in ADD sources and ENV
+# and ARG values (ADD h`ttps://... is fetched; ENV X=--in`secure sets --insecure). The parser
+# output does not show the directive, so these words are read with either escape character.
+test_reads_backtick_escapes_in_buildkit_words if {
+	every fixture in [
+		_add([], ["h`ttps://example.com/a.tgz", "/tmp/"]),
+		_exec_add([], ["h`ttps://example.com/a.tgz", "/tmp/"]),
+		_add([], ["`git@github.com:org/repo.git", "/src/"]),
+		[_ubi_from, _argi("U=h`ttps://example.com/a.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${U}", "/tmp/"]}],
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+	_tag(deny, "[no_remote_add]") == {"[no_remote_add] ADD https://example.com/a.tgz has no --checksum; add --checksum=sha256:<digest>, or download with curl and verify with sha256sum -c (supply-chain integrity)"} with input as _add([], ["h`ttps://example.com/a.tgz", "/tmp/"])
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("CURL_FLAGS", "--in`secure")
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _arg("CURL_FLAGS=--in`secure")
+	count(_tag(deny, "[no_tls_bypass]")) == 1 with input as _env("X", "GIT_SSL_NO_`VERIFY=1")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _env("MIRROR", "h`ttp://mirror.example.com/x")
+	count(_tag(deny, "[no_plaintext_http]")) == 1 with input as _add(["--checksum=sha256:abc"], ["h`ttp://example.com/a.tgz", "/tmp/"])
+	count(_tag(deny, "[no_remote_add]")) == 0 with input as _add([], ["files/`a.tgz", "/tmp/"])
+}
+
 # A shell-form ADD source is a shell word: BuildKit removes its quotes and escapes before it
 # decides whether the source is a URL.
 test_remote_add_reads_the_source_as_buildkit_does if {

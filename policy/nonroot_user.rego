@@ -11,7 +11,8 @@ import data.helpers
 # - USER is read as BuildKit reads it, as one shell word: quotes and backslash escapes come off
 #   (USER "0":"0" and USER 'root' are root), and a variable is resolved from the ARG defaults
 #   and ENV values the final stage can see (helpers.expand_word). If any value it can take is
-#   root, it is denied.
+#   root, it is denied. A backtick counts as an escape too, for a "# escape=`" directive the
+#   parser does not report (USER r`oot; helpers.shell_words).
 # - Every reference is expanded, wherever it sits (USER r${X} with ARG X=oot is root) and
 #   through chains of ARG and ENV values, each read where it was written.
 # - A variable this file does not set: in a final stage built FROM a UBI image it is empty or a
@@ -35,8 +36,12 @@ _final_user_at := _final_users[count(_final_users) - 1]
 
 final_user := _final_user_at[1]
 
-# The values the final USER can take, quotes removed and leading references expanded.
-_final_user_values := helpers.expand_word(helpers.shell_word(final_user), _final_user_at[0])
+# The values the final USER can take, quotes removed (with either escape character) and every
+# reference expanded.
+_final_user_values := {v |
+	some w in helpers.shell_words(final_user)
+	some v in helpers.expand_word(w, _final_user_at[0])
+}
 
 # The user part of user[:group]: up to the first ":" outside ${...}.
 _user_part(s) := regex.find_n(`^(?:\$\{[^}]*\}|[^:])*`, s, 1)[0]

@@ -60,6 +60,25 @@ test_denies_quoted_and_escaped_root_forms if {
 	}
 }
 
+# A "# escape=`" directive makes the backtick BuildKit's escape character in USER, ARG and ENV
+# words (USER r`oot builds Config.User=root). The parser output does not show the directive,
+# and a backtick has no other meaning in a user name, so a word is read both ways.
+test_denies_root_escaped_with_a_backtick if {
+	every fixture in [
+		[_from_ubi, _user("r`oot")],
+		[_from_ubi, _user("`0")],
+		[_from_ubi, _user("`r`o`o`t:`0")],
+		[_from_ubi, {"Cmd": "arg", "Value": ["U=r`oot"]}, _user("${U}")],
+		[_from_ubi, {"Cmd": "env", "Value": ["U", "`0`0", "="]}, _user("${U}")],
+	] {
+		count(_nr(deny)) == 1 with input as fixture
+	}
+	_nr(deny) == {"[nonroot_user] Final stage USER must not be root, got: r`oot (E8: restrict administrative privileges)"} with input as [_from_ubi, _user("r`oot")]
+
+	# Inside double quotes, BuildKit keeps a backtick before anything but " $ and itself.
+	count(_nr(deny)) == 0 with input as [_from_ubi, _user("\"`0\"")]
+}
+
 _nr_arg(v) := {"Cmd": "arg", "Value": [v]}
 
 _nr_env(name, value) := {"Cmd": "env", "Value": [name, value, "="]}

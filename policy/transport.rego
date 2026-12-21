@@ -37,46 +37,55 @@ import data.helpers
 # options (curl --insec) and a .curlrc are not seen. Heredoc RUN bodies (the parser drops
 # them) and scripts COPY'd into the build are not seen either.
 
-# [label, key, views, url_words]: key keeps items apart; views, in the order a message prefers
-# them, are what the bypass patterns read; url_words are the words the http:// URLs are read
-# from, each as the tool receives it (quotes and escapes removed), so a quote or backslash
-# cannot cut a URL short of its real host.
-_fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_words(instr)] if {
+# [label, key, views, url_groups]: key keeps items apart; views, in the order a message prefers
+# them, are what the bypass patterns read; url_groups are what the http:// URLs are read from,
+# each word as the tool receives it (quotes and escapes removed), so a quote or backslash cannot
+# cut a URL short of its real host. A group is one word's readings, each a list of texts, in
+# the order a message prefers them: the URLs of the first reading that has a plaintext one are
+# reported, so one word read two ways gives one finding, not two.
+_fetch_items contains [label, [instr, 0], _run_views(instr), _run_url_groups(instr)] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "run"
 }
 
 # ENV values arrive as [name, value, sep] triples (sep "=" or "" for the legacy form). An ENV
 # value or ARG default is a shell word to BuildKit, so it is read with its quotes removed
-# (ENV CURL_FLAGS="--insecure" holds --insecure) and, for the excerpt's sake second, as written.
-_fetch_items contains [label, [instr, j], [sprintf("%s=%s", [name, helpers.shell_word(value)]), text], [sprintf("%s=%s", [name, helpers.shell_word(value)])]] if {
+# (ENV CURL_FLAGS="--insecure" holds --insecure), with either escape character
+# (helpers.shell_words: ENV CURL_FLAGS=--in`secure under "# escape=`"), and, last, as written.
+_fetch_items contains [label, [instr, j], array.concat(words, [text]), [[[w] | some w in words]]] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "env"
 	some j, name in instr.Value
 	j % 3 == 0
 	value := instr.Value[j + 1]
+	words := [sprintf("%s=%s", [name, w]) | some w in helpers.shell_words(value)]
 	text := sprintf("%s=%s", [name, value])
 }
 
-_fetch_items contains [label, [instr, v], [helpers.shell_word(v), v], [helpers.shell_word(v)]] if {
+_fetch_items contains [label, [instr, v], array.concat(helpers.shell_words(v), [v]), [[[w] | some w in helpers.shell_words(v)]]] if {
 	some [kind, label, instr] in helpers.build_steps
 	kind == "arg"
 	some v in instr.Value
 }
 
-_fetch_items contains [label, [instr, src], [src], [src]] if {
-	some [label, instr, _, src] in _add_sources
+_fetch_items contains [label, [instr, k], words, [[[w] | some w in words]]] if {
+	some [kind, label, instr] in helpers.build_steps
+	kind == "add"
+	some k, src in array.slice(instr.Value, 0, count(instr.Value) - 1)
+	words := helpers.shell_words(src)
 }
 
 # ADD sources: every argument but the last (the destination), as [label, instruction, index,
 # source]. A source is a shell word in both forms: BuildKit removes its quotes and escapes (and
 # expands its variables, below) before it decides whether it is a URL, in a shell-form ADD
 # "https://..." and in an exec-form ADD ["'https://...'", "/tmp/"] alike. The parser has already
-# taken the JSON string apart, so an exec-form source is the JSON value, then a shell word.
-_add_sources contains [label, instr, i, helpers.shell_word(src)] if {
+# taken the JSON string apart, so an exec-form source is the JSON value, then a shell word, read
+# with either escape character (helpers.shell_words).
+_add_sources contains [label, instr, i, w] if {
 	some [i, kind, label, instr] in helpers.build_steps_at
 	kind == "add"
 	some src in array.slice(instr.Value, 0, count(instr.Value) - 1)
+	some w in helpers.shell_words(src)
 }
 
 # The parser marks the exec form with "JSON": true and keeps its arguments as an array.
@@ -90,15 +99,15 @@ _run_views(instr) := array.concat([text, _canonical(text)], _nested(words)) if {
 	words := [_run_word(t) | some t in _shell_tokens(text); not _is_operator(t)]
 }
 
-_run_url_words(instr) := _url_words(instr.Value) if _is_exec(instr)
+_run_url_groups(instr) := _url_groups(instr.Value) if _is_exec(instr)
 
-_run_url_words(instr) := _url_words([_run_word(t) | some t in _shell_tokens(concat(" ", instr.Value)); not _is_operator(t)]) if not _is_exec(instr)
+_run_url_groups(instr) := _url_groups([_run_word(t) | some t in _shell_tokens(concat(" ", instr.Value)); not _is_operator(t)]) if not _is_exec(instr)
 
 # Each word as the command receives it, or, for a word that holds a command line of its own
 # (sh -c "...", "$(...)"), the words of that line, dequoted the same way, one level deep. A
 # deeper line stays one word: a quote or backslash left in it stays in the URL, which then
 # fails the loopback test below (fail-closed).
-_url_words(words) := [leaf | some w in words; some leaf in _word_leaves(w)]
+_url_groups(words) := [[_word_leaves(w)] | some w in words]
 
 _word_leaves(w) := [_run_word(t) | some t in _shell_tokens(w); not _is_operator(t)] if regex.match(`[\s;&|\x60]`, w)
 
@@ -350,7 +359,7 @@ deny contains msg if {
 	some [cmd, _, views, _] in _fetch_items
 	name := _arg_switch_name(cmd, views)
 	not waived("no_tls_bypass")
-	msg := sprintf("[no_tls_bypass] %s `%s` lets a --build-arg turn off TLS or host verification (%s), whatever its default; remove the ARG and trust the CA instead (DES: encryption in transit)", [cmd, views[1], name])
+	msg := sprintf("[no_tls_bypass] %s `%s` lets a --build-arg turn off TLS or host verification (%s), whatever its default; remove the ARG and trust the CA instead (DES: encryption in transit)", [cmd, views[count(views) - 1], name])
 }
 
 deny contains msg if {
@@ -382,8 +391,19 @@ _http_url := `(?i)http://\S+`
 _proxy_assignment := `(?i)\b[A-Za-z0-9_]*_proxy=(?:"[^"]*"|'[^']*'|\S+)`
 
 _plain_http_urls contains [cmd, url] if {
-	some [cmd, _, _, words] in _fetch_items
-	some w in words
+	some [cmd, _, _, groups] in _fetch_items
+	some group in groups
+	some url in _first_reading_urls(group)
+}
+
+# The plaintext URLs of a group's first reading that has any.
+_first_reading_urls(group) := found[0] if {
+	found := [urls | some reading in group; urls := _reading_urls(reading); count(urls) > 0]
+	count(found) > 0
+}
+
+_reading_urls(reading) := {url |
+	some w in reading
 	some url in regex.find_n(_http_url, regex.replace(w, _proxy_assignment, ""), -1)
 	not regex.match(_loopback, url)
 }

@@ -22,6 +22,8 @@
 #   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
 #   - reading USER without helpers.shell_word fails the nonroot-quoted-root-* cases, and
 #     without helpers.expand_word fails nonroot-variable-user and nonroot-variable-chain;
+#   - reading words with a backslash escape only (no backtick reading in helpers.shell_words)
+#     fails escape-directive-backtick and escape-directive-backtick-uid;
 #   - accepting any unresolved USER in a chained image, not only a bare reference to a variable
 #     the stage does not declare, fails nonroot-chained-USER___NB_UID_0 and
 #     nonroot-chained-ARG_NB_UID_USER___NB_UID_;
@@ -92,16 +94,17 @@ run_case() {
   local name=$1 title=$2 rel=${3:-cases/$1/Containerfile}
   local file="$SANDBOX/$rel" report="$SANDBOX/$name.json"
   mkdir -p "$(dirname "$file")"
+  # One line, with no continuation, so the LABEL parses under any "# escape=" directive.
   {
     cat
-    printf 'LABEL '
+    printf 'LABEL'
     if [ -n "$title" ]; then
-      printf 'org.opencontainers.image.title="%s" \\\n      ' "$title"
+      printf ' org.opencontainers.image.title="%s"' "$title"
     fi
-    printf 'org.opencontainers.image.description="policy fixture" \\\n'
-    printf '      org.opencontainers.image.source="https://github.com/nq-rdl/container-images" \\\n'
-    printf '      org.opencontainers.image.vendor="Research Data Laboratory" \\\n'
-    printf '      org.opencontainers.image.licenses="MIT"\n'
+    printf ' org.opencontainers.image.description="policy fixture"'
+    printf ' org.opencontainers.image.source="https://github.com/nq-rdl/container-images"'
+    printf ' org.opencontainers.image.vendor="Research Data Laboratory"'
+    printf ' org.opencontainers.image.licenses="MIT"\n'
   } > "$file"
 
   # conftest exits 1 when a rule denies; the JSON report is what is asserted on.
@@ -517,6 +520,32 @@ ONBUILD ADD ["'https://example.com/f.tgz'", "/tmp/"]
 # expect: [no_plaintext_http]
 ADD --checksum=sha256:0000000000000000000000000000000000000000000000000000000000000000 ["\"http://example.com/g.tgz\"", "/tmp/"]
 USER 1001
+EOF
+
+# A "# escape=`" directive (the first line) makes the backtick BuildKit's escape character in
+# ADD, ENV, ARG and USER words. conftest's JSON does not show the directive, so the rules read
+# those words with either escape character. One USER per case: only the final USER counts.
+run_case escape-directive-backtick policy-fixture <<'EOF'
+# escape=`
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+# expect: [no_remote_add]
+ADD h`ttps://example.com/a.tgz /tmp/
+# expect: [no_remote_add]
+ADD ["h`ttps://example.com/b.tgz", "/tmp/"]
+# expect: [no_tls_bypass]
+ENV CURL_FLAGS=--in`secure
+ARG U=r`oot
+# expect: [nonroot_user]
+USER ${U}
+EOF
+
+run_case escape-directive-backtick-uid policy-fixture <<'EOF'
+# escape=`
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5@sha256:a50731d3397a4ee28583f1699842183d4d24fadcc565c4688487af9ee4e13a44
+RUN microdnf install -y tar `
+    && microdnf clean all
+# expect: [nonroot_user]
+USER `0
 EOF
 
 # An ADD source that starts with a variable is resolved from the ARG and ENV values its stage
