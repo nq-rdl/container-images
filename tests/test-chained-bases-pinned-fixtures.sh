@@ -65,6 +65,10 @@
 #       digits, a code point above 10FFFF), before, in or after the base: block: PyYAML raises.
 #       The reader skipped any character after a backslash. (p12) surrogate escapes FAIL too
 #       (fail-closed: conftest rejects them, PyYAML keeps a lone surrogate).
+#   (w) a plain key or value PyYAML types by YAML 1.1 rules and cannot construct, anywhere in
+#       the file: = or << (w1), a 0b/0x integer with no digits (w2), (w6b), an invalid date or
+#       time (w3), (w4), (w6), a decimal integer of more than 4300 digits (w5). Valid dates FAIL
+#       too (fail-closed). conftest reads them all as strings, so lint-all passed them.
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -117,6 +121,7 @@
 #   (s12), (s13) a quoted or tagged version key under base: -> the key-line message, exit 1
 #   (v9) indentless sequences, mappings in items, a multi-line plain value -> exit 0
 #   (v10e) a '#' with no space before it inside a multi-line plain value -> exit 0
+#   (w7) near misses of the (w) rules that PyYAML loads                  -> exit 0
 # (a) now quotes a-sq's base.version, which the quoting rule requires.
 set -euo pipefail
 
@@ -1005,39 +1010,48 @@ base:
 tags:
   - "1.0" # a comment
 EOF
-# esc_case <label> <escape>...: one image p-esc<i> per escape, pinned to ghcr.io/nq-rdl/p:1.0, with
-# "<escape>" written as a double-quoted value before base: (line 2), inside the block (line 4)
-# or after it (line 8), in turn. Asserts that each FAILs with the escape message on that line.
-esc_case() {
-  local label="$1" i=0 e at
+# value_case <label> <name> <format> <message> <value>...: one image <name><i> per value, pinned to
+# ghcr.io/nq-rdl/p:1.0, with the value (printf <format>) as a value before base: (line 2), inside
+# the block (line 4) or as an item after it (line 8), in turn. Asserts that each FAILs on that
+# line with <message>.
+value_case() {
+  local label="$1" name="$2" fmt="$3" msg="$4" i=0 e at
   local -a want
-  shift; want=()
+  shift 4; want=()
   reset_images
   for e in "$@"; do
     i=$((i + 1)); at=$((i % 3))
-    make_chained "p-esc$i" "ghcr.io/nq-rdl/p:1.0@${D1}"
+    make_chained "$name$i" "ghcr.io/nq-rdl/p:1.0@${D1}"
     {
-      printf 'name: p-esc%s\n' "$i"
-      if [ "$at" -eq 0 ]; then printf 'note: "%s"\n' "$e"; fi
+      printf 'name: %s%s\n' "$name" "$i"
+      # shellcheck disable=SC2059  # the format is the caller's, by design
+      if [ "$at" -eq 0 ]; then printf "note: $fmt\\n" "$e"; fi
       printf '%s\n' 'base:' '  registry: ghcr.io'
-      if [ "$at" -eq 1 ]; then printf '  note: "%s"\n' "$e"; fi
+      # shellcheck disable=SC2059
+      if [ "$at" -eq 1 ]; then printf "  note: $fmt\\n" "$e"; fi
       printf '%s\n' '  repository: nq-rdl/p' '  version: "1.0"' 'tags:' '  - "1.0"'
-      if [ "$at" -eq 2 ]; then printf '  - "%s"\n' "$e"; fi
+      # shellcheck disable=SC2059
+      if [ "$at" -eq 2 ]; then printf "  - $fmt\\n" "$e"; fi
     } > "$IN"
-    make_yaml "p-esc$i" < "$IN"
+    make_yaml "$name$i" < "$IN"
     case $at in
-      0) want+=("images/p-esc$i/image.yaml has unsupported YAML: line 2") ;;
-      1) want+=("images/p-esc$i/image.yaml has an unsupported base layout: line 4") ;;
-      2) want+=("images/p-esc$i/image.yaml has unsupported YAML: line 8") ;;
+      0) want+=("images/$name$i/image.yaml has unsupported YAML: line 2") ;;
+      1) want+=("images/$name$i/image.yaml has an unsupported base layout: line 4") ;;
+      2) want+=("images/$name$i/image.yaml has unsupported YAML: line 8") ;;
     esac
   done
   run_check
   expect "$label" 1 "${want[@]}"
-  if [ "$(grep -c 'has a double-quoted string with an escape YAML rejects' <<<"$OUTPUT")" -ne "$i" ]; then
-    fail_case "$label: not every image FAILs with the escape message"
+  if [ "$(grep -cF -- "$msg" <<<"$OUTPUT")" -ne "$i" ]; then
+    fail_case "$label: not every image FAILs with '$msg'"
   else
-    pass_case "$label: every image FAILs with the escape message"
+    pass_case "$label: every image FAILs with '$msg'"
   fi
+}
+# esc_case <label> <escape>...: value_case for "<escape>", double-quoted.
+esc_case() {
+  local label="$1"; shift
+  value_case "$label" p-esc '"%s"' "has a double-quoted string with an escape YAML rejects" "$@"
 }
 # A double-quoted string may hold only YAML's escapes; PyYAML raises ScannerError on any other
 # (\q, \', \x4, \x4g, \u12, \U0001F60: unknown escape, or too few hex digits) and ValueError on a
@@ -1296,6 +1310,51 @@ yaml_case "(v10d) a continuation line ended by a comment" v-cmtcont 1.0 1 \
 # Guard: '#' with no space before it is text, not a comment: PyYAML reads note == "x#1 y".
 { printf '%s\n' 'name: v-hash' 'note: x#1' '  y'; good_tail; } > "$IN"
 yaml_case "(v10e) a '#' inside a plain value does not end it" v-hash 1.0 0 "PASS: images/v-hash/Containerfile" < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (w) plain scalars PyYAML types by YAML 1.1 rules and cannot load -> exit 1 ==="
+# PyYAML resolves a plain key or value to a YAML 1.1 type, then fails to construct some: each
+# file below raises in yaml.safe_load (ConstructorError or ValueError), anywhere in the file.
+# conftest's parser reads them as strings, so lint-all passed them; so did the reader.
+value_case "(w1) the plain value = or << (YAML 1.1 value and merge types)" w-eq '%s' \
+  "has the plain value = or <<" '=' '<<' '='
+value_case "(w2) a 0b or 0x integer with no digits" w-radix '%s' \
+  "has a plain 0b or 0x integer with no digits" '0b_' '-0x__' '+0b_'
+# Invalid dates and times: month 13, February 30, year 0, second 60, hour 24, a +99 hours offset.
+# Valid ones FAIL too (fail-closed): the reader does not check calendars, and a plain value folded
+# over lines can become one (w4). So does any plain scalar that starts with a date (YYYY-M-D)
+# and then T, a space or nothing, which PyYAML may read as a string.
+value_case "(w3) plain values that start with a date" w-date '%s' \
+  "starts with a date (YYYY-M-D)" '2026-13-45' '2026-02-30' '0000-01-01' '2026-01-01T00:00:60' \
+  '2026-1-1 24:00:00' '2026-01-01 00:00:00 +99' '2026-06-01' '2026-06-01 release' '2026-6-1'
+# "2026-1-1" alone is a string to PyYAML, but folded with "24:00:00" it is a time (ValueError).
+{ printf '%s\n' 'name: w-fold' 'note: 2026-1-1' '  24:00:00'; good_tail; } > "$IN"
+yaml_case "(w4) a plain value starting with a date, continued on the next line" w-fold 1.0 1 \
+  "images/w-fold/image.yaml has unsupported YAML: line 2" "starts with a date (YYYY-M-D)" < "$IN"
+# Python's int() refuses a decimal integer of more than 4300 digits (ValueError), underscores
+# and a sign aside; sexagesimal (base 60) parts count from the first one.
+d4300=$(head -c 4300 /dev/zero | tr '\0' 1)
+value_case "(w5) a plain decimal integer of more than 4300 digits" w-int '%s' \
+  "has a plain integer of more than 4300 digits" "${d4300}1" "1_${d4300}" "-${d4300}1" "${d4300}1:30"
+{ printf '%s\n' 'name: w-key' '2026-13-45: x'; good_tail; } > "$IN"
+yaml_case "(w6) a key that starts with a date" w-key 1.0 1 \
+  "images/w-key/image.yaml has unsupported YAML: line 2" "starts with a date (YYYY-M-D)" < "$IN"
+{ printf '%s\n' 'name: w-keyradix' '0x_: x'; good_tail; } > "$IN"
+yaml_case "(w6b) a key that is a 0x integer with no digits" w-keyradix 1.0 1 \
+  "images/w-keyradix/image.yaml has unsupported YAML: line 2" "has a plain 0b or 0x integer with no digits" < "$IN"
+# Guard: near misses PyYAML loads (as strings, or numbers it can build): 0b, 0x, 0b_1, 0_, ==, <<<,
+# "= x", 1:20, a 4300-digit integer (signed, or ending in a :30 part), a 5000-digit octal or hex
+# integer (Python's limit is for decimal only), a long float, and date-like text that does not
+# start with YYYY-M-D.
+{
+  printf '%s\n' 'name: w-ok' 'notes:' '- 0b' '- 0x' '- 0b_1' '- 0_' '- ==' '- <<<' '- = x' '- 1:20'
+  printf -- '- %s\n' "$d4300" "-$d4300" "${d4300%?}:30" "0$(head -c 5000 /dev/zero | tr '\0' 7)" \
+    "0x$(head -c 5000 /dev/zero | tr '\0' f)" "$d4300$d4300.5" '2026-06' '2026.06.01' '12026-06-01' \
+    'v2026-06-01' 'x 2026-06-01' '2026-1-1x'
+  good_tail
+} > "$IN"
+yaml_case "(w7) near misses PyYAML loads" w-ok 1.0 0 "PASS: images/w-ok/Containerfile" < "$IN"
 
 # ---------------------------------------------------------------------------
 echo ""

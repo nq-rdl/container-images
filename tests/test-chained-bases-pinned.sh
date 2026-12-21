@@ -72,6 +72,9 @@ re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 #     ": " inside a plain value. YAML would read the lines after an open quote or bracket into
 #     one value, and quoted, escaped, tagged, anchored, aliased or explicit keys can spell "base"
 #     (or "version") without looking like it;
+#   - a plain key or value PyYAML types by YAML 1.1 rules and then cannot load (see ytype): = or
+#     <<, a 0b/0x integer with no digits, a decimal integer of more than 4300 digits, or one
+#     that starts with a date (an invalid date or time raises; valid ones FAIL too);
 #   - a document marker (--- or ...), other than one --- before the first key;
 #   - block structure YAML rejects: the first line not a key at column 0, a line that lines up
 #     with no open mapping or sequence, or one indented deeper than a line that already has a
@@ -123,6 +126,22 @@ read_base() {
         }
       }
       return 0
+    }
+    # ytype(s): why PyYAML cannot load the plain key or value s (its first line), or "". PyYAML
+    # types a plain scalar by YAML 1.1 rules, then raises on = and << (the value and merge types,
+    # which safe_load cannot build), a 0b or 0x integer with no digits, a decimal integer of more
+    # than 4300 digits (the Python int() limit; other bases are exempt) and an invalid date or time.
+    # Any plain scalar that starts with a date FAILs (fail-closed): this does not check calendars,
+    # and a plain value folded over lines can become a date and time ("2026-1-1" + "24:00:00").
+    function ytype(s,   t) {
+      if (s == "=" || s == "<<") return "has the plain value = or <<: PyYAML types it as a YAML 1.1 value or merge key and cannot load it; quote it"
+      if (s ~ /^[-+]?0[bx]_+$/) return "has a plain 0b or 0x integer with no digits: PyYAML cannot load it; quote it"
+      if (s ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]?-[0-9][0-9]?([Tt ]|$)/)
+        return "starts with a date (YYYY-M-D): YAML may read it as a date or time, and PyYAML cannot load an invalid one (2026-02-30, 24:00:00); quote it"
+      t = s; sub(/:.*/, "", t)
+      if (s ~ /^[-+]?[1-9][0-9_]*(:[0-5]?[0-9])*$/ && gsub(/[0-9]/, "", t) > 4300)
+        return "has a plain integer of more than 4300 digits: PyYAML cannot load it (Python int() limit); quote it"
+      return ""
     }
     function push(c, t, i) { sp++; stc[sp] = c; stt[sp] = t; sti[sp] = i }
     BEGIN { ind = -1; sp = -1; cont = -1 }
@@ -231,6 +250,9 @@ read_base() {
         if (stt[sp] == "m" && (nd || key == "")) stop("is not a \"key: value\" line, but the mapping above continues here")
         if (stt[sp] == "s" && !nd) stop("is not a \"- \" item, but the sequence above continues here")
       }
+      # The key and a plain value starting here (not continued: PyYAML types the whole value).
+      if (key != "" && ytype(key) != "") stop(ytype(key))
+      if (vt == "p" && ytype(v) != "") stop(ytype(v))
       for (i = 2; i <= nd; i++) push(dc[i], "s", 0)
       if (nd && key != "") push(kc, "m", 0)
       opn = 0; cont = -1
