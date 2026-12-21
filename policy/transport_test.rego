@@ -1161,6 +1161,33 @@ test_remote_add_empty_or_nonempty_value_expansions if {
 	}
 }
 
+# A reference nested in another is left as written (fail-closed), not cut at the inner "}". A
+# "$" in single quotes or after an escape character is text to BuildKit, so the value is not
+# empty. BuildKit fetched http://127.0.0.1:<port>/a.txt for ADD ${S:+${X}}http://... and
+# ADD ${S-${X}}http://... after ARG S=, and for ADD ${L:+http://...}a.txt after ARG N= and
+# ENV L='$N'.
+test_remote_add_nested_reference_fails_closed if {
+	every fixture in [
+		_add_after([_argi("S=")], [], "${S:+${X}}https://example.com/a.tgz"),
+		_add_after([_argi("S=")], [], "${S-${X}}https://example.com/a.tgz"),
+		_add_after([_argi("S=")], [concat("", ["--checksum=${S:+${D:-", _digest, "}}"])], "https://example.com/a.tgz"),
+		_add_after([_argi("E="), _argi("S=${E:+${X}}")], [], "${S}https://example.com/a.tgz"),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+}
+
+test_remote_add_literal_dollar_value_is_not_empty if {
+	every fixture in [
+		_add_after([_argi("N="), {"Cmd": "env", "Value": ["L", "'$N'", "="]}], [], "${L:+https://example.com/}a.tgz"),
+		_add_after([_argi("N="), _argi("L='${N}'")], [], "${L:+https://example.com/}a.tgz"),
+		_add_after([_argi("N="), _argi("L=\\$N")], [], "${L:+https://example.com/}a.tgz"),
+		_add_after([_argi("N="), _argi("L='$N'")], [concat("", ["--checksum=${L:-", _digest, "}"])], "https://example.com/a.tgz"),
+	] {
+		count(_tag(deny, "[no_remote_add]")) == 1 with input as fixture
+	}
+}
+
 test_allows_local_or_pinned_variable_add if {
 	every fixture in [
 		[_ubi_from, _argi("SRC=files/a.tgz"), {"Cmd": "add", "Flags": [], "Value": ["${SRC}", "/tmp/"]}],

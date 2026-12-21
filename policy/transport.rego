@@ -673,7 +673,10 @@ deny contains msg if {
 # base image or a parent stage, so ${PATH:+https://...} reads as the URL too, and ${U:-local}
 # as U itself. One the stage sets to "" is set and empty, as BuildKit reads it: after ARG S=,
 # ${S:+files/}https://... is the URL and ${S:+https://...}files/a.tgz the local file (one that
-# can be empty or not is read both ways). A local source with a variable later in it
+# can be empty or not is read both ways). A value with a "$" in single quotes or after an
+# escape character is not empty (ENV S='$X' then ${S:+https://...}a.tgz is the URL), and a
+# reference nested in another (${S:+${X}}https://...) is left as written, so the source may be
+# remote (fail-closed). A local source with a variable later in it
 # (files/app-${VERSION}.tgz) is not affected. A --build-arg override is not seen, nor an ENV
 # inherited from the base image or a parent stage for a variable the stage also declares with
 # ARG (the ENV wins at build time).

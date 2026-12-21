@@ -70,29 +70,34 @@ _from_indices := [i | some i, instr in input; instr.Cmd == "from"]
 # before the first FROM.
 _stage_of(i) := max(array.concat([-1], [j | some j in _from_indices; j <= i]))
 
-# ARG and ENV declarations as [index, kind, name, value, has_value], values as shell words (one
-# declaration per reading, shell_words). An ARG without a default has value "" and has_value
-# false. ONBUILD triggers declare nothing here: they run in a child build.
-_declarations contains [i, "env", name, w, true] if {
+# ARG and ENV declarations as [index, kind, name, value, has_value], values as written. An ARG
+# without a default has value "" and has_value false. ONBUILD triggers declare nothing here:
+# they run in a child build.
+_raw_declarations contains [i, "env", name, instr.Value[j + 1], true] if {
 	some i, instr in input
 	instr.Cmd == "env"
 	some j, name in instr.Value
 	j % 3 == 0
-	some w in shell_words(instr.Value[j + 1])
 }
 
-_declarations contains [i, "arg", parts[0], w, count(parts) > 1] if {
+_raw_declarations contains [i, "arg", parts[0], concat("=", array.slice(parts, 1, count(parts))), count(parts) > 1] if {
 	some i, instr in input
 	instr.Cmd == "arg"
 	some v in instr.Value
 	parts := split(v, "=")
-	some w in shell_words(concat("=", array.slice(parts, 1, count(parts))))
+}
+
+# The same with values as shell words: one declaration per reading (shell_words).
+_declarations contains [i, kind, name, w, has_value] if {
+	some [i, kind, name, raw, has_value] in _raw_declarations
+	some w in shell_words(raw)
 }
 
 # The values variable n can have at instruction i, as [index of the declaration, value]: every
 # earlier ARG default or ENV value for n in i's stage, and the global ARG defaults for n when
-# the stage redeclares ARG n. All of them, not only the last, so "can it be X" errs towards
-# yes. A --build-arg override is not seen.
+# the stage redeclares ARG n without a default (BuildKit gives an ARG with a default its own,
+# and one without the global default). All of them, not only the last, so "can it be X" errs
+# towards yes. A --build-arg override is not seen.
 _values_at(n, i) := {[j, v] | some [j, _, m, v, true] in _declarations; m == n; _visible(n, j, i)}
 
 _visible(_, j, i) if {
@@ -103,7 +108,7 @@ _visible(_, j, i) if {
 _visible(n, j, i) if {
 	_stage_of(j) == -1
 	_stage_of(i) != -1
-	some [k, "arg", m, _, _] in _declarations
+	some [k, "arg", m, _, false] in _declarations
 	m == n
 	k < i
 	_stage_of(k) == _stage_of(i)
@@ -120,9 +125,10 @@ declared_at(n, i) if {
 # BuildKit's ${N:-w} and ${N:+w} test whether N is unset or empty, ${N-w} and ${N+w} only whether
 # it is unset: after ARG U=, USER ${U:+1001}0 and USER ${U-1001}0 build Config.User=0, and
 # ${U+1001}0 and ${U:-1001}0 build 10010 (Docker 29.9, buildx 0.39). A variable with a value in
-# scope is set, even to "" (ARG N=, ENV N=, N="" or N='', a global ARG N= the stage redeclares,
-# or a reference to an empty value). So _ref_choices needs to know whether each value can be
-# empty ("e") or non-empty ("n"), read through its own references, each where it was written.
+# scope is set, even to "" (ARG N=, ENV N=, N="" or N='', a global ARG N= the stage redeclares
+# with no default, or a reference to an empty value). So _ref_choices needs to know whether each
+# value can be empty ("e") or non-empty ("n"), read through its own references, each where it
+# was written.
 #
 # _kinds holds that for every ARG default and ENV value, as [index, value, kind]. A value's
 # references point only at earlier declarations, so each round settles one more link of a
@@ -130,9 +136,25 @@ declared_at(n, i) if {
 # rounds, as expand_segments takes eight steps. A longer chain keeps both kinds (fail-closed).
 _kinds := _kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_round(_kinds_init))))))))
 
-_kinds_init := {[j, v, k] | some [j, _, _, v, true] in _declarations; some k in _text_kinds(v)}
+_kinds_init := {[j, v, k] | some [j, _, _, v, true] in _declarations; some k in _value_kinds(j, v, _text_kinds(v))}
 
-_kinds_round(prev) := {[j, v, k] | some [j, _, _, v, true] in _declarations; some k in _word_kinds(v, j, prev)}
+_kinds_round(prev) := {[j, v, k] | some [j, _, _, v, true] in _declarations; some k in _value_kinds(j, v, _word_kinds(v, j, prev))}
+
+# A value written with a "$" BuildKit takes as text (_literal_dollar_values) holds that "$", so
+# it can be non-empty whatever its references read as.
+_value_kinds(j, v, kinds) := kinds | {"n" | [j, v] in _literal_dollar_values}
+
+# The readings [index, value] of each ARG default and ENV value written with a "$" in single
+# quotes, or right after an escape character (a backslash, or a backtick for a "# escape=`"
+# directive), in double quotes or not: BuildKit takes that "$" as text (ENV U='${X}' is the
+# four characters ${X}), but shell_word drops the quotes or the escape, and _word_tokens then
+# reads a reference there. Read generously (a "'" anywhere before a "$" counts), which only adds
+# the non-empty kind.
+_literal_dollar_values contains [i, w] if {
+	some [i, _, _, raw, true] in _raw_declarations
+	regex.match("'[^']*\\$|[\\\\`]\\$", raw)
+	some w in shell_words(raw)
+}
 
 # A word whose text does not show what is text and what is a reference can be either: one with
 # a "$" that starts no reference _word_tokens reads ($1 and $@ are references BuildKit reads as
@@ -239,7 +261,7 @@ _value_can_be_nonempty(c) if [c[0], c[1], "n"] in _kinds
 # values, an empty one included; ${N:+w} gives w if a value can be non-empty, and "" if one can
 # be empty; ${N+w} gives w. A variable that can be empty or not gives both (fail-closed), and
 # under ${N:-w} a value that can come out either way is kept as well as w, so its empty
-# reading shows up too.
+# reading shows up too. A reference with another nested in it is not expanded (_nested_ref).
 #
 # A variable this file gives no value at i may still have one: the base image's ENV (every UBI
 # image sets container and PATH) or a parent stage's (FROM a stage inherits its ENV). So, for
@@ -284,15 +306,22 @@ _ref_choices(r, i) := {[i, ""], [i, r[2]]} if {
 _word_tokens(s) := regex.find_n(`\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\})|[^$]+|\$`, s, -1)
 
 # What one token written at instruction i can expand to; empty for text, and for a reference
-# this file gives no value or that is in a form lead_ref does not read.
-_token_choices(t, i) := _ref_choices(r, i) if {
-	r := lead_ref(t)
-	r[3] == t
-}
+# this file gives no value, that is in a form lead_ref does not read, or that has another nested
+# in it.
+_token_choices(t, i) := _ref_choices(lead_ref(t), i) if _is_ref_token(t)
 
 _token_choices(t, i) := set() if not _is_ref_token(t)
 
-_is_ref_token(t) if lead_ref(t)[3] == t
+_is_ref_token(t) if {
+	lead_ref(t)[3] == t
+	not _nested_ref(t)
+}
+
+# A reference with another nested in it (${U:+${V}}0) is one word to BuildKit, but _word_tokens
+# ends it at the inner "}": its operator's word would be cut short (${V) and a stray "}" left as
+# text after it ("}0", which no rule reads as root or as a URL). So it is not expanded: the word
+# keeps it as written, and each rule reads the "$" left in it as unresolved (fail-closed).
+_nested_ref(t) if regex.match(`^\$\{[^}]*\$\{`, t)
 
 # A partly expanded word is a list of [index, text] segments, each to be read at the
 # instruction its text was written in. One step expands the first reference, in any segment,

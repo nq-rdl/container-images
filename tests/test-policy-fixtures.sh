@@ -39,6 +39,15 @@
 #     ARG E=|ARG U=${E}|USER ${U:-1001}0 nonroot-empty-value-allowed-* case and
 #     transport-add-empty-value-local-or-pinned; reading $1 or a nested ${A:-${B}} as text (no
 #     helpers._opaque) fails the matching nonroot-empty-value-expansion-* cases;
+#   - expanding a reference with another nested in it (no helpers._nested_ref in
+#     helpers._is_ref_token) fails the ${U:+${V}}0, ${U-${V}}root, ${U:+${V:-1001}}0,
+#     ${U:+${V:-0}}, ${U:-${V}} and ARG U=${A:-${B}} nonroot-empty-value-expansion-* cases and
+#     transport-add-empty-value-expansions; reading a value with a "$" in single quotes or after
+#     an escape character only as its references give it (no helpers._literal_dollar_values in
+#     helpers._value_kinds) fails the ENV U='${X}' and ARG U='$X' nonroot-empty-value-expansion-*
+#     cases and transport-add-empty-value-expansions; letting a global ARG default reach a stage
+#     through an ARG there that has a default (helpers._visible) fails
+#     nonroot-empty-value-allowed-global-arg-stage-default;
 #   - accepting any unresolved USER in a chained image, not only a bare reference to a variable
 #     the stage does not declare, fails nonroot-chained-USER___NB_UID_0 and
 #     nonroot-chained-ARG_NB_UID_USER___NB_UID_; testing the declaration at the USER, not
@@ -314,7 +323,7 @@ $(printf '%s\n' "$form" | tr '|' '\n')
 EOF
 done
 
-# A global ARG U= that the stage redeclares is empty there too.
+# A global ARG U= that the stage redeclares with no default is empty there too.
 run_case nonroot-empty-value-expansion-global-arg policy-fixture <<EOF
 ARG U=
 FROM ${UBI}
@@ -331,6 +340,41 @@ FROM ${UBI}
 $(printf '%s\n' "$form" | tr '|' '\n')
 EOF
 done
+
+# A reference nested in another (${U:+${V}}), in USER or in a value it reads, is left as
+# written (fail-closed): the tokenizer would end the outer reference at the inner "}" and leave
+# a stray "}" as text. A "$" in single quotes or after an escape character is text to BuildKit,
+# so a value that holds one is not empty. BuildKit gives Config.User=0, root or "" for each.
+# shellcheck disable=SC2016
+for form in 'ARG U=|USER ${U:+${V}}0' 'ARG U=|USER ${U-${V}}root' 'ENV U=|USER ${U:+${V}}0' \
+    'ARG U=""|USER ${U:+${V:-1001}}0' 'ARG U=|USER ${U:+${V:-0}}' 'ARG U=0|USER ${U:-${V}}' \
+    'ARG A=0|ARG U=${A:-${B}}|USER ${U}' "ARG X=|ENV U='\${X}'|USER \${U:+r}oot" \
+    "ARG X=|ARG U='\$X'|USER \${U:+r}oot" 'ARG X=|ENV U="\$X"|USER ${U:+r}oot'; do
+  run_case "nonroot-empty-value-expansion-$(printf '%s' "$form" | tr -c 'A-Za-z0-9' '_')" policy-fixture <<EOF
+FROM ${UBI}
+$(printf '%s\n' "$form" | tr '|' '\n')
+# expect: [nonroot_user]
+EOF
+done
+
+# A global ARG default reaches a stage only through an ARG there with no default: after ARG U=
+# and, in the stage, ARG U=x, BuildKit builds USER ${U:+1001} as 1001; a later bare ARG U reads
+# the global "" again, and BuildKit builds "" (root).
+run_case nonroot-empty-value-allowed-global-arg-stage-default policy-fixture <<EOF
+ARG U=
+FROM ${UBI}
+ARG U=x
+USER \${U:+1001}
+EOF
+
+run_case nonroot-empty-value-expansion-global-arg-after-stage-default policy-fixture <<EOF
+ARG U=
+FROM ${UBI}
+ARG U=x
+ARG U
+# expect: [nonroot_user]
+USER \${U:+1001}
+EOF
 
 # In a chained image, ${NB_UID:-1000} is the parent's NB_UID or 1000.
 run_case nonroot-variable-chained-default policy-fixture <<'EOF'
@@ -891,7 +935,9 @@ EOF
 
 # A variable the stage sets to the empty string is set and empty: ${C:+digest} and ${C-digest}
 # leave --checksum empty (BuildKit fetches the file unchecked), ${S:+files/}https://... is the
-# URL, and ${T:-url} and ${T+url} are the URL.
+# URL, and ${T:-url} and ${T+url} are the URL. A nested ${N:+${X}} or ${N-${X}} is left as
+# written (it may be "", and BuildKit then fetches the URL), and L='$N' or M=\$N is not empty
+# (BuildKit fetches the URL after ${L:+...}).
 run_case transport-add-empty-value-expansions policy-fixture <<EOF
 FROM ${UBI}
 ARG C=
@@ -910,6 +956,16 @@ ADD \${T:-https://example.com/d.tgz} /tmp/
 ADD \${T+https://example.com/e.tgz} /tmp/
 # expect: [no_remote_add]
 ADD --checksum=\${T:+sha256:${SUM}} ["https://example.com/f.tgz", "/tmp/"]
+ARG N=
+# expect: [no_remote_add]
+ADD \${N:+\${X}}https://example.com/g.tgz /tmp/
+# expect: [no_remote_add]
+ADD \${N-\${X}}https://example.com/h.tgz /tmp/
+ENV L='\$N' M=\\\$N
+# expect: [no_remote_add]
+ADD \${L:+https://example.com/}i.tgz /tmp/
+# expect: [no_remote_add]
+ADD \${M:+https://example.com/}j.tgz /tmp/
 USER 1001
 EOF
 

@@ -88,7 +88,8 @@ _from_chained := {"Cmd": "from", "Value": ["${BASE_CONTAINER}"]}
 _base_arg := _nr_arg("BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:1.0.0@sha256:abc")
 
 # A variable USER is resolved from the ARG defaults and ENV values its stage can see (global
-# ARG defaults only through an ARG redeclared in the stage), following references between them.
+# ARG defaults only through an ARG the stage redeclares with no default), following references
+# between them.
 test_denies_variable_that_resolves_to_root if {
 	every fixture in [
 		[_from_ubi, _nr_arg("U=root"), _user("${U}")],
@@ -164,10 +165,11 @@ test_unset_variable_expands_both_ways if {
 }
 
 # A variable the file sets to the empty string is set and empty, however the empty value is
-# written (U=, U="", U=''), in an ARG or an ENV, a global ARG U= the stage redeclares, or at the
-# end of a chain of references. BuildKit (Docker 29.9, buildx 0.39) then reads ${U:+w} as "" and
-# ${U-w} as "", but ${U+w} and ${U:-w} as w: after ARG U=, USER ${U:+1001}0 and USER ${U-1001}0
-# build Config.User=0, USER ${U+1001}0 and USER ${U:-1001}0 build 10010.
+# written (U=, U="", U=''), in an ARG or an ENV, a global ARG U= the stage redeclares with no
+# default, or at the end of a chain of references. BuildKit (Docker 29.9, buildx 0.39) then
+# reads ${U:+w} as "" and ${U-w} as "", but ${U+w} and ${U:-w} as w: after ARG U=, USER
+# ${U:+1001}0 and USER ${U-1001}0 build Config.User=0, USER ${U+1001}0 and USER ${U:-1001}0
+# build 10010.
 _empty_u := [
 	[_from_ubi, _nr_arg("U=")],
 	[_from_ubi, _nr_env("U", "")],
@@ -234,6 +236,64 @@ test_nonempty_value_expands_one_way if {
 	# A set variable never reads as ${U-w}'s w, nor an empty one as ${U:+w}'s.
 	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_env("U", "1001"), _user("${U-0}")]
 	count(_nr(deny)) == 0 with input as [_from_ubi, _nr_arg("U="), _user("${U:+r}oot")]
+}
+
+# A reference nested in another (${U:+${V}}) is one word to BuildKit, but the tokenizer would
+# end the outer reference at the inner "}" and leave a stray "}" as text, so it is left as
+# written and USER is denied (fail-closed). BuildKit gives Config.User=0 for USER ${U:+${V}}0
+# and USER ${U-${V}}0 after ARG U= (root for ${U-${V}}root), "" for USER ${U:+${V:-0}}, and 0
+# for USER ${U:-${V}} after ARG U=0 and for USER ${U} after ARG A=0 and ARG U=${A:-${B}}.
+test_nested_reference_in_user_fails_closed if {
+	every fixture in [
+		[_from_ubi, _nr_arg("U="), _user("${U:+${V}}0")],
+		[_from_ubi, _nr_arg("U="), _user("${U-${V}}0")],
+		[_from_ubi, _nr_arg("U="), _user("${U-${V}}root")],
+		[_from_ubi, _nr_env("U", ""), _user("${U:+${V}}0")],
+		[_from_ubi, _nr_arg("U=\"\""), _user("${U:+${V:-1001}}0")],
+		[_from_ubi, _nr_arg("U="), _user("${U:+${V:-0}}")],
+		[_from_ubi, _nr_arg("U=0"), _user("${U:-${V}}")],
+		[_from_ubi, _nr_arg("U=0"), _user("${U:?${V}}")],
+		[_base_arg, _from_chained, _nr_arg("U="), _user("${U:+${NB_UID}}")],
+	] {
+		count(_nr(deny)) == 1 with input as fixture
+	}
+}
+
+test_nested_reference_in_value_fails_closed if {
+	every fixture in [
+		[_from_ubi, _nr_arg("A=0"), _nr_arg("U=${A:-${B}}"), _user("${U}")],
+		[_from_ubi, _nr_arg("A="), _nr_env("U", "${A:+${B}}0"), _user("${U}")],
+		[_from_ubi, _nr_arg("A="), _nr_arg("U=${A-${B}}root"), _user("$U")],
+	] {
+		count(_nr(deny)) == 1 with input as fixture
+	}
+}
+
+# A "$" in single quotes, or after an escape character, is text to BuildKit, so a value that
+# holds one is never empty, though its quotes or escape come off and the rest reads as a
+# reference. After ARG X=, ENV U='${X}' (or '$X', \$X, "\$X") then USER ${U:+r}oot builds
+# Config.User=root.
+test_literal_dollar_value_is_not_empty if {
+	every pre in [
+		[_from_ubi, _nr_arg("X="), _nr_env("U", "'${X}'")],
+		[_from_ubi, _nr_arg("X="), _nr_env("U", "'$X'")],
+		[_from_ubi, _nr_arg("X="), _nr_arg("U='$X'")],
+		[_from_ubi, _nr_arg("X="), _nr_env("U", "\\$X")],
+		[_from_ubi, _nr_arg("X="), _nr_arg("U=\"\\$X\"")],
+		[_from_ubi, _nr_arg("X="), _nr_arg("V='$X'"), _nr_env("U", "${V}")],
+	] {
+		count(_nr(deny)) == 1 with input as array.concat(pre, [_user("${U:+r}oot")])
+	}
+}
+
+# A global ARG default reaches a stage only through an ARG there that has no default: BuildKit
+# takes the stage's own default otherwise. After a global ARG U= and ARG U=x in the stage, USER
+# ${U:+1001} builds Config.User=1001; a later bare ARG U reads the global "" again (User "").
+test_global_default_only_through_a_bare_redeclaration if {
+	count(_nr(deny)) == 0 with input as [_nr_arg("U="), _from_ubi, _nr_arg("U=x"), _user("${U:+1001}")]
+	count(_nr(deny)) == 0 with input as [_nr_arg("U=0"), _from_ubi, _nr_arg("U=1001"), _user("${U}")]
+	count(_nr(deny)) == 1 with input as [_nr_arg("U="), _from_ubi, _nr_arg("U=x"), _nr_arg("U"), _user("${U:+1001}")]
+	count(_nr(deny)) == 1 with input as [_nr_arg("U=0"), _from_ubi, _nr_arg("U=1001"), _nr_arg("U"), _user("${U}")]
 }
 
 # A chained image's variables can come from the parent's ENV (NB_UID in the notebook chain),
