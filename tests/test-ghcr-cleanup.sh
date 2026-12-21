@@ -34,7 +34,8 @@
 # keep-superseded, the tag re-check, the failed-parent skip, the busy re-check, the post-apply
 # verify, the pin-regex boundary, the 404 skip or the name/directory check fails a case.
 # (p) was added red: when grep could not read a pin file the script planned without pins and
-# deleted pinned 112/113 (exit 0); it now aborts the package.
+# deleted pinned 112/113 (exit 0); it now aborts the package. (c)'s plan-snapshot check was
+# added red too: the plan file got `applied` only after the last package had been applied.
 #
 # (w) checks .github/workflows/ghcr-cleanup.yml statically: schedule + dispatch, apply defaults
 # to false, permissions {} with packages: write as the only write scope, a non-cancelling
@@ -228,6 +229,7 @@ cat > "$BIN/gh" <<'STUB'
 #   GH_BUSY_AFTER_PLAN=1     ...but only once a package versions listing has been requested
 #   GH_RUNS_FAIL=1           workflow-runs queries fail (HTTP 500)
 #   GH_FAIL_DELETE_IDS="a b" DELETE of these version ids fails with HTTP 403
+#   GH_SNAPSHOT_PLAN=<file>  each DELETE first copies <file> to $STUB_STATE/plan-at-delete.<pkg>.<id>.json
 set -euo pipefail
 FIX="${STUB_FIXTURES:?}"; STATE="${STUB_STATE:?}"; ORG="${STUB_ORG:?}"
 printf '%s\n' "$*" >> "$STATE/gh.log"
@@ -272,6 +274,9 @@ case "$method $path" in
     for f in ${GH_FAIL_DELETE_IDS:-}; do
       if [ "$f" = "$id" ]; then echo '{"message":"Forbidden"}'; echo "gh: Forbidden (HTTP 403)" >&2; exit 1; fi
     done
+    if [ -n "${GH_SNAPSHOT_PLAN:-}" ] && [ -f "$GH_SNAPSHOT_PLAN" ]; then
+      cp "$GH_SNAPSHOT_PLAN" "$STATE/plan-at-delete.${pkg}.${id}.json"
+    fi
     printf '%s %s %s\n' "$pkg" "$id" "$dig" >> "$STATE/deleted.log" ;;
   *) echo "stub gh: unsupported: $method $path" >&2; exit 2 ;;
 esac
@@ -339,7 +344,7 @@ PLAN="$STATE/plan.json"
 run_purge() {
   local rc=0 org="${GHCR_ORG:-$ORG}"
   : > "$STATE/gh.log"; : > "$STATE/crane.log"; : > "$STATE/deleted.log"
-  rm -f "$STATE"/count.* "$PLAN"
+  rm -f "$STATE"/count.* "$STATE"/plan-at-delete.* "$PLAN"
   OUTPUT=$(cd "${RUN_REPO:-$REPO}" && \
     PATH="$BIN:$PATH" STUB_FIXTURES="$FIX" STUB_STATE="$STATE" STUB_ORG="$org" \
     GHCR_ORG="$org" NOW_EPOCH="$NOW" bash "$SCRIPT" "$@" 2>&1) || rc=$?
@@ -421,8 +426,8 @@ check "(b) only the named packages are listed" \
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== (c) --apply ==="
-GITHUB_STEP_SUMMARY="$STATE/summary.md" run_purge --apply --package multi-ubi9 --package single-ubi9 \
-  --keep-superseded 0 --plan-out "$PLAN"
+GITHUB_STEP_SUMMARY="$STATE/summary.md" GH_SNAPSHOT_PLAN="$PLAN" run_purge --apply --package multi-ubi9 \
+  --package single-ubi9 --keep-superseded 0 --plan-out "$PLAN"
 check "(c) exit 0" "$RC" 0
 check "(c) DELETE set == plan (multi-ubi9)" "$(sorted "$(deleted_ids multi-ubi9)")" "$MULTI_DEL"
 check "(c) DELETE order == plan order" "$(deleted_ids multi-ubi9)" "$(plan_delete multi-ubi9)"
@@ -431,6 +436,10 @@ else fail_case "(c) DELETE log: parents before children (order: $(deleted_ids mu
 check "(c) single-ubi9 DELETE 202" "$(deleted_ids single-ubi9)" 202
 check "(c) plan records what was deleted" "$(plan_field multi-ubi9 '.applied.deleted | length')" 7
 check "(c) post-apply verify ok" "$(plan_field multi-ubi9 .applied.verify)" ok
+# A run cancelled or timed out mid-apply still leaves (and uploads) the ids already deleted.
+check "(c) plan file already lists multi-ubi9's deletions when single-ubi9's start" \
+  "$(jq -r '.packages[] | select(.package == "multi-ubi9") | .applied.deleted | length' \
+      "$STATE/plan-at-delete.single-ubi9.202.json" 2>/dev/null || true)" 7
 check_grep "(c) restore hint printed" "versions/<id>/restore|/restore"
 if grep -q 'multi-ubi9' "$STATE/summary.md" 2>/dev/null && grep -q '^|' "$STATE/summary.md"; then
   pass_case "(c) per-package table written to GITHUB_STEP_SUMMARY"

@@ -23,7 +23,7 @@
 #     --min-age-days N    keep untagged versions active within N days (default 30, minimum 1)
 #     --keep-superseded N keep the newest N superseded builds (default 1)
 #     --max-delete N      abort a package that would lose more than N versions (default 100)
-#     --plan-out FILE     write the plan (and, with --apply, what was deleted) as JSON
+#     --plan-out FILE     write the plan as JSON (with --apply, updated per package with what was deleted)
 #
 # Allowlist: `name:` of every images/*/image.yaml whose directory has a Containerfile (it must
 # equal the directory name, which build.yml publishes), plus the {service} alias of each
@@ -374,8 +374,11 @@ if [ "$APPLY" = 1 ]; then
     [ "$(jq -r '.status == "ok" and (.delete | length) > 0' "$WORK/$pkg/plan.json")" = true ] || continue
     echo "== apply ${pkg}"
     apply_package "$pkg"
+    # Per package, so a run cancelled or timed out mid-apply still leaves (and the workflow still
+    # uploads) the ids of every package it finished. A package cut off mid-way has no `applied`:
+    # its `delete` list is then the superset to restore from.
+    write_plan
   done
-  write_plan
 fi
 
 # ---------------------------------------------------------------------------------------------
