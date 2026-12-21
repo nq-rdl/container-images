@@ -40,7 +40,9 @@ fail_case() { echo "FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 echo "=== static: one platform implementation (no '.architecture' outside scripts/lib) ==="
 # Platform strings are built only in scripts/lib/platforms.jq. Any other jq that reads
 # `.architecture` in a workflow, test or script is a second implementation drifting from it.
-hits=$(cd "$REPO_ROOT" && grep -rnF --include='*.sh' --include='*.yml' --include='*.yaml' --include='*.jq' \
+# `cd || exit 1` (not `cd && grep ... || true`): a failed cd must abort, not read as "no hits".
+hits=$(cd "$REPO_ROOT" || exit 1
+       grep -rnF --include='*.sh' --include='*.yml' --include='*.yaml' --include='*.jq' \
          --exclude="$(basename "$0")" '.architecture' .github tests scripts | grep -v '^scripts/lib/' || true)
 if [ -z "$hits" ]; then
   pass_case "static: no '.architecture' outside scripts/lib"
