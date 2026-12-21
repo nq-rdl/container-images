@@ -21,17 +21,18 @@
 #   - emptying policy_waivers in policy/waivers.rego fails the waived-* cases;
 #   - dropping UID 0 from the root-user check in nonroot_user.rego fails nonroot-root-user;
 #   - reading USER without helpers.shell_word fails the nonroot-quoted-root-* cases, and
-#     without helpers.expand_word fails nonroot-variable-root and nonroot-variable-unset;
+#     without helpers.expand_word fails nonroot-variable-user and nonroot-variable-chain;
 #   - reducing the curl rule in transport.rego to a bare "-k" fails transport-violations;
 #   - dropping "/" from the curl command prefix, or the quote handling in its argument scan,
 #     fails transport-violations or transport-near-misses;
 #   - removing the *_proxy exemption in transport.rego fails transport-near-misses;
 #   - joining exec-form RUN arguments with plain spaces fails transport-exec-form;
 #   - reading only the RUN text as written (no word-by-word view) fails
-#     transport-quoted-options and transport-delimiters;
+#     transport-quoted-options;
 #   - starting --insecure only after whitespace fails transport-delimiters (the ENV line);
-#   - testing the ADD source as written (no helpers.shell_word or helpers.expand_word) fails
-#     transport-add-forms and transport-add-variables;
+#   - testing a shell-form ADD source with its quotes (no helpers.shell_word) fails
+#     transport-add-forms; not expanding its variables (no helpers.expand_word) fails
+#     transport-add-variables-local;
 #   - matching trusted-host, GIT_SSL_NO_VERIFY or tls-no-verify by name alone fails
 #     transport-hardening-commands;
 #   - exempting a whole RUN that assigns a *_proxy variable fails transport-violations;
@@ -377,7 +378,8 @@ USER 1001
 EOF
 
 # An ADD source that starts with a variable is resolved from the ARG and ENV values its stage
-# sees; one this stage does not set may be remote and fails closed.
+# sees; one this stage does not set may be remote and fails closed. Denied and allowed forms
+# are separate cases, so a miss and a false finding cannot cancel out in the count.
 run_case transport-add-variables policy-fixture <<EOF
 ARG BASE_URL=https://example.com
 FROM ${UBI}
@@ -389,8 +391,14 @@ ARG BASE_URL
 ADD "\${BASE_URL}/b.tgz" /tmp/
 # expect: [no_remote_add]
 ADD \${UNSET_URL} /tmp/
-ARG SRC=files/c.tgz
+USER 1001
+EOF
+
+run_case transport-add-variables-local policy-fixture <<EOF
+FROM ${UBI}
+ARG SRC=files/c.tgz ARCHIVE_URL=https://example.com/a.tgz
 ADD \${SRC} /tmp/
+ADD "\${SRC}" /tmp/d.tgz
 ADD files/app-\${UNSET_VERSION}.tgz /tmp/
 ADD --checksum=sha256:${SUM} \${ARCHIVE_URL} /tmp/
 USER 1001
