@@ -20,10 +20,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # pixi.lock pins the conftest that `pixi run policy-check` uses; the next step installs
+      # CI's own. Stop before downloading it if the two versions differ, or if the checksum
+      # comment names another version. Then run the checker on its drifted fixtures.
+      - name: Check the conftest pin matches pixi.lock
+        run: |
+          bash tests/test-conftest-version-sync.sh
+          bash tests/test-conftest-version-sync.sh --self-test
+
       - name: Install conftest
         run: |
           set -euo pipefail
-          # Keep in step with the conftest version in pixi.lock.
+          # Keep in step with the conftest version in pixi.lock (the step above checks it).
           CONFTEST_VERSION=0.68.0
           # SHA-256 of conftest_0.68.0_Linux_x86_64.tar.gz from the release's checksums.txt.
           CONFTEST_SHA256=6b17eb541b1f9389aa05df651f42ee899609c96802609977a9ef2479e37611b3

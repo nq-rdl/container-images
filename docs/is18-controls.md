@@ -45,6 +45,9 @@ Links: [IS18](https://www.forgov.qld.gov.au/information-technology/queensland-go
 `images/`, `policy/`, `tests/`, `pyproject.toml` or `pixi.lock`, and again on `main` after
 merge. It has a `paths:` filter, so it cannot be a required status check (see
 [branch-protection.md](branch-protection.md)).
+Before it installs its own conftest, it checks that the pinned `CONFTEST_VERSION`, and the
+tarball its checksum comment names, match the conftest in `pixi.lock`
+(`pixi run test-conftest-version-sync`).
 Every IS18 / DES / Essential Eight rule message starts with its rule id, for example
 `[nonroot_user]`. The older `base_image.rego`, `labels.rego` and `image-meta/tags.rego`
 messages have no prefix.

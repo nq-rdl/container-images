@@ -178,6 +178,7 @@ pixi run policy-verify             # rego unit tests for the policies (policy/**
 pixi run policy-check-containerfiles # Containerfile policies only
 pixi run policy-check-image-meta   # image.yaml tags, owners and support.status/eol checks
 pixi run policy-check-workflow-tags # build workflow tag compliance
+pixi run test-conftest-version-sync # policy.yml's pinned conftest matches pixi.lock
 pixi run lint-changie              # changie fragment length (fragments added on this branch)
 pixi run lint-containerfiles       # hadolint only
 pixi run pre-commit-run            # all pre-commit hooks
