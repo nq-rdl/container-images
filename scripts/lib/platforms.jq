@@ -26,37 +26,75 @@ def canonical:
   | [$os, .[0]] + (if .[1] == "" then [] else [.[1]] end)
   | join("/");
 
+# component_problem: one platform component (os, architecture or variant) -> null when it is a
+# non-empty string without whitespace, control characters or "/", else what is wrong with it.
+# Platforms travel as "os/arch[/variant]" strings, space-separated in a list, so a component with
+# a space or a "/" would read as another platform or another component. Code points, not regex.
+def component_problem:
+  if type != "string" then "is not a string"
+  elif . == "" then "is empty"
+  elif any(explode[]; . <= 32 or . == 127) then "contains whitespace or a control character"
+  elif any(explode[]; . == 47) then "contains \"/\""
+  else null end;
+
 # canonical_platform($side): "os/arch[/variant]" string -> canonical form. Errors on anything
-# else, naming $side ("wanted" for a platform from image.yaml, "index" for one from the registry's
-# index) so the caller's message blames the right source.
+# else (a part that is empty or fails component_problem), naming $side ("wanted" for a platform
+# from image.yaml, "index" for one from the registry's index) so the caller's message blames the
+# right source. The platform is shown as JSON, so a tab or newline in it is visible.
 def canonical_platform($side):
   split("/") as $p
-  | if ($p | length) < 2 or ($p | length) > 3 or any($p[]; . == "")
-    then error("invalid \($side) platform \"\(.)\" (want os/arch[/variant])")
+  | if ($p | length) < 2 or ($p | length) > 3 or any($p[]; component_problem != null)
+    then error("invalid \($side) platform \(tojson) (want os/arch[/variant] without whitespace)")
     else {os: $p[0], architecture: $p[1], variant: ($p[2] // "")} | canonical end;
 
 # is_attestation: an index entry that is not a runnable image: buildx provenance/SBOM manifests,
 # listed as unknown/unknown and annotated vnd.docker.reference.type=attestation-manifest.
 def is_attestation:
-  (.platform.os == "unknown" and .platform.architecture == "unknown")
+  ((.platform | type) == "object"
+   and .platform.os == "unknown" and .platform.architecture == "unknown")
   or ((.annotations | type) == "object"
       and .annotations["vnd.docker.reference.type"] == "attestation-manifest");
 
+# entry_platform($i): the .platform of index entry manifests[$i] -> "os/arch[/variant]" exactly as
+# the index spells it, or nothing when the entry has no platform: .platform missing or null, or
+# neither os nor architecture set. A component is unset when it is missing, null or "" (Go's
+# encoding/json writes an unset field as ""); an unset variant means no variant.
+# Errors (fail-closed, naming the index side): a platform that is not an object, only one of os and
+# architecture set, or a set component that fails component_problem (e.g. a non-string variant).
+def entry_platform($i):
+  def unset: . == null or . == "";
+  def bad($why): error("has an invalid index platform at manifests[\($i)]: \($why)");
+  if . == null then empty
+  elif type != "object" then bad("platform \(tojson) is not an object")
+  elif (.os | unset) and (.architecture | unset) then empty
+  else
+    . as $pf
+    | [ ("os", "architecture", "variant") as $k
+        | $pf[$k]
+        | if unset then
+            (if $k == "variant" then empty
+             else bad("\($k) is missing or empty (platform \($pf | tojson))") end)
+          else
+            component_problem as $why
+            | if $why == null then . else bad("\($k) \(tojson) \($why)") end
+          end ]
+    | join("/")
+  end;
+
 # index_platforms: manifest JSON -> sorted, unique runnable platforms of an image index, each
-# "os/arch[/variant]" exactly as the index spells it (variant only when non-empty). Attestation
-# entries and entries without an os and architecture are left out.
-# Errors (fail-closed): not an index or an empty one; no runnable entry left.
+# "os/arch[/variant]" exactly as the index spells it (variant only when set). Attestation entries
+# and platform-less entries (see entry_platform) are left out.
+# Errors (fail-closed): not an index or an empty one; an entry that is not an object; a malformed
+# platform (see entry_platform); no runnable entry left.
 def index_platforms:
   if type == "object" and (.manifests | type) == "array" and (.manifests | length) > 0 then
-    [ .manifests[]
-      | select(type == "object" and (.platform | type) == "object")
+    [ range(0; .manifests | length) as $i
+      | .manifests[$i]
+      | if type == "object" then .
+        else error("has an invalid index entry at manifests[\($i)]: \(tojson) is not an object") end
       | select(is_attestation | not)
       | .platform
-      | select((.os | type) == "string" and .os != ""
-               and (.architecture | type) == "string" and .architecture != "")
-      | [.os, .architecture]
-        + (if (.variant | type) == "string" and .variant != "" then [.variant] else [] end)
-      | join("/") ]
+      | entry_platform($i) ]
     | unique
     | if length == 0
       then error("lists no runnable platforms (only attestation or unknown entries)")

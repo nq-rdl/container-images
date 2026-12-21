@@ -21,17 +21,23 @@
 #       Reads one manifest (crane manifest output) on stdin. On success prints the runnable
 #       platforms of the image index on one line: space-separated, sorted, unique, each
 #       os/arch[/variant] exactly as the index spells it. Attestation entries (unknown/unknown,
-#       or annotated vnd.docker.reference.type=attestation-manifest) are left out.
-#       Status 1 on a non-JSON input, a non-index, an empty index or an index with no runnable
-#       entry ("is not a non-empty image index", "lists no runnable platforms (...)").
+#       or annotated vnd.docker.reference.type=attestation-manifest) and platform-less entries
+#       (no platform, or neither os nor architecture set) are left out. A platform component that
+#       is set (not missing, null or "") must be a non-empty string without whitespace, control
+#       characters or "/"; os and architecture must be set together.
+#       Status 1 on a non-JSON input, a non-index, an empty index, an index with no runnable
+#       entry ("is not a non-empty image index", "lists no runnable platforms (...)"), or an
+#       entry that is not an object or whose platform is malformed ("has an invalid index entry
+#       at manifests[N]: ...", "has an invalid index platform at manifests[N]: ...").
 #
 #   missing_platforms "<have>" <want>...
 #       <have> is index_platforms output. Prints, one per line and once, each wanted platform
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
 #       Platforms compare in canonical form: arm64 = arm64/v8, arm = arm/v7, amd64 = amd64/v1,
 #       aarch64 = arm64, x86_64 = amd64, case-insensitively; arm/v6 is not arm/v7.
-#       Status 1 on a platform that is not os/arch[/variant]; the reason says which side it came
-#       from: 'invalid wanted platform "..."' (a <want>) or 'invalid index platform "..."' (<have>).
+#       Status 1 on a platform that is not os/arch[/variant] or has whitespace or a control
+#       character in a part; the reason says which side it came from: 'invalid wanted platform
+#       "..."' (a <want>) or 'invalid index platform "..."' (<have>), the platform shown as JSON.
 
 _PLATFORMS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 

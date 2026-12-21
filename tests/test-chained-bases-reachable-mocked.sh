@@ -40,6 +40,9 @@
 # (s) a jq that is on PATH but fails at run time is reported as a jq failure; it FAILED while the
 # library turned any jq failure into "is not a non-empty image index". (r8) a malformed index entry
 # is blamed on the index; it FAILED while every malformed platform was reported as image.yaml's.
+# (r9) an index architecture "amd64 linux/arm64" and (r10) an arm entry with variant 6 (a number)
+# PASSED (wrongly: the first read as two platforms, the second as arm/v7) until index_platforms
+# validated each platform component; both now FAIL, blamed on the index.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -522,7 +525,7 @@ make_yaml child linux/amd64
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7/x
 run_guard
 expect "(r8) index entry with a '/' in its variant: FAIL, blamed on the index" 1 \
-  "^FAIL: images/child/Containerfile: cannot check $R@$DG against images/child/image.yaml: invalid index platform \"linux/arm/v7/x\""
+  "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[1\]: variant \"v7/x\" contains \"/\""
 refute "(r8) index entry with a '/' in its variant: image.yaml not blamed" 'invalid wanted platform'
 make_yaml child linux/arm
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v6
@@ -532,6 +535,29 @@ make_yaml child linux/arm/v6
 ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm/v7
 run_guard
 expect "(r7) want arm/v6, index arm/v7: FAIL" 1 "^FAIL: .*missing linux/arm/v6 "
+# one_entry_index <platform JSON>: an index with a single entry whose platform is given verbatim
+# (index_json cannot write a malformed one).
+one_entry_index() {
+  printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[%s]}' \
+    "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$DG2\",\"size\":1,\"platform\":$1}"
+}
+# One entry must not count as two platforms: architecture "amd64 linux/arm64" used to come out as
+# "linux/amd64 linux/arm64", which covered both wanted platforms.
+make_yaml child linux/amd64 linux/arm64
+stub "$R:1.0" 0 "$(one_entry_index '{"os":"linux","architecture":"amd64 linux/arm64"}')"
+stub "$R@$DG" 0 "$(one_entry_index '{"os":"linux","architecture":"amd64 linux/arm64"}')"
+run_guard strict
+expect "(r9) index architecture 'amd64 linux/arm64': FAIL, blamed on the index" 1 \
+  "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[0\]: architecture \"amd64 linux/arm64\" contains whitespace"
+refute "(r9) index architecture 'amd64 linux/arm64': no PASS" '^PASS: '
+# A non-string variant must not vanish: arm with variant 6 (a number) used to read as arm = arm/v7.
+make_yaml child linux/arm/v7
+stub "$R:1.0" 0 "$(one_entry_index '{"os":"linux","architecture":"arm","variant":6}')"
+stub "$R@$DG" 0 "$(one_entry_index '{"os":"linux","architecture":"arm","variant":6}')"
+run_guard strict
+expect "(r10) index arm with variant 6 (a number), want arm/v7: FAIL, blamed on the index" 1 \
+  "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[0\]: variant 6 is not a string"
+refute "(r10) index arm with variant 6 (a number): no PASS" '^PASS: '
 
 echo ""
 echo "=== (s) jq on PATH but failing at run time -> FAIL with jq's error, not a data verdict ==="
