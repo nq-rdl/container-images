@@ -29,7 +29,7 @@
 #                                                           -> (k3), (k4): SKIP, exit 0
 #   M3 the unreachable-digest `fail "..."` -> `skip "..."`  -> (c), (e1), (e2), (n2): exit 0
 #   M4 `if [ -n "$missing" ]` -> `if false` (platform check) -> (g), (l4), (r3), (r6), (r7),
-#                                                              (u1), (u2), (u3)
+#                                                              (w1), (w2), (w3)
 #   M5 `if ! bad=$(canonical_platforms ...)` -> `if false` (early image.yaml platform check)
 #                                                           -> (r5), (s1), (t1), (t2), (t3)
 # (Before the guard used scripts/lib/platforms.sh, M4 was `grep -qw "$p" <<<"$have"` -> `true`,
@@ -50,14 +50,35 @@
 # SKIP (exit 0, strict or not) until the guard validated its platforms (canonical_platforms)
 # before the tag probe; they FAILED first. (r5) and (s1) moved to that earlier check and now
 # assert no registry call; (s2) keeps a jq failure inside index_platforms covered.
-# (u) quoted / spaced platforms keys and an anchored list (PR #123 review): against the reader
-# that knew only a plain `platforms:` key, (u1)-(u3) PASSED an index without the declared
-# linux/arm64 (the key was read as absent, so only the linux/amd64 default was checked) and (u4)
+# (u1) to (u3) an image.yaml value '-r', '--arg' or '--' with the parent tag unpublished: jq took
+# '-r' and '--' as options and '--arg' as one missing its operands, so canonical_platforms passed
+# (SKIP, exit 0) or failed as a jq error; they FAILED first and now fail as invalid wanted platforms.
+# (u4) to (u7) an image.yaml value outside containerd's platform specifier alphabet ('$', U+00A0,
+# U+0085, an os with '.') with the parent tag unpublished got the bootstrap SKIP, and (r11) an
+# index entry whose os has a U+00A0 PASSED, until component_problem checked that alphabet; they
+# FAILED first.
+# (u8) to (u16) and (v1) FAILED against the read_platforms that deleted every double quote and
+# whitespace character and dropped empty items: "linux/amd 64", a tab inside, a '#' glued to the
+# value and an unmatched quote read as valid platforms (bootstrap SKIP), and "", a bare '-' and a
+# comment-only item vanished beside a valid entry (SKIP; PASS with a published parent). Single
+# quotes were kept, so (u12) '' failed as the value '' and (v1) failed on 'linux/arm64'. (v2)
+# CRLF passed before and after. Under bash 3.2 (macOS /bin/bash) every case failed with
+# "mapfile: command not found" until the guard filled WANT with a read loop.
+# Since the merge with PR #123, the guard reads image.yaml with declared_platforms
+# (scripts/lib/platforms.sh), which replaced read_platforms and reads only items it can read
+# exactly: of the values in (u) only (u7) reaches canonical_platforms (as written). The reader
+# refuses the others, showing the line, before canonical_platforms and before any registry call:
+# (u6) as a NEL line break inside a line, the rest as an item it cannot parse. (v1) and (v2) pass
+# through it.
+# (w) quoted / spaced platforms keys and an anchored list (PR #123 review): against the reader
+# that knew only a plain `platforms:` key, (w1)-(w3) PASSED an index without the declared
+# linux/arm64 (the key was read as absent, so only the linux/amd64 default was checked) and (w4)
 # failed without naming the line: 79 passed, 10 failed.
-# (u5) image.yaml layouts the reader does not follow (second PR #123 review: an anchor or tag on the
+# (w5) image.yaml layouts the reader does not follow (second PR #123 review: an anchor or tag on the
 # key, a flow mapping on the `---` line, an indented root mapping, an escaped quoted key, an LS line
 # break, a multi-line quoted value): against the reader that only knew more key spellings the guard
 # PASSED all seven against an index lacking a platform yq reads: 86 passed, 28 failed.
+# (w1) to (w5) are named (t1) to (t5), then (u1) to (u5), in this branch's earlier commit messages.
 #
 # Fixture misses: the stub's own "no fixture" error is a crane failure, which the guard reports as
 # a FAIL like the registry error a negative case expects, so a typo'd stub() fixture used to pass.
@@ -578,6 +599,20 @@ expect "(r10) index arm with variant 6 (a number), want arm/v7: FAIL, blamed on 
   "^FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests\[0\]: variant 6 is not a string"
 refute "(r10) index arm with variant 6 (a number): no PASS" '^PASS: '
 
+# containerd's specifier alphabet on the index side too: an entry whose os has a U+00A0 used to
+# be a valid (if unwanted) platform, so the index below covered linux/amd64 and passed.
+make_yaml child linux/amd64
+nbsp_index='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":['
+nbsp_index+="{\"digest\":\"$DG2\",\"size\":1,\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}},"
+nbsp_index+="{\"digest\":\"$DG2\",\"size\":1,\"platform\":{\"os\":\"linux\\u00a0\",\"architecture\":\"arm64\"}}]}"
+stub "$R:1.0" 0 "$nbsp_index"
+stub "$R@$DG" 0 "$nbsp_index"
+run_guard strict
+expect "(r11) index entry with os 'linux<U+00A0>': FAIL, exit 1" 1 "^1 chained base\(s\) FAILED "
+contains "(r11) index entry with os 'linux<U+00A0>': blamed on the index, shown escaped" \
+  "FAIL: images/child/Containerfile: $R@$DG has an invalid index platform at manifests[1]: os \"linux\\u00a0\" contains a character outside [A-Za-z0-9_-]"
+refute "(r11) index entry with os 'linux<U+00A0>': no PASS" '^PASS: '
+
 echo ""
 echo "=== (s) jq on PATH but failing at run time -> FAIL with jq's error, not a data verdict ==="
 reset_case
@@ -622,7 +657,72 @@ done <<'TABLE'
 TABLE
 
 echo ""
-echo "=== (u) image.yaml: quoted or spaced platforms keys are read; unparseable ones FAIL ==="
+echo "=== (u) image.yaml platform values are data, checked as written; parent tag unpublished ==="
+# Each value must FAIL, strict or not, naming it, before the tag probe whose bootstrap SKIP would
+# otherwise hide it. declared_platforms hands canonical_platforms only an item it reads exactly
+# (value): that one reaches canonical_platforms as written and fails there. Any other item it
+# refuses itself, before canonical_platforms, showing the line: as an item it cannot parse (item)
+# or, for a NEL inside the line, as a line break YAML sees and awk does not (break).
+# <label>|<item line in image.yaml, after a valid '  - linux/amd64'; printf %b, so \0302\0240 is
+# U+00A0 in UTF-8>|<item, break, or the value as canonical_platforms shows it: JSON, non-ASCII as
+# \u escapes>
+while IFS='|' read -r label item want; do
+  reset_case
+  make_cf child "$R:1.0@$PH"
+  printf 'name: test\nplatforms:\n  - linux/amd64\n%b\n' "$item" > "$REPO/images/child/image.yaml"
+  stub "$R:1.0" 1 "" "$ABSENT_TAG"
+  line=$(printf '%b' "$item")
+  case "$want" in
+    item) why="images/child/image.yaml has a 'platforms:' item this reader cannot parse (line 4: $line)" ;;
+    break) why="images/child/image.yaml uses an unsupported image.yaml layout (line 4: $line): YAML reads its CR, NEL, LS or PS character as a line break" ;;
+    *) why="platforms in images/child/image.yaml: invalid wanted platform $want" ;;
+  esac
+  for strict in "" strict; do
+    run_guard "$strict"
+    expect "$label${strict:+, strict}: FAIL, exit 1" 1 "^1 chained base\(s\) FAILED .*\(0 passed, 0 skipped\)"
+    contains "$label${strict:+, strict}: blamed on image.yaml, naming the value" \
+      "FAIL: images/child/Containerfile: $why"
+    refute "$label${strict:+, strict}: no bootstrap SKIP" '^SKIP: '
+    no_calls "$label${strict:+, strict}: no registry call"
+  done
+done <<'TABLE'
+(u1) value '-r' (jq took it as an option)|  - -r|item
+(u2) value '--arg' (jq took it as an option)|  - --arg|item
+(u3) value '--'|  - --|item
+(u4) value 'linux/amd64$' (outside containerd's specifier alphabet)|  - linux/amd64$|item
+(u5) value with U+00A0 (no-break space) inside|  - linux/amd\0302\024064|item
+(u6) value with U+0085 (NEL) inside|  - linux/arm\0302\020564|break
+(u7) os 'lin.ux' (containerd's os part has no '.')|  - lin.ux/amd64|"lin.ux/amd64"
+(u8) quoted value with a space inside (read as linux/amd64)|  - "linux/amd 64"|item
+(u9) unquoted value with a space inside (read as linux/amd64)|  - linux/amd 64   # comment|item
+(u10) value with a tab inside (read as linux/amd64)|  - linux/amd\t64|item
+(u11) empty quoted value (dropped)|  - ""|item
+(u12) empty single-quoted value (dropped)|  - ''|item
+(u13) empty item (dropped)|  -|item
+(u14) comment-only item (dropped)|  - # TODO|item
+(u15) '#' without a space before it is part of the value (cut off)|  - linux/amd64#x|item
+(u16) unmatched quote (dropped)|  - "linux/amd64|item
+TABLE
+
+echo ""
+echo "=== (v) image.yaml syntax around a value: quotes, comments, padding, CRLF -> PASS ==="
+# Only YAML syntax is dropped (the '-', padding, a ' #' comment, one pair of matching quotes, a
+# CR before the newline); the PASS line lists the values as the guard read them.
+reset_case
+make_cf child "$R:1.0@$DG"
+ok_parent "$R:1.0" "$R@$DG" linux/amd64 linux/arm64 linux/arm/v7 unknown/unknown
+printf 'name: test\nplatforms:   # where it runs\n  # amd64 first\n  - "linux/amd64"   # quoted\n  -   '"'"'linux/arm64'"'"'\n  - linux/arm/v7 # unquoted\n\nother: x\n' \
+  > "$REPO/images/child/image.yaml"
+run_guard strict
+expect "(v1) double- and single-quoted, commented, padded values: PASS" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64 linux/arm/v7$"
+printf 'name: test\r\nplatforms:\r\n  - linux/amd64\r\n  - "linux/arm64"\r\n' > "$REPO/images/child/image.yaml"
+run_guard strict
+expect "(v2) CRLF line endings: PASS" 0 \
+  "^PASS: images/child/Containerfile: $R@$DG resolves and covers linux/amd64 linux/arm64$"
+
+echo ""
+echo "=== (w) image.yaml: quoted or spaced platforms keys are read; unparseable ones FAIL ==="
 # Each spelling is the top-level platforms key to YAML (and to yq in build.yml). Read as "no key",
 # the declared linux/arm64 would become the linux/amd64 default, which an amd64-only index passes.
 while IFS='|' read -r label key; do
@@ -635,21 +735,21 @@ while IFS='|' read -r label key; do
     "^FAIL: images/child/Containerfile: $R@$DG missing linux/arm64 \(has: linux/amd64\)$"
   refute "$label: no PASS" '^PASS: '
 done <<'TABLE'
-(u1) "platforms": (double-quoted key)|"platforms":
-(u2) 'platforms': (single-quoted key)|'platforms':
-(u3) platforms : (space before the colon)|platforms :
+(w1) "platforms": (double-quoted key)|"platforms":
+(w2) 'platforms': (single-quoted key)|'platforms':
+(w3) platforms : (space before the colon)|platforms :
 TABLE
 reset_case
 make_cf child "$R:1.0@$DG"
 printf 'name: test\nplatforms: &p\n  - linux/amd64\n  - linux/arm64\n' > "$REPO/images/child/image.yaml"
 ok_parent "$R:1.0" "$R@$DG" linux/amd64
 run_guard
-expect "(u4) anchored platforms list: FAIL, exit 1" 1 \
+expect "(w4) anchored platforms list: FAIL, exit 1" 1 \
   "^FAIL: images/child/Containerfile: images/child/image.yaml has a 'platforms:' key but none parsed .*: line 2: platforms: &p$"
-no_calls "(u4) anchored platforms list: no registry call"
+no_calls "(w4) anchored platforms list: no registry call"
 
 echo ""
-echo "=== (u5) an image.yaml layout the reader does not follow: FAIL before any registry call ==="
+echo "=== (w5) an image.yaml layout the reader does not follow: FAIL before any registry call ==="
 # YAML (and yq in build.yml) reads linux/amd64 + linux/arm64 from the first six files, and the
 # linux/amd64 default from the rest (the platforms: line is inside a multi-line quoted value or
 # [ ] list; the last four rows came with the fourth review). The index covers only what a reader
@@ -662,10 +762,10 @@ while IFS='|' read -r label index body re; do
   # shellcheck disable=SC2086  # $index is a space-separated platform list, split on purpose
   ok_parent "$R:1.0" "$R@$DG" $index
   run_guard
-  expect "(u5) $label: FAIL, exit 1" 1 \
+  expect "(w5) $label: FAIL, exit 1" 1 \
     "^FAIL: images/child/Containerfile: images/child/image\.yaml uses an unsupported image\.yaml layout \($re"
-  refute "(u5) $label: no PASS" '^PASS: '
-  no_calls "(u5) $label: no registry call"
+  refute "(w5) $label: no PASS" '^PASS: '
+  no_calls "(w5) $label: no registry call"
 done <<'TABLE'
 anchor on the key|linux/amd64 unknown/unknown|name: test\n&k platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: &k platforms:\)
 tag on the key|linux/amd64 unknown/unknown|name: test\n!!str platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: !!str platforms:\)

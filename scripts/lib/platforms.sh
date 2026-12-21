@@ -26,23 +26,27 @@
 #       os/arch[/variant] exactly as the index spells it. Attestation entries (unknown/unknown,
 #       or annotated vnd.docker.reference.type=attestation-manifest) and platform-less entries
 #       (no platform, or neither os nor architecture set) are left out. A platform component that
-#       is set (not missing, null or "") must be a non-empty string without whitespace, control
-#       characters or "/"; os and architecture must be set together.
+#       is set (not missing, null or "") must be a non-empty string in containerd's platform
+#       specifier alphabet, [A-Za-z0-9_.-] ([A-Za-z0-9_-] for os), and not "." or ".." (see
+#       component_problem in platforms.jq); os and architecture must be set together.
 #       Status 1 on a non-JSON input, a non-index, an empty index, an index with no runnable
 #       entry ("is not a non-empty image index", "lists no runnable platforms (...)"), or an
 #       entry that is not an object or whose platform is malformed ("has an invalid index entry
 #       at manifests[N]: ...", "has an invalid index platform at manifests[N]: ...").
 #
 #   missing_platforms "<have>" <want>...
-#       <have> is index_platforms output. Prints, one per line and once, each wanted platform
+#       <have> is index_platforms output. Every argument is data, never a jq option: a <want>
+#       such as '-r', '--' or '--arg' is an invalid wanted platform (status 1) like any other.
+#       Prints, one per line and once, each wanted platform
 #       that <have> does not cover, in canonical form; prints nothing when all are covered.
 #       Platforms compare in canonical form, containerd's platforms.Normalize spelling (see
 #       canonical in platforms.jq): arm64 = arm64/v8, arm64/9 = arm64/v9, arm = arm/v7,
 #       amd64 = amd64/v1, aarch64 = arm64, x86_64 = amd64, i386 = 386, armhf = arm/v7,
 #       armel = arm/v6, macos = darwin, case-insensitively; arm/v6 is not arm/v7.
-#       Status 1 on a platform that is not os/arch[/variant] or has whitespace or a control
-#       character in a part; the reason says which side it came from: 'invalid wanted platform
-#       "..."' (a <want>) or 'invalid index platform "..."' (<have>), the platform shown as JSON.
+#       Status 1 on a platform that is not os/arch[/variant] or has a part outside that
+#       alphabet, checked before any normalization; the reason says which side it came from:
+#       'invalid wanted platform "...": ...' (a <want>) or 'invalid index platform "...": ...'
+#       (<have>), the platform shown as JSON with non-ASCII characters as \uXXXX escapes.
 #
 #   canonical_platforms <want>...
 #       Validates wanted platforms without an index: prints each in canonical form, one per line
@@ -139,6 +143,12 @@ canonical_platforms() {
 missing_platforms() {
   local have=$1
   shift
+  # The wanted platforms are data, never jq options: jq still parses options after --args, so
+  # '-r', '-c' or '--arg' would be taken as one (status 0 or 2 instead of the data verdict). The
+  # '--' after --args ends option parsing, so every value lands in $ARGS.positional verbatim; it
+  # must come after the program: jq 1.6 and 1.7.0 reject a '--' before it (1.7.1 and later accept
+  # it there, but then treat everything after it as positional, --args included).
+  # <have> is safe as it is: --arg takes its value verbatim.
   # shellcheck disable=SC2016  # $have and $ARGS are jq variables, not shell ones
   _platforms_jq --null-input --arg have "$have" '
     include "platforms";
@@ -147,7 +157,7 @@ missing_platforms() {
       | reduce ($ARGS.positional[] | canonical_platform("wanted") | select(IN($h[]) | not)) as $m
           ([]; if any(.[]; . == $m) then . else . + [$m] end)
       | ("ok", .[])
-    ) catch ("error " + tostring)' --args "$@"
+    ) catch ("error " + tostring)' --args -- "$@"
 }
 
 declared_platforms() {

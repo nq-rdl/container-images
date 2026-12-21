@@ -35,6 +35,11 @@
 # canonical knew those aliases; 16 of them failed.
 # declared_platforms moved here from the guard's read_platforms (#49, so the repin script reads
 # image.yaml the same way); its cases and the static awk-reader check failed (9 of 61) until it did.
+# The option-like wanted values (-c, --, -x, -r, --arg, ...) were added before missing_platforms
+# ended jq's option parsing with '--'; 37 of them failed (status 0: taken as a jq option, or 2).
+# The specifier-alphabet cases ('$', '#', '*', '@', U+0085, U+00A0, an emoji, an os with '.', a
+# "." or ".." part, on either side) were added before component_problem checked containerd's
+# alphabet; 39 of them failed (accepted, or a reason without the offending part).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -332,10 +337,12 @@ err_has "two JSON documents -> error" "is not a non-empty image index"
 
 echo ""
 echo "=== index_platforms: fail-closed on a malformed platform component (blamed on the index) ==="
-# Each component that is set must be a non-empty string without whitespace, control characters or
-# '/'. Otherwise one entry could be read as several platforms: architecture "amd64 linux/arm64"
-# used to come out as "linux/amd64 linux/arm64", which missing_platforms splits into two covered
-# platforms. A non-string variant used to vanish, so arm with variant 6 read as arm (= arm/v7).
+# Each component that is set must be a non-empty string in containerd's platform specifier
+# alphabet, [A-Za-z0-9_.-] ([A-Za-z0-9_-] for os), and not "." or "..". Otherwise one entry could
+# be read as several platforms: architecture "amd64 linux/arm64" used to come out as
+# "linux/amd64 linux/arm64", which missing_platforms splits into two covered platforms. A
+# non-string variant used to vanish, so arm with variant 6 read as arm (= arm/v7). Non-ASCII
+# whitespace and controls (U+0085, U+00A0) used to pass; the reason shows them as \u escapes.
 index_with() { printf '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},%s]}' "$1"; }
 while IFS='|' read -r label entry want; do
   run_index "$(index_with "$entry")"
@@ -354,7 +361,18 @@ array architecture -> error, not skipped|{"platform":{"os":"linux","architecture
 os without an architecture -> error, not skipped|{"platform":{"os":"linux"}}|architecture is missing or empty (platform {"os":"linux"})
 architecture without an os -> error, not skipped|{"platform":{"os":"","architecture":"arm64"}}|os is missing or empty (platform {"os":"","architecture":"arm64"})
 platform that is not an object -> error, not skipped|{"platform":"linux/arm64"}|platform "linux/arm64" is not an object
+architecture with a '$' -> error|{"platform":{"os":"linux","architecture":"amd64$"}}|architecture "amd64$" contains a character outside [A-Za-z0-9_.-]
+architecture with U+0085 (NEL) -> error, shown escaped|{"platform":{"os":"linux","architecture":"amd\u008564"}}|architecture "amd\u008564" contains a character outside [A-Za-z0-9_.-]
+os with U+00A0 (no-break space) -> error, shown escaped|{"platform":{"os":"linux\u00a0","architecture":"amd64"}}|os "linux\u00a0" contains a character outside [A-Za-z0-9_-]
+variant with U+2028 -> error, shown escaped|{"platform":{"os":"linux","architecture":"arm64","variant":"v8\u2028"}}|variant "v8\u2028" contains a character outside [A-Za-z0-9_.-]
+architecture with an emoji -> error, shown as a surrogate pair|{"platform":{"os":"linux","architecture":"amd64\ud83d\ude00"}}|architecture "amd64\ud83d\ude00" contains a character outside [A-Za-z0-9_.-]
+architecture with DEL -> error, shown escaped|{"platform":{"os":"linux","architecture":"amd64\u007f"}}|architecture "amd64\u007f" contains whitespace or a control character
+os with a '.' (containerd's os part has none) -> error|{"platform":{"os":"lin.ux","architecture":"amd64"}}|os "lin.ux" contains a character outside [A-Za-z0-9_-]
+variant '.' -> error|{"platform":{"os":"linux","architecture":"arm","variant":"."}}|variant "." must not be "." or ".."
+architecture '..' -> error|{"platform":{"os":"linux","architecture":".."}}|architecture ".." must not be "." or ".."
 TABLE
+run_index '{"manifests":[{"platform":{"os":"linux","architecture":"x86_64"}},{"platform":{"os":"linux","architecture":"arm64","variant":"v8.2"}},{"platform":{"os":"my_os-1","architecture":"AMD64"}}]}'
+ok_is "'_', '.', '-' and upper case are in the alphabet (kept as the index spells them)" "linux/arm64/v8.2 linux/x86_64 my_os-1/AMD64"
 run_index '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},7]}'
 err_has "manifests entry that is not an object -> error, not skipped" "has an invalid index entry at manifests[1]: 7 is not an object"
 # The smuggled platform must not reach the coverage check: index_platforms fails, so the callers
@@ -522,6 +540,44 @@ run_missing "linux/amd64 linux/arm/v7/x" linux/amd64
 err_has "<have> entry with a '/' in its variant -> error naming the index side" 'invalid index platform "linux/arm/v7/x"'
 
 echo ""
+echo "=== containerd's platform specifier alphabet, checked before normalization on both sides ==="
+# containerd/platforms Parse (platforms.go, v1.0.0-rc.5 and main): every part after the os must
+# match specifierRe ^[A-Za-z0-9_.-]+$ (main also rejects "." and ".."), the os part osRe, whose
+# name has no "." ([A-Za-z0-9_-]+). Anything else used to pass here while the build's parser
+# rejects it: linux/amd64$ was a valid wanted platform, U+0085 or U+00A0 a valid component.
+NEL=$(printf '\302\205'); NBSP=$(printf '\302\240'); EMOJI=$(printf '\360\237\230\200')
+A='contains a character outside [A-Za-z0-9_.-]'
+# want_bad <label> <wanted value> <value as the reason shows it> <reason after the value>
+want_bad() {
+  run_canonical linux/amd64 "$2"
+  err_has "canonical_platforms: $1" "invalid wanted platform $3: $4"
+  run_missing "linux/amd64" "$2"
+  err_has "missing_platforms: $1" "invalid wanted platform $3: $4"
+}
+want_bad "want 'linux/amd64\$' -> error" 'linux/amd64$' '"linux/amd64$"' "architecture \"amd64\$\" $A"
+want_bad "want with U+0085 (NEL) inside -> error, shown escaped" "linux/amd${NEL}64" '"linux/amd\u008564"' "architecture \"amd\\u008564\" $A"
+want_bad "want with a trailing U+00A0 (no-break space) -> error, shown escaped" "linux/amd64${NBSP}" '"linux/amd64\u00a0"' "architecture \"amd64\\u00a0\" $A"
+want_bad "want with an emoji -> error, shown as a surrogate pair" "linux/arm64/v8${EMOJI}" '"linux/arm64/v8\ud83d\ude00"' "variant \"v8\\ud83d\\ude00\" $A"
+want_bad "want with '#' -> error" 'linux/arm/v7#x' '"linux/arm/v7#x"' "variant \"v7#x\" $A"
+want_bad "want with '*' -> error" 'linux/*' '"linux/*"' "architecture \"*\" $A"
+want_bad "want with '@' -> error" 'linux/amd64@x' '"linux/amd64@x"' "architecture \"amd64@x\" $A"
+want_bad "want os with a '.' -> error" 'lin.ux/amd64' '"lin.ux/amd64"' 'os "lin.ux" contains a character outside [A-Za-z0-9_-]'
+want_bad "want os with an os.version suffix -> error" 'windows(10.0)/amd64' '"windows(10.0)/amd64"' 'os "windows(10.0)" contains a character outside [A-Za-z0-9_-]'
+want_bad "want variant '.' -> error" 'linux/amd64/.' '"linux/amd64/."' 'variant "." must not be "." or ".."'
+want_bad "want architecture '..' -> error" 'linux/..' '"linux/.."' 'architecture ".." must not be "." or ".."'
+want_bad "want with a space inside -> error" 'linux/amd 64' '"linux/amd 64"' 'architecture "amd 64" contains whitespace or a control character'
+want_bad "want 'linux/' -> error" 'linux/' '"linux/"' 'architecture "" is empty'
+want_bad "want 'linux' -> error" 'linux' '"linux"' 'want os/arch[/variant]'
+run_missing "linux/amd64 linux/arm64\$" linux/amd64
+err_has "<have> entry 'linux/arm64\$' -> error naming the index side" 'invalid index platform "linux/arm64$": architecture "arm64$" contains a character outside [A-Za-z0-9_.-]'
+run_missing "linux/amd64 linux/amd${NEL}64" linux/amd64
+err_has "<have> entry with U+0085 (NEL) -> error naming the index side, shown escaped" 'invalid index platform "linux/amd\u008564"'
+run_missing "linux/amd64${NBSP}linux/arm64" linux/arm64
+err_has "<have> entries joined by U+00A0 (not a separator) -> one invalid index entry" 'invalid index platform "linux/amd64\u00a0linux/arm64"'
+run_canonical linux/x86-64 linux/arm64/v8.0 my_os-1/amd64 linux/arm64/v8.2 LINUX/ARM_X
+ok_is "'_', '.', '-' and upper case are in the alphabet" "$(printf 'linux/amd64\nlinux/arm64\nmy_os-1/amd64\nlinux/arm64/v8.2\nlinux/arm_x')"
+
+echo ""
 echo "=== canonical_platforms: validate wanted platforms before any registry call ==="
 # The guard checks image.yaml's platforms with this before it probes the parent tag, so a
 # malformed entry fails even when the tag is unpublished (bootstrap skip).
@@ -529,9 +585,46 @@ run_canonical linux/amd64 linux/aarch64 linux/arm64/v8 Linux/ARM linux/i386
 ok_is "canonical form, one per line, once, in the given order" "$(printf 'linux/amd64\nlinux/arm64\nlinux/arm/v7\nlinux/386')"
 run_canonical
 ok_is "no platforms: nothing printed" ""
+# The library takes values as given: it never trims, unquotes or drops one, so every value the
+# image.yaml reader (declared_platforms, which the guard and the repin script use) hands it is
+# judged as the reader read it.
+run_canonical linux/amd64 "" linux/arm64
+err_has "empty value between valid ones -> error, not dropped" 'invalid wanted platform "": want os/arch[/variant]'
+run_canonical linux/amd64 " linux/arm64"
+err_has "leading space -> error, not trimmed" 'invalid wanted platform " linux/arm64": os " linux" contains whitespace or a control character'
+run_canonical "linux/arm64 " linux/amd64
+err_has "trailing space -> error, not trimmed" 'invalid wanted platform "linux/arm64 ": architecture "arm64 " contains whitespace or a control character'
+run_canonical '"linux/arm64"'
+err_has "quoted value -> error, not unquoted" 'invalid wanted platform "\"linux/arm64\"": os "\"linux" contains a character outside [A-Za-z0-9_-]'
+run_canonical "linux/amd 64"
+err_has "space inside -> error, not removed" 'invalid wanted platform "linux/amd 64": architecture "amd 64" contains whitespace or a control character'
 for bad in linux "" linux/ linux/arm/v7/x "linux/amd64 linux/arm64"; do
   run_canonical linux/amd64 "$bad"
   err_has "'$bad' -> error naming the wanted side" "invalid wanted platform \"$bad\""
+done
+
+echo ""
+echo "=== wanted / <have> values are data, never jq options ==="
+# A wanted platform that starts with '-' used to reach jq's option parser: -r and -c were taken
+# as options (so 'canonical_platforms linux/amd64 -r' succeeded and the guard bootstrap-skipped),
+# --arg ate the next values, -h printed help: status 0 or 2, never the data verdict. Each must be
+# an invalid wanted platform (status 1), first or after a valid one, as must an empty value and
+# one with a newline.
+for bad in -c -- -x -r --arg --args --jsonargs -L -h --help -n -e "" "$(printf 'linux/amd64\nlinux/arm64')"; do
+  json=$(jq -nr --arg v "$bad" '$v | tojson')
+  run_canonical linux/amd64 "$bad"
+  err_has "canonical_platforms linux/amd64 $json -> invalid wanted platform (data, status 1)" "invalid wanted platform $json"
+  run_canonical "$bad" linux/amd64
+  err_has "canonical_platforms $json linux/amd64 -> invalid wanted platform (data, status 1)" "invalid wanted platform $json"
+  run_missing "linux/amd64" linux/amd64 "$bad"
+  err_has "missing_platforms <have> linux/amd64 $json -> invalid wanted platform (data, status 1)" "invalid wanted platform $json"
+done
+run_canonical --arg w0 linux/amd64
+err_has "canonical_platforms --arg w0 linux/amd64 -> invalid wanted platform \"--arg\"" 'invalid wanted platform "--arg"'
+# <have> is passed with --arg, which takes its value verbatim: a dash-leading one is an index entry.
+for bad in -c -- -r --arg; do
+  run_missing "$bad" linux/amd64
+  err_has "missing_platforms '$bad' linux/amd64 -> invalid index platform (data, status 1)" "invalid index platform \"$bad\""
 done
 
 # ---------------------------------------------------------------------------
