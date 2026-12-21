@@ -35,6 +35,21 @@
 #       top-level base: (o10), where YAML keeps the last; a line indented less than the first key
 #       (o11) or that is no key at all (o12). The reader returned matching values for each,
 #       though PyYAML 6 has no matching base.* strings in any of them.
+# The reader then checked only the base: block's own key lines, so these lines elsewhere in the
+# file, valid YAML that PyYAML and conftest load, still passed (it exited 0 for each):
+#   (p) a quoted string or flow collection ([ or {) left open on its line: YAML reads the lines
+#       after it, base: lines included, into that one value, in the block (p1), (p2), (p6),
+#       (p7) or around it (p3)-(p5). Block scalars and flow collections now fail anywhere, even
+#       on one line (p8), (p9): fail-closed, so their extent is never guessed.
+#   (r) a CR inside a line, or U+0085, U+2028 or U+2029: YAML breaks the line there, so the rest
+#       of a comment line is a second base.version "2.0" (r1)-(r6), or a second base (r7).
+#   (s) a later top-level key that is "base" to YAML though it is not a plain `base:`: explicit
+#       (? base), escaped, tagged, anchored or aliased (s1)-(s6). A second YAML document, which
+#       conftest reads and PyYAML refuses (s9), or a document end (s10).
+#   (u) bytes YAML rejects: NUL, C0 and C1 controls, U+FFFE, invalid UTF-8 (u1)-(u5).
+#   (v) block structure YAML rejects: a line that lines up with nothing (v1), (v6), ": " in a
+#       plain value (v2), a top level that is not a mapping (v3), a line deeper than a complete
+#       value (v4), (v5), an item where a key is due and the reverse (v7), (v8).
 #
 # Mutation evidence (temp copy of the check, not committed): dropping the ^ anchor from the
 # check's `base:` match makes (k3) fail. Dropping the continuation check fails (m1), (m2), (m5);
@@ -47,6 +62,20 @@
 # repeated-key, second-base: or dedent check fails (o9), (o10), (o11); skipping lines that are
 # not key lines fails (o1), (o2), (o12); dropping the bad base: line rule fails (o3), (o8).
 # Treating a comment line as a continuation now also fails (a), (o13).
+# The reader was reworked to check the whole file; the mutations above were re-run against it,
+# and each new rule was mutated too (52 mutants, every one fails the suite): the BOM strip (u7),
+# CRLF strip (r8), CR rule (r1)-(r3), (r7), line-break rule (r4)-(r6), C0, C1, U+FFFE and UTF-8
+# rules (u2)-(u5), NUL check (u1); the bare-base: rule dropped (g1), (o3), (o8), (s7), (s8), or
+# narrowed to unquoted `base` (s7), or to no space before the colon (s8); a comment not ending
+# a plain value (v4); the tab rule (o4)-(o7); document markers read as lines (s9)-(s11), ---
+# allowed later (s9), ... skipped (s10); a key regex accepting any text before ": " (s2)-(s5),
+# (s12), (s13); quote scanning without \ escapes, without '' or with \ in single quotes (p10);
+# an open quote accepted (p1)-(p5); text after a quote (s2), (s3); flow collections (p6), (p7),
+# (p9); block scalars (p8); anchors, aliases and tags (s4)-(s6); indicators (s1); ": " in a plain
+# value (v2); the top-level rule (v3); no indentless sequences, no continuation lines, an
+# indentless sequence that never ends, or no mapping inside an item (v9); any deeper line taken
+# as a continuation (v5); the deeper, line-up and item/key rules (v1), (v4)-(v8); and a "- "
+# line accepted as a base key (o16).
 #
 # Regression guards (already passed before the fix):
 #   (a) well-formed pin + matching image.yaml (quoting/comment variants) -> exit 0
@@ -57,6 +86,12 @@
 #   (o13) several spaces after ':', a tab in a comment line, ':' in a nested value -> exit 0
 #   (o14) a ':' inside a value is read whole ("ghcr.io:443"), quoted or plain -> mismatch, exit 1
 #   (o15) `version:` with its value on the next line -> the multi-line rule, exit 1
+#   (o16) base: as a sequence of one-key mappings                     -> exit 1
+#   (p10) one-line quoted strings with escapes, ': ' and ' #' inside    -> exit 0
+#   (r8) CRLF line ends; (s11) one leading ---; (u6) UTF-8 text; (u7) a byte order mark -> exit 0
+#   (s7), (s8) a later "base": / base : key -> the bare-base: message, exit 1
+#   (s12), (s13) a quoted or tagged version key under base: -> the key-line message, exit 1
+#   (v9) indentless sequences, mappings in items, a multi-line plain value -> exit 0
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -731,6 +766,330 @@ EOF
 run_check
 expect "(o15) 'version:' with the value on the next line" 1 "FAIL: images/o-nextline/Containerfile" \
   "base.version has an unsupported multi-line value"
+reset_images
+# base: as a SEQUENCE of one-key mappings: PyYAML gives base == [{registry: ...}, ...], a list
+# with no base.registry; a "- " line at the first key's indentation is never a base key.
+make_chained o-seq "ghcr.io/nq-rdl/p:1.0@${D1}"
+make_yaml o-seq <<'EOF'
+name: o-seq
+base:
+  - registry: ghcr.io
+  - repository: nq-rdl/p
+  - version: "1.0"
+EOF
+run_check
+expect "(o16) base: as a sequence of one-key mappings" 1 "FAIL: images/o-seq/Containerfile" \
+  "has an unsupported base layout: line 3" 'is not a "key: value" or "key:" line'
+
+# ---------------------------------------------------------------------------
+# yaml_case <label> <name> <ARG tag> <exit code> [<fixed substring>...]: a chained image <name>
+# pinned to ghcr.io/nq-rdl/p:<tag>, its image.yaml from stdin; runs the check on it alone.
+yaml_case() {
+  local label="$1" name="$2" tag="$3" rc="$4"; shift 4
+  reset_images
+  make_chained "$name" "ghcr.io/nq-rdl/p:${tag}@${D1}"
+  make_yaml "$name"
+  run_check
+  expect "$label" "$rc" "$@"
+}
+# Cases built with printf write image.yaml to $IN first: piping into yaml_case would run it in a
+# subshell and lose the pass/fail counts.
+IN="$SANDBOX/in.yaml"
+# good_tail: the rest of a correct image.yaml after "name: x" (lines 2-7).
+good_tail() {
+  printf '%s\n' 'base:' '  registry: ghcr.io' '  repository: nq-rdl/p' '  version: "1.0"' 'tags:' '  - "1.0"'
+}
+
+echo ""
+echo "=== (p) quoted strings and flow collections spanning lines; block scalars -> exit 1 ==="
+# YAML reads every line up to the closing quote or bracket into ONE value, so the base: lines in
+# between are not keys at all. The reader took each line on its own and matched them all.
+# PyYAML 6 and conftest both load each file; what they make of base is noted per case.
+# base == {note: "hidden registry: ghcr.io repository: nq-rdl/p version: '1.0' end: "}
+yaml_case "(p1) a double-quoted string in the base: block left open" p-dq 1.0 1 \
+  "images/p-dq/image.yaml has an unsupported base layout: line 3" \
+  "opens a quoted string that does not close on this line" <<'EOF'
+name: p-dq
+base:
+  note: "hidden
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: '1.0'
+  end: "
+tags:
+  - "1.0"
+EOF
+yaml_case "(p2) a single-quoted string in the base: block left open" p-sq 1.0 1 \
+  "images/p-sq/image.yaml has an unsupported base layout: line 3" \
+  "opens a quoted string that does not close on this line" <<'EOF'
+name: p-sq
+base:
+  note: 'hidden
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+  end: '
+tags:
+  - "1.0"
+EOF
+# A top-level string closed by a quote at column 0: the whole base: block is inside description,
+# and there is no base key at all.
+yaml_case "(p3) a top-level double-quoted string around the base: block" p-topdq 1.0 1 \
+  "images/p-topdq/image.yaml has unsupported YAML: line 2" \
+  "opens a quoted string that does not close on this line" <<'EOF'
+name: p-topdq
+description: "Chained image.
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: '1.0'
+"
+tags:
+  - "1.0"
+EOF
+yaml_case "(p4) a top-level single-quoted string around the base: block" p-topsq 1.0 1 \
+  "images/p-topsq/image.yaml has unsupported YAML: line 2" \
+  "opens a quoted string that does not close on this line" <<'EOF'
+name: p-topsq
+description: 'Chained image.
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: "1.0"
+'
+tags:
+  - "1.0"
+EOF
+# The same from a sequence item: tags == ['1.0 base: registry: ghcr.io ...'], no base key.
+yaml_case "(p5) a quoted sequence item left open" p-seqdq 1.0 1 \
+  "images/p-seqdq/image.yaml has unsupported YAML: line 4" \
+  "opens a quoted string that does not close on this line" <<'EOF'
+name: p-seqdq
+tags:
+  - "latest"
+  - "1.0
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  version: '1.0'
+"
+EOF
+# base.version is inside base.note: base == {registry: ghcr.io, repository: nq-rdl/p,
+# note: [{version: '1.0'}]} (the flow mapping case: note: {version: '1.0'}).
+yaml_case "(p6) a flow sequence in the base: block left open" p-flowseq 1.0 1 \
+  "images/p-flowseq/image.yaml has an unsupported base layout: line 5" "has a flow collection" <<'EOF'
+name: p-flowseq
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  note: [
+  version: '1.0'
+]
+tags:
+  - "1.0"
+EOF
+yaml_case "(p7) a flow mapping in the base: block left open" p-flowmap 1.0 1 \
+  "images/p-flowmap/image.yaml has an unsupported base layout: line 5" "has a flow collection" <<'EOF'
+name: p-flowmap
+base:
+  registry: ghcr.io
+  repository: nq-rdl/p
+  note: {
+  version: '1.0'
+}
+tags:
+  - "1.0"
+EOF
+# Fail-closed by design (PyYAML reads base correctly here): flow collections and block scalars
+# are not read anywhere in the file, even on one line, so their extent never has to be guessed.
+{ printf '%s\n' 'name: p-block' 'description: >' '  Chained image.'; good_tail; } > "$IN"
+yaml_case "(p8) a block scalar outside base:" p-block 1.0 1 \
+  "images/p-block/image.yaml has unsupported YAML: line 2" "has a block scalar (| or >)" < "$IN"
+{ printf '%s\n' 'name: p-flow1' 'platforms: [linux/amd64]'; good_tail; } > "$IN"
+yaml_case "(p9) a one-line flow sequence outside base:" p-flow1 1.0 1 \
+  "images/p-flow1/image.yaml has unsupported YAML: line 2" "has a flow collection" < "$IN"
+# Guard: one-line quoted strings with escaped quotes, ': ' and ' #' inside, and comments.
+yaml_case "(p10) one-line quoted strings with escapes, ': ' and ' #' inside" p-quotes 1.0 0 \
+  "PASS: images/p-quotes/Containerfile" <<'EOF'
+name: p-quotes
+description: "a \"quoted\" word: it's fine"
+summary: 'it''s fine: "x" #not a comment'
+path: 'C:\'
+base:
+  registry: "ghcr.io" # a comment
+  repository: 'nq-rdl/p'
+  version: "1.0"
+tags:
+  - "1.0" # a comment
+EOF
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (r) line breaks awk does not see: a CR inside a line, NEL, LS, PS -> exit 1 ==="
+# YAML (PyYAML and conftest alike) breaks lines at a CR and at U+0085, U+2028 and U+2029, so a
+# line awk reads as one comment is two lines to YAML, the second a key. Each file below has
+# base.version "2.0" to PyYAML and conftest (r7: base.repository "nq-rdl/other"); the reader saw
+# "1.0" and passed.
+printf 'name: r-cr\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n  # c\r  version: "2.0"\ntags:\n  - "1.0"\n' > "$IN"
+yaml_case "(r1) a CR in a comment line" r-cr 1.0 1 \
+  "images/r-cr/image.yaml has an unsupported base layout: line 6" "has a carriage return (CR) inside the line" < "$IN"
+printf 'name: r-crtrail\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0" # c\r  version: "2.0"\ntags:\n  - "1.0"\n' > "$IN"
+yaml_case "(r2) a CR in a trailing comment" r-crtrail 1.0 1 \
+  "images/r-crtrail/image.yaml has an unsupported base layout: line 5" "has a carriage return (CR) inside the line" < "$IN"
+printf 'name: r-crkey\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n  note: x\r  version: "2.0"\ntags:\n  - "1.0"\n' > "$IN"
+yaml_case "(r3) a CR after another key's value" r-crkey 1.0 1 \
+  "images/r-crkey/image.yaml has an unsupported base layout: line 6" "has a carriage return (CR) inside the line" < "$IN"
+printf 'name: r-ls\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n  # c\342\200\250  version: "2.0"\ntags:\n  - "1.0"\n' > "$IN"
+yaml_case "(r4) U+2028 LINE SEPARATOR in a comment line" r-ls 1.0 1 \
+  "images/r-ls/image.yaml has an unsupported base layout: line 6" "has a Unicode line break" < "$IN"
+printf 'name: r-nel\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n  # c\302\205  version: "2.0"\ntags:\n  - "1.0"\n' > "$IN"
+yaml_case "(r5) U+0085 NEXT LINE in a comment line" r-nel 1.0 1 \
+  "images/r-nel/image.yaml has an unsupported base layout: line 6" "has a Unicode line break" < "$IN"
+printf 'name: r-ps\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\n  # c\342\200\251  version: "2.0"\ntags:\n  - "1.0"\n' > "$IN"
+yaml_case "(r6) U+2029 PARAGRAPH SEPARATOR in a comment line" r-ps 1.0 1 \
+  "images/r-ps/image.yaml has an unsupported base layout: line 6" "has a Unicode line break" < "$IN"
+# After the block: a whole second base hides behind a CR in the last comment.
+printf 'name: r-crbase\nbase:\n  registry: ghcr.io\n  repository: nq-rdl/p\n  version: "1.0"\ntags:\n  - "1.0"\n# end\rbase: {registry: ghcr.io, repository: nq-rdl/other, version: "2.0"}\n' > "$IN"
+yaml_case "(r7) a CR hiding a second top-level base: after the block" r-crbase 1.0 1 \
+  "images/r-crbase/image.yaml has unsupported YAML: line 8" "has a carriage return (CR) inside the line" < "$IN"
+# Guard: CRLF line ends are one line break to YAML and to the reader.
+printf 'name: r-crlf\r\nbase:\r\n  registry: ghcr.io\r\n  repository: nq-rdl/p\r\n  version: "1.0"\r\ntags:\r\n  - "1.0"\r\n' > "$IN"
+yaml_case "(r8) CRLF line ends" r-crlf 1.0 0 "PASS: images/r-crlf/Containerfile" < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (s) keys YAML reads as base (or base.version) that are not plain 'key:' lines -> exit 1 ==="
+# Each line below, after a correct block, is a second top-level key "base" to PyYAML and conftest,
+# which keep the last one (base == 'x'); the second-base: rule only knew base:, "base": and
+# 'base':. Only a plain key, a "- " item, a comment or one leading --- may start at column 0.
+{ printf '%s\n' 'name: s-explicit'; good_tail; printf '%s\n' '? base' ': x'; } > "$IN"
+yaml_case "(s1) an explicit key '? base'" s-explicit 1.0 1 \
+  "images/s-explicit/image.yaml has unsupported YAML: line 8" "starts with a YAML indicator" < "$IN"
+{ printf '%s\n' 'name: s-escaped'; good_tail; printf '%s\n' '"ba\x73e": x'; } > "$IN"
+yaml_case "(s2) an escaped double-quoted key" s-escaped 1.0 1 \
+  "images/s-escaped/image.yaml has unsupported YAML: line 8" "has text after a quoted string" < "$IN"
+{ printf '%s\n' 'name: s-uescape'; good_tail; printf '%s\n' '"\u0062ase": x'; } > "$IN"
+yaml_case "(s3) a \\u-escaped double-quoted key" s-uescape 1.0 1 \
+  "images/s-uescape/image.yaml has unsupported YAML: line 8" "has text after a quoted string" < "$IN"
+{ printf '%s\n' 'name: s-tagged'; good_tail; printf '%s\n' '!!str base: x'; } > "$IN"
+yaml_case "(s4) a tagged key" s-tagged 1.0 1 \
+  "images/s-tagged/image.yaml has unsupported YAML: line 8" "has an anchor (&), alias (*) or tag (!)" < "$IN"
+{ printf '%s\n' 'name: s-anchored'; good_tail; printf '%s\n' '&k base: x'; } > "$IN"
+yaml_case "(s5) an anchored key" s-anchored 1.0 1 \
+  "images/s-anchored/image.yaml has unsupported YAML: line 8" "has an anchor (&), alias (*) or tag (!)" < "$IN"
+{ printf '%s\n' 'name: &n base'; good_tail; printf '%s\n' '*n : x'; } > "$IN"
+yaml_case "(s6) an alias key naming the string base" s-alias 1.0 1 \
+  "images/s-alias/image.yaml has unsupported YAML: line 1" "has an anchor (&), alias (*) or tag (!)" < "$IN"
+# The bare-base: rule, which names the problem, still gets these first (a generic rule fails
+# them too, so these pin the message).
+{ printf '%s\n' 'name: s-dqbase'; good_tail; printf '%s\n' '"base": x'; } > "$IN"
+yaml_case "(s7) a later double-quoted base key" s-dqbase 1.0 1 \
+  "images/s-dqbase/image.yaml has an unsupported base layout: line 8" 'is not a bare "base:" line' < "$IN"
+{ printf '%s\n' 'name: s-spbase'; good_tail; printf '%s\n' 'base : x'; } > "$IN"
+yaml_case "(s8) a later 'base :' key" s-spbase 1.0 1 \
+  "images/s-spbase/image.yaml has an unsupported base layout: line 8" 'is not a bare "base:" line' < "$IN"
+# A second document: conftest reads both (base.* of the first passes its policy), PyYAML refuses
+# the file. Also "..." (document end), which this check does not read either.
+{ printf '%s\n' 'name: s-doc2'; good_tail; printf '%s\n' '---' 'tags:' '  - "2.0"'; } > "$IN"
+yaml_case "(s9) a second YAML document" s-doc2 1.0 1 \
+  "images/s-doc2/image.yaml has unsupported YAML: line 8" "is a YAML document marker" < "$IN"
+{ printf '%s\n' 'name: s-docend'; good_tail; printf '%s\n' '...'; } > "$IN"
+yaml_case "(s10) a document end marker" s-docend 1.0 1 \
+  "images/s-docend/image.yaml has unsupported YAML: line 8" "is a YAML document marker" < "$IN"
+{ printf '%s\n' '--- # image metadata' 'name: s-docstart'; good_tail; } > "$IN"
+yaml_case "(s11) one leading --- is fine" s-docstart 1.0 0 "PASS: images/s-docstart/Containerfile" < "$IN"
+# Under base:, a quoted or tagged "version" key after the plain one is base.version "2.0" to PyYAML.
+{ printf '%s\n' 'name: s-dqver'; good_tail | sed 4q; printf '%s\n' '  "version": "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
+yaml_case "(s12) a double-quoted version key under base:" s-dqver 1.0 1 \
+  "images/s-dqver/image.yaml has an unsupported base layout: line 6" 'is not a "key: value" or "key:" line' < "$IN"
+{ printf '%s\n' 'name: s-tagver'; good_tail | sed 4q; printf '%s\n' '  !!str version: "2.0"' 'tags:' '  - "1.0"'; } > "$IN"
+yaml_case "(s13) a tagged version key under base:" s-tagver 1.0 1 \
+  "images/s-tagver/image.yaml has an unsupported base layout: line 6" 'is not a "key: value" or "key:" line' < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (u) bytes YAML rejects: NUL, control characters, invalid UTF-8 -> exit 1 ==="
+{ printf '%s\n' 'name: u-nul'; good_tail; printf 'x\000\n'; } > "$IN"
+yaml_case "(u1) a NUL byte" u-nul 1.0 1 "images/u-nul/image.yaml has a NUL byte" < "$IN"
+{ printf '%s\n' 'name: u-ff'; good_tail; printf '# \014\n'; } > "$IN"
+yaml_case "(u2) a form feed in a comment" u-ff 1.0 1 \
+  "images/u-ff/image.yaml has unsupported YAML: line 8" "has a control or other non-printable character" < "$IN"
+{ printf '%s\n' 'name: u-c1'; good_tail; printf '# \302\222\n'; } > "$IN"
+yaml_case "(u3) a C1 control character (U+0092)" u-c1 1.0 1 \
+  "images/u-c1/image.yaml has unsupported YAML: line 8" "has a control or other non-printable character" < "$IN"
+{ printf '%s\n' 'name: u-nonchar'; good_tail; printf '# \357\277\276\n'; } > "$IN"
+yaml_case "(u4) the noncharacter U+FFFE" u-nonchar 1.0 1 \
+  "images/u-nonchar/image.yaml has unsupported YAML: line 8" "has a control or other non-printable character" < "$IN"
+{ printf '%s\n' 'name: u-badutf8'; good_tail; printf '# \377\n'; } > "$IN"
+yaml_case "(u5) invalid UTF-8" u-badutf8 1.0 1 \
+  "images/u-badutf8/image.yaml has unsupported YAML: line 8" "is not valid UTF-8" < "$IN"
+# Guards: UTF-8 text (jamovi-ubi9's description has an em dash) and a leading byte order mark.
+{ printf 'name: u-utf8\ndescription: jamovi \342\200\224 caf\303\251 \360\237\230\200\n'; good_tail; } > "$IN"
+yaml_case "(u6) UTF-8 text" u-utf8 1.0 0 "PASS: images/u-utf8/Containerfile" < "$IN"
+{ printf '\357\273\277name: u-bom\n'; good_tail; } > "$IN"
+yaml_case "(u7) a leading UTF-8 byte order mark" u-bom 1.0 0 "PASS: images/u-bom/Containerfile" < "$IN"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== (v) block structure YAML rejects -> exit 1; valid nesting -> exit 0 ==="
+# PyYAML (and conftest) reject each of these files; the reader passed them.
+{ printf '%s\n' 'name: v-align'; good_tail; printf '%s\n' ' - "2.0"'; } > "$IN"
+yaml_case "(v1) a line that lines up with no key or item" v-align 1.0 1 \
+  "images/v-align/image.yaml has unsupported YAML: line 8" "does not line up with the keys or items above it" < "$IN"
+{ printf '%s\n' 'name: v-colon' 'description: a: b'; good_tail; } > "$IN"
+yaml_case "(v2) ': ' inside a plain value" v-colon 1.0 1 \
+  "images/v-colon/image.yaml has unsupported YAML: line 2" 'has ": " (or a final ":") inside a plain value' < "$IN"
+{ printf '%s\n' '- x' 'name: v-root'; good_tail; } > "$IN"
+yaml_case "(v3) a top level that is not a mapping" v-root 1.0 1 \
+  "images/v-root/image.yaml has unsupported YAML: line 1" "the file must be a block mapping of plain keys" < "$IN"
+{ printf '%s\n' 'name: v-cmt' 'description: Jupyter' '  # a comment ends a plain value' '  more'; good_tail; } > "$IN"
+yaml_case "(v4) a plain value continued after a comment line" v-cmt 1.0 1 \
+  "images/v-cmt/image.yaml has unsupported YAML: line 4" "is indented deeper than the line above it" < "$IN"
+{ printf '%s\n' 'name: v-deeper' 'support:' '  status: stable' '    eol: x'; good_tail; } > "$IN"
+yaml_case "(v5) a key indented under a key that has a value" v-deeper 1.0 1 \
+  "images/v-deeper/image.yaml has unsupported YAML: line 4" "is indented deeper than the line above it" < "$IN"
+{ printf '%s\n' 'name: v-dedent' 'support:' '    status: stable' '  eol: x'; good_tail; } > "$IN"
+yaml_case "(v6) a key indented between two levels" v-dedent 1.0 1 \
+  "images/v-dedent/image.yaml has unsupported YAML: line 4" "does not line up with the keys or items above it" < "$IN"
+{ printf '%s\n' 'name: v-item' '- a'; good_tail; } > "$IN"
+yaml_case "(v7) a sequence item where a key is expected" v-item 1.0 1 \
+  "images/v-item/image.yaml has unsupported YAML: line 2" 'is not a "key: value" line, but the mapping above continues here' < "$IN"
+{ printf '%s\n' 'name: v-seqkey' 'owners:' '  - a' '  b: c'; good_tail; } > "$IN"
+yaml_case "(v8) a key where a sequence item is expected" v-seqkey 1.0 1 \
+  "images/v-seqkey/image.yaml has unsupported YAML: line 4" 'is not a "- " item, but the sequence above continues here' < "$IN"
+# Guards: indentless sequences, mappings in sequence items, an empty item with its value below,
+# and a plain value continued on more-indented lines (with a blank line), all read by PyYAML
+# with the same base.
+yaml_case "(v9) valid nesting and a multi-line plain value outside base:" v-ok 1.0 0 \
+  "PASS: images/v-ok/Containerfile" <<'EOF'
+name: v-ok
+description: Jupyter base-notebook on UBI9
+  (JupyterLab + Notebook)
+
+  more text
+owners:
+- nq-rdl/platform
+- nq-rdl/data-engineering
+extra:
+  - name: a
+    url: https://x.example:443/y
+  - name: b
+    list:
+    - c
+    -
+      d
+  -
+    - e
+base:
+  registry: ghcr.io
+  upstream:
+    mirrors:
+    - x
+  repository: nq-rdl/p
+  version: "1.0"
+tags:
+  - "1.0"
+EOF
 
 # ---------------------------------------------------------------------------
 echo ""

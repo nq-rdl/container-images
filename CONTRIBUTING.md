@@ -47,6 +47,20 @@ A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAI
 a block mapping of one-line `key: value` lines, indented with spaces and with a space after each
 colon (`registry:ghcr.io` is a string to YAML, not a key): `base.registry` (`ghcr.io`),
 `base.repository` (`nq-rdl/<parent>`) and `base.version` (the ARG tag).
+
+```yaml
+base:
+  registry: ghcr.io
+  repository: nq-rdl/<parent>
+  version: "<tag>"
+```
+
+The check reads the file line by line, so the whole of a chained image's `image.yaml` must be
+plain block YAML: plain keys, `- ` list items and one-line values, indented with spaces, LF or
+CRLF line ends. It fails a file with a quoted string or `[...]`/`{...}` that spans lines, any
+block scalar (`|`, `>`) or flow collection, an anchor, alias or tag (`&`, `*`, `!`), a quoted or
+`? ` key, a second YAML document, a tab, or a stray CR or Unicode line break, because YAML could
+then read the `base:` lines differently.
 `pixi run policy-check-chained-bases` (also run in CI by `validate-base-pins.yml`) fails on a
 missing `@sha256:` digest or any mismatch, so a tag bump updates both files in the same PR. Set
 the `ARG BASE_CONTAINER` default once, before the first `FROM`: the check fails a default set

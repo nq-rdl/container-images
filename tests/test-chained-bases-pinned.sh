@@ -25,12 +25,16 @@
 # Each line of the block is `key: value` or `key:`, indented with spaces: YAML makes a ':' a
 # mapping key only before a space or the end of the line, so `registry:ghcr.io` lines under
 # base: are one plain string, not a mapping. Values may be unquoted, 'single'- or
-# "double"-quoted, with a trailing # comment, and must fit on one line. A chained image with no
-# image.yaml, a flow mapping (`base: {...}`), a missing or repeated key, a second `base:`, a
-# line that is not `key: value`/`key:` (a missing space after ':', a tab, a line indented less
-# than the first key) or a multi-line value (a block scalar `|`/`>`, or a plain scalar continued
-# on a more-indented line, which YAML folds into the value) FAILs loudly rather than being
-# under-checked or read differently from YAML.
+# "double"-quoted, with a trailing # comment, and must fit on one line.
+# awk reads lines, so the WHOLE file must be YAML whose lines mean what they say one at a time:
+# a block mapping of plain keys, block sequences and one-line values, spaces for indentation,
+# LF or CRLF line ends, valid UTF-8. A quoted string or flow collection ([...] {...}) spanning
+# lines, a block scalar (| >), an anchor, alias or tag, a quoted or explicit (? ) key, a second
+# document, a tab, a CR inside a line or a Unicode line break anywhere in the file could make
+# YAML read the base: lines as something else, so each FAILs (read_base lists the rules).
+# A chained image with no image.yaml, a flow mapping (`base: {...}`), a missing or repeated
+# key, a second `base:`, a line that is not `key: value`/`key:` or a multi-line base.* value
+# FAILs loudly too, rather than being under-checked or read differently from YAML.
 # Hermetic cases: tests/test-chained-bases-pinned-fixtures.sh.
 set -euo pipefail
 
@@ -47,67 +51,171 @@ pass() { echo "PASS: $1"; }
 re='^(ghcr\.io)/(nq-rdl/[a-z0-9._-]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$'
 
 # read_base <image.yaml>: print base.registry, base.repository and base.version of the
-# top-level `base:` block mapping, one per line (empty if absent). Only keys at the block's own
-# indentation count, so a nested `version:` (or one under `runtime:`) can never stand in for
-# base.version. A block YAML would not read as this mapping, or a value this reader cannot see
-# whole, prints the reason instead and exits 2:
-#   - the base: line is not a bare `base:` (optionally with a # comment), or comes twice;
-#   - a line at the first key's indentation is not `key: value` or `key:` (YAML reads a ':' as
-#     a mapping key only before a space or the end of the line: under base:, lines like
-#     `registry:ghcr.io` are one plain string, not a mapping), repeats a key, or a line is
-#     indented less than the first key;
-#   - a non-comment line has a tab (PyYAML rejects a tab as indentation, after a ':' and before
-#     a comment; a tab inside a comment line is fine);
-#   - a base.* value is a block scalar, or the next non-blank, non-comment line is indented
-#     deeper than its key, which continues the value.
-# Lines nested under another key of the block are skipped (only the tab rule applies), as is
-# the rest of the file: conftest (policy-check-image-meta, policy.yml) parses every image.yaml
-# as YAML and fails on a syntax error there.
+# top-level `base:` block mapping, one per line (empty if absent), or print why the file cannot
+# be read that way and exit 2.
+#
+# awk reads the file one line at a time, so it only reads files whose every line means to YAML
+# what it means line by line. It checks EVERY line of the file against that subset (a block
+# mapping of plain keys, with one-line values) and fails anything else, instead of guessing:
+#   - bytes: a NUL, control or other non-printable character, or invalid UTF-8 (YAML rejects
+#     them); a CR anywhere but in a CRLF line end, or U+0085, U+2028 or U+2029: YAML breaks the
+#     line there, so the rest of the awk line is a new line (a key) to YAML. A leading byte order
+#     mark is dropped, as YAML does.
+#   - a tab outside a comment line (PyYAML rejects a tab as indentation, after a ':' and before
+#     a comment);
+#   - a line that is not `[- ...][key: ]value` with a plain key (letters, digits, _ . -; the
+#     colon followed by a space or the end of the line) and a one-line value: a quoted string
+#     must close on its line with at most a ` # comment` after it; no flow collection ([ {),
+#     block scalar (| >), anchor, alias or tag (& * !), explicit key (? ) or other indicator; no
+#     ": " inside a plain value. YAML would read the lines after an open quote or bracket into
+#     one value, and quoted, escaped, tagged, anchored, aliased or explicit keys can spell "base"
+#     (or "version") without looking like it;
+#   - a document marker (--- or ...), other than one --- before the first key;
+#   - block structure YAML rejects: the first line not a key at column 0, a line that lines up
+#     with no open mapping or sequence, or one indented deeper than a line that already has a
+#     value (unless it continues a plain value, as YAML allows).
+# Then, for the top-level base: block (only keys at the block's own indentation count, so a
+# nested `version:` (or one under `runtime:`) can never stand in for base.version), it fails:
+#   - a base: line that is not a bare `base:` (optionally with a # comment), or a second one;
+#   - a line at the first key's indentation that is not `key: value` or `key:`, a repeated key,
+#     or a line indented less than the first key;
+#   - a base.* value that is a block scalar, or continues on a more-indented line.
 read_base() {
-  awk '
-    function layout(why) { bad = "has an unsupported base layout: line " NR " \"" $0 "\" " why; exit }
-    BEGIN { ind = -1 }
-    { sub(/\r$/, "") }
-    inblk {
-      if ($0 ~ /^ *(#.*)?$/) next              # blank and comment lines
-      if ($0 ~ /\t/) layout("has a tab: indent and separate with spaces")
-      match($0, /^ */); cur = RLENGTH
-      if (pend != "") {                        # the line after a base.* key: is its value continued?
-        if (cur > ind) {
-          bad = "base." pend " has an unsupported multi-line value: the value continues on a more-indented line; write it on one line"
-          exit
-        }
-        pend = ""
-      }
-      if (cur == 0) inblk = 0                  # the next top-level key ends the block
-      else {
-        if (ind < 0) ind = cur
-        if (cur > ind) next                    # nested under another key of the block
-        if (cur < ind) layout("is indented less than the first key of the base: block")
-        line = substr($0, cur + 1)
-        k = line; sub(/:.*/, "", k)
-        v = substr(line, length(k) + 2)        # after the colon
-        if (index(line, ":") == 0 || k !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || (v != "" && v !~ /^ /))
-          layout("is not a \"key: value\" or \"key:\" line (a key needs a space or the end of the line after its colon; \"key:value\" is plain text, not a key)")
-        if (k in seen) layout("repeats the key \"" k "\" (YAML keeps the last one); remove the duplicate")
-        seen[k] = 1
-        if (k != "registry" && k != "repository" && k != "version") next
-        sub(/ +#.*$/, "", v); sub(/^ +/, "", v); sub(/ +$/, "", v)
-        if (v ~ /^[|>]/) {
-          bad = "base." k " has an unsupported multi-line value: a block scalar (| or >); write it on one line"
-          exit
-        }
-        if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
-        val[k] = v; pend = k
-        next
-      }
+  # A NUL byte: awks disagree on it (some end the line there), so look for it here.
+  # shellcheck disable=SC2094  # tr and cmp only read "$1"; nothing writes it
+  if ! LC_ALL=C tr -d '\000' < "$1" | cmp -s - "$1"; then
+    echo "has a NUL byte, which YAML rejects"; return 2
+  fi
+  # LC_ALL=C: awk compares bytes, which the UTF-8 and line-break patterns below rely on.
+  LC_ALL=C awk '
+    function show(s) { gsub(/\r/, "\\r", s); gsub(/\t/, "\\t", s); gsub(/[\001-\037\177]/, "?", s); return s }
+    function layout(why) { bad = "has an unsupported base layout: line " NR " \"" show(raw) "\" " why; exit }
+    function stop(why) {
+      if (inblk) layout(why)
+      bad = "has unsupported YAML: line " NR " \"" show(raw) "\" " why; exit
     }
-    /^base:( +(#.*)?)?$/ {
-      if (nbase++) layout("is a second top-level base: key (YAML keeps the last one); remove the duplicate")
-      inblk = 1; next
+    # qend(s): the index of the quote that closes the quoted string s starts with, or 0.
+    function qend(s,   q, i, n, ch) {
+      q = substr(s, 1, 1); n = length(s)
+      for (i = 2; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (q == "\"" && ch == "\\") i++                  # an escape: skip the next character
+        else if (ch == q) {
+          if (q == "\047" && substr(s, i + 1, 1) == "\047") i++ # \047\047 is a quote inside
+          else return i
+        }
+      }
+      return 0
     }
-    /^(base|"base"|\047base\047)[ \t]*:/ {
-      layout("is not a bare \"base:\" line: write \"base:\" (optionally followed by spaces and a # comment) above an indented block mapping; flow mappings, values and tabs on the base: line are not parsed")
+    function push(c, t, i) { sp++; stc[sp] = c; stt[sp] = t; sti[sp] = i }
+    BEGIN { ind = -1; sp = -1; cont = -1 }
+    {
+      raw = $0
+      if (NR == 1) sub(/^\357\273\277/, "")
+      sub(/\r$/, "")
+      if (/\r/) stop("has a carriage return (CR) inside the line: YAML breaks the line there, so the rest is a new line to YAML; end lines with LF or CRLF")
+      if (/\302\205|\342\200[\250\251]/) stop("has a Unicode line break (U+0085, U+2028 or U+2029): YAML breaks the line there, so the rest is a new line to YAML")
+      if (/[\001-\010\013\014\016-\037\177]/ || /\302[\200-\237]/ || /\357\277[\276\277]/)
+        stop("has a control or other non-printable character, which YAML rejects")
+      t = $0
+      gsub(/[\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277]/, "", t)
+      if (t ~ /[\200-\377]/) stop("is not valid UTF-8")
+      if (/^(base|"base"|\047base\047)[ \t]*:/ && !/^base:( +(#.*)?)?$/)
+        layout("is not a bare \"base:\" line: write \"base:\" (optionally followed by spaces and a # comment) above an indented block mapping; flow mappings, values and tabs on the base: line are not parsed")
+      if (/^ *(#.*)?$/) { if (/#/) cont = -1; next }      # blank and comment lines; a comment ends a plain value
+      if (/\t/) stop("has a tab: indent and separate with spaces")
+      match($0, /^ */); col = RLENGTH; p = substr($0, col + 1)
+      if (col == 0 && p ~ /^(---|\.\.\.)( |$)/) {
+        if (p ~ /^---( *| +#.*)$/ && sp < 0 && !ndoc++) next
+        stop("is a YAML document marker: only one --- before the first key is read (YAML starts another document at a later --- or after ...)")
+      }
+      # Split the line: "- " sequence entries, a plain key, the value.
+      nd = 0; c = col
+      while (p ~ /^-( |$)/) { dc[++nd] = c; match(p, /^- */); c += RLENGTH; p = substr(p, RLENGTH + 1) }
+      key = ""
+      if (p ~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*:( |$)/) {
+        key = substr(p, 1, index(p, ":") - 1); kc = c
+        p = substr(p, length(key) + 2); sub(/^ +/, "", p)
+      }
+      v = p; vt = ""; perr = ""
+      if (v ~ /^#/) v = ""
+      nov = (v == ""); f = substr(v, 1, 1)
+      if (!nov) {
+        if (f == "\"" || f == "\047") {
+          e = qend(v)
+          if (!e) perr = "opens a quoted string that does not close on this line: YAML reads the next lines into it; write it on one line"
+          else if (substr(v, e + 1) !~ /^( *| +#.*)$/) perr = "has text after a quoted string: only a \" # comment\" may follow one (a quoted key is not read)"
+          else { v = substr(v, 1, e); vt = "q" }
+        } else if (f == "[" || f == "{") perr = "has a flow collection ([...] or {...}): write it as a block sequence or mapping, one entry per line"
+        else if (f == "|" || f == ">") perr = "has a block scalar (| or >): write the value on one line"
+        else if (f == "&" || f == "*" || f == "!") perr = "has an anchor (&), alias (*) or tag (!), which this check does not resolve"
+        else if (index("?:,]}%@`", f) || v ~ /^-( |$)/) perr = "starts with a YAML indicator (? : , ] } % @ ` or \"- \"): quote the value (an explicit \"? \" key is not read)"
+        else {
+          sub(/ +#.*$/, "", v); sub(/ +$/, "", v)
+          if (v ~ /: |:$/) perr = "has \": \" (or a final \":\") inside a plain value: quote the value (a key is plain letters, digits, _ . - followed by \": \")"
+          vt = "p"
+        }
+      }
+      # The top-level base: block.
+      if (inblk) {
+        if (pend != "") {                        # the line after a base.* key: is its value continued?
+          if (col > ind) {
+            bad = "base." pend " has an unsupported multi-line value: the value continues on a more-indented line; write it on one line"
+            exit
+          }
+          pend = ""
+        }
+        if (col == 0) inblk = 0                  # the next top-level key ends the block
+        else {
+          if (ind < 0) ind = col
+          if (col < ind) layout("is indented less than the first key of the base: block")
+          if (col == ind) {                      # deeper lines are nested under another key of the block
+            if (nd || key == "")
+              layout("is not a \"key: value\" or \"key:\" line (a key is plain letters, digits, _ . - with a space or the end of the line after its colon; \"key:value\" is plain text, not a key)")
+            if (key in seen) layout("repeats the key \"" key "\" (YAML keeps the last one); remove the duplicate")
+            seen[key] = 1
+            if (key == "registry" || key == "repository" || key == "version") {
+              if (f == "|" || f == ">") {
+                bad = "base." key " has an unsupported multi-line value: a block scalar (| or >); write it on one line"
+                exit
+              }
+              val[key] = (vt == "q") ? substr(v, 2, length(v) - 2) : v
+              pend = key
+            }
+          }
+        }
+      }
+      if (perr != "") stop(perr)
+      if (col == 0 && key == "base") {
+        if (nbase++) layout("is a second top-level base: key (YAML keeps the last one); remove the duplicate")
+        inblk = 1
+      }
+      # Block structure. stc/stt/sti: the column, type (m mapping, s sequence) and indentless flag
+      # of each open block; opn/oc/ot: the previous line ended in "key:" (k) or "-" (d) at column
+      # oc, so this line may open a block under it; cont: a plain value may continue on lines
+      # indented deeper than column cont.
+      if (sp < 0) {
+        if (col || nd || key == "") stop("is not a top-level \"key: value\" line: the file must be a block mapping of plain keys")
+        push(0, "m", 0)
+      } else if (opn && (col > oc || (col == oc && ot == "k" && nd))) {
+        if (nd) push(col, "s", col == oc)        # col == oc: an indentless sequence under the key
+        else if (key != "") push(col, "m", 0)
+        else hold = oc                           # the value on its own line
+      } else if (cont >= 0 && col > cont && !nd && key == "" && vt == "p") {
+        next                                     # a plain value continued
+      } else {
+        if (col > stc[sp]) stop("is indented deeper than the line above it, which already has a value (YAML reads it into that value, or rejects it)")
+        while (stc[sp] > col) sp--
+        if (stc[sp] == col && sti[sp] && !nd) sp--   # a key after an indentless sequence ends it
+        if (stc[sp] != col) stop("does not line up with the keys or items above it")
+        if (stt[sp] == "m" && (nd || key == "")) stop("is not a \"key: value\" line, but the mapping above continues here")
+        if (stt[sp] == "s" && !nd) stop("is not a \"- \" item, but the sequence above continues here")
+      }
+      for (i = 2; i <= nd; i++) push(dc[i], "s", 0)
+      if (nd && key != "") push(kc, "m", 0)
+      opn = 0; cont = -1
+      if (nov && (nd || key != "")) { opn = 1; if (key != "") { oc = kc; ot = "k" } else { oc = dc[nd]; ot = "d" } }
+      else if (vt == "p") cont = (key != "") ? kc : (nd ? dc[nd] : hold)
     }
     END {
       if (bad != "") { print bad; exit 2 }
