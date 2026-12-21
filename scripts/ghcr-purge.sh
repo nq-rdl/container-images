@@ -136,7 +136,11 @@ if [ "$APPLY" = 1 ]; then
       why="GHCR_CLEANUP_BUSY_WORKFLOWS is not set"
     elif ! [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
       why="GITHUB_REPOSITORY is not owner/repo (got '${repo}')"
-    elif ! [[ "${wref,,}" == "${repo,,}/.github/workflows/ghcr-cleanup.yml@"?* ]]; then
+    # Only the owner/repo part is compared case-insensitively (GitHub's names are); the path must
+    # be exactly .github/workflows/ghcr-cleanup.yml, the one workflow builds wait for.
+    elif [[ "${wref%%/.github/*}" == "$wref" ]] || [[ "${wref%%/.github/*}" == */*/* ]] \
+      || [[ "$(printf '%s' "${wref%%/.github/*}" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')" ]] \
+      || ! [[ "${wref#*/*/}" == ".github/workflows/ghcr-cleanup.yml@"?* ]]; then
       why="GITHUB_WORKFLOW_REF is not ${repo}/.github/workflows/ghcr-cleanup.yml@<ref> (got '${wref}')"
     fi
     [ -z "$why" ] || die "--apply deletes only in a run of .github/workflows/ghcr-cleanup.yml: ${why}. Builds wait only for that workflow's runs, so a delete from anywhere else could overlap a push. Run without --apply to plan; delete through the workflow (CONTRIBUTING.md, GHCR retention & cleanup)."

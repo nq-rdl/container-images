@@ -230,11 +230,16 @@ that `ghcr-cleanup.yml` is not on it. Any other error fails the step.
 A job that pushes to GHCR needs the same wait step, and its token needs
 `actions: read`. If the job is in a workflow other than `build.yml`, add that
 workflow to `GHCR_CLEANUP_BUSY_WORKFLOWS` in `ghcr-cleanup.yml`.
-`tests/test-ghcr-cleanup.sh` fails until all of these are in place. A push from
+`tests/test-ghcr-cleanup.sh` fails until all of these are in place. It finds
+publishing jobs by matching their commands and `with:` settings, so treat it as a
+regression guard, not a proof: a push hidden behind a local action, a script or a
+reusable workflow is not detected, and still needs the wait step. A push from
 outside GitHub Actions, for example from a laptop, is not covered by the lock.
 Neither would a deletion from outside the GHCR Cleanup workflow be, because
 builds wait only for that workflow's runs. So `scripts/ghcr-purge.sh --apply`
-refuses to run (exit 2) anywhere but in a `ghcr-cleanup.yml` run.
+refuses to run (exit 2) anywhere but in a `ghcr-cleanup.yml` run. The workflow
+path is matched exactly. A local `act` run of `ghcr-cleanup.yml` sets the same
+variables but is invisible to builds, so do not apply under `act` either.
 
 A digest pinned **outside this repo** (for example in a production manifest) is
 only guaranteed to survive while a tag points at it, for 30 days after it was

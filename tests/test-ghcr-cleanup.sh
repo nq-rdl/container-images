@@ -927,7 +927,10 @@ for ref in "test-org/test-repo/.github/workflows/build.yml@refs/heads/main" \
            "other-org/test-repo/.github/workflows/ghcr-cleanup.yml@refs/heads/main" \
            "x/test-org/test-repo/.github/workflows/ghcr-cleanup.yml@refs/heads/main" \
            "test-org/test-repo/.github/workflows/ghcr-cleanup.yml" \
-           "test-org/test-repo/.github/workflows/ghcr-cleanup.yml@"; do
+           "test-org/test-repo/.github/workflows/ghcr-cleanup.yml@" \
+           "test-org/test-repo/.github/workflows/GHCR-Cleanup.yml@refs/heads/main" \
+           "test-org/test-repo/.github/workflows/ghcr-cleanup.YML@refs/heads/main" \
+           "test-org/test-repo/.GitHub/workflows/ghcr-cleanup.yml@refs/heads/main"; do
   v_apply "$V_BUSY" "$V_REPO" "$ref"; v_refused "GITHUB_WORKFLOW_REF=${ref}"
 done
 v_apply "" "" "" true;             v_refused "the override set to 'true' (only 1 counts)"
@@ -1659,7 +1662,8 @@ fi
 echo ""
 echo "=== (x) GHCR publishers wait for the cleanup ==="
 # A step publishes to GHCR when it pushes an image, index, tag, signature or artifact.
-PUBLISH_RE='(^|[[:space:]])push:[[:space:]]*(true|\$\{\{)|--push([[:space:]=]|$)|imagetools[[:space:]]+create'
+PUBLISH_RE='(^|[[:space:]])push:[[:space:]]*["'"'"']?([Tt][Rr][Uu][Ee]|\$\{\{)|--push([[:space:]=]|$)|imagetools[[:space:]]+create'
+PUBLISH_RE+='|manifest[[:space:]]+push|type=registry|push=true'
 PUBLISH_RE+='|(docker|podman|buildah|nerdctl)([[:space:]]+image)?[[:space:]]+push'
 PUBLISH_RE+='|crane[[:space:]]+(copy|cp|push|tag|append|mutate|rebase|flatten|delete|index)'
 PUBLISH_RE+='|oras[[:space:]]+(push|copy|cp|tag|attach|manifest)|skopeo[[:space:]]+(copy|sync|delete)'
@@ -1783,11 +1787,11 @@ XFX="$SANDBOX/wf"
 # xfx <case> <hidden job waits: 0|1>: write $XFX/<case>/ with one workflow whose job `build`
 # waits and publishes, plus the case's hidden publishing job (or steps list).
 xfx() {
-  local d="$XFX/$1" f=x.yml wait="" hidden
+  local d="$XFX/$1" f=x.yml wait="" hidden wait_step
   rm -rf "$d"; mkdir -p "$d"
-  if [ "$2" = 1 ]; then
-    wait=$'      - name: Wait for GHCR cleanup runs to finish\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml\n'
-  fi
+  # shellcheck disable=SC2016  # ${{ github.token }} is workflow text, written literally
+  wait_step=$'      - name: Wait for GHCR cleanup runs to finish\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml\n'
+  if [ "$2" = 1 ]; then wait=$wait_step; fi
   case "$1" in
     key-comment)   hidden=$'  promote:  # retag latest\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n' ;;
     steps-comment) hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps: # retag latest\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n' ;;
@@ -1797,6 +1801,16 @@ xfx() {
     flow-job)      hidden=$'  promote: {runs-on: ubuntu-latest, steps: [{run: crane tag ghcr.io/o/a:1 latest}]}\n' ;;
     flow-steps)    hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps: [{run: crane tag ghcr.io/o/a:1 latest}]\n' ;;
     quoted-jobs)   hidden="" ;;
+    wait-after)    if [ "$2" = 1 ]; then
+                     hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - run: crane tag ghcr.io/o/a:1 latest\n'
+                   else
+                     hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n      - run: crane tag ghcr.io/o/a:1 latest\n'"${wait_step}"
+                   fi ;;
+    push-quoted)   hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - uses: docker/build-push-action@v6\n        with:\n          push: "true"\n' ;;
+    push-caps)     hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - uses: docker/build-push-action@v6\n        with:\n          push: True\n' ;;
+    manifest-push) hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - run: docker manifest push ghcr.io/o/a:1\n' ;;
+    type-registry) hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - run: docker buildx build --output type=registry -t ghcr.io/o/a:1 .\n' ;;
+    outputs-push)  hidden=$'  promote:\n    runs-on: ubuntu-latest\n    steps:\n'"${wait}"$'      - uses: docker/build-push-action@v6\n        with:\n          outputs: type=image,name=ghcr.io/o/a:1,push=true\n' ;;
   esac
   # shellcheck disable=SC2016  # ${{ github.token }} is workflow text, written literally
   {
@@ -1811,7 +1825,8 @@ xfx() {
 }
 echo ""
 echo "=== (x2) the publisher detection fails closed ==="
-for c in key-comment steps-comment second-list yaml-ext flow-job flow-steps quoted-jobs; do
+for c in key-comment steps-comment second-list yaml-ext flow-job flow-steps quoted-jobs \
+         wait-after push-quoted push-caps manifest-push type-registry outputs-push; do
   xfx "$c" 0
   x_scan "$XFX/$c"
   case "$c" in
