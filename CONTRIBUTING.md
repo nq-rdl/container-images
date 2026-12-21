@@ -206,11 +206,17 @@ run.
   than push. Re-run it once the cleanup has finished. The 90 minutes run on the
   clock from the start of the step, so time spent in Actions API calls counts
   too, and each call is cut off when the time is up (with coreutils `timeout`,
-  which GitHub's Ubuntu runners have; without it the time is still checked
-  after each look). An Actions API error is retried up to 3 times, with the
-  same backoff and within the same 90 minutes; a fourth error in a row fails
-  the job rather than push. Only a look in which every query answered, and
-  found no cleanup in progress, lets the job push.
+  which GitHub's Ubuntu runners have). Without `timeout` a call is not cut
+  off: a look that still finds a cleanup in progress, or gets an error, fails
+  the job once it ends after the 90 minutes, but a look that finds no cleanup
+  in progress lets the job push however late it answers. That is safe: the
+  answer is from after the build became active. A cleanup that was not in
+  progress then had either ended, or had not yet checked for builds and stops
+  at any check it makes while the build is active (see below). An Actions API
+  error is retried up to 3 times, with the same backoff and within the same 90
+  minutes; a fourth error in a row fails the job rather than push. Only a look
+  in which every query answered, and found no cleanup in progress, lets the
+  job push.
 
 The repo pins are read once, from the default branch as the run checked it
 out. A merge to the default branch during the run could pin a version that the
@@ -229,12 +235,15 @@ progress, and only after its own check for builds in all five statuses. A build
 is active before any of its jobs waits.
 
 - A build that is active at the cleanup's last check stops the deletions.
+- A build that had ended by that check made all its pushes before it.
 - A build that becomes active after that check looks after it too. It finds the
   cleanup in progress, because the cleanup has been in progress since before
   the check, and waits for it to end. Or the cleanup has already ended.
 - A cleanup that is only queued when a build looks has not checked yet and
-  deletes nothing. When it starts, its check sees the build, which is still
-  active, and it stops before deleting.
+  deletes nothing. A check it makes while the build is still active, as the
+  build is until after its last push, sees the build and stops the cleanup
+  before it deletes. A check after the build has ended lets the cleanup go
+  ahead, which is safe because the build's pushes are done.
 
 So the wait step does not wait for a queued cleanup. Waiting would deadlock: if
 publishing jobs that wait held every runner slot, a queued cleanup would never

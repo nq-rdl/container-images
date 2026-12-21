@@ -119,7 +119,7 @@ jobs:
 
       # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
       # it may be deleting a version this push would reuse. A cleanup still queued, or one that
-      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # starts later, stops at its checks while this run is active; one in progress is waited for
       # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
@@ -320,7 +320,7 @@ jobs:
 
       # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
       # it may be deleting a version this push would reuse. A cleanup still queued, or one that
-      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # starts later, stops at its checks while this run is active; one in progress is waited for
       # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
@@ -434,7 +434,7 @@ jobs:
 
       # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
       # it may be deleting a version this push would reuse. A cleanup still queued, or one that
-      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # starts later, stops at its checks while this run is active; one in progress is waited for
       # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:
@@ -840,7 +840,7 @@ jobs:
 
       # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
       # it may be deleting a version this push would reuse. A cleanup still queued, or one that
-      # starts later, sees this run active and deletes nothing; one in progress is waited for
+      # starts later, stops at its checks while this run is active; one in progress is waited for
       # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
       - name: Wait for GHCR cleanup runs to finish
         env:

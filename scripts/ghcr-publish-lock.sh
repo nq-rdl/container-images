@@ -17,15 +17,20 @@
 #       token's rate limit); a run that is only requested, pending, waiting or queued does not
 #       hold the push (Protocol, below). An Actions API error (or an answer without a run
 #       count) is retried up to 3 times, with the same backoff; a look that gets an answer
-#       resets that count. Exit 1 at a 4th error in a row, or once N minutes (default 90,
-#       longer than the cleanup job's 60-minute timeout) have passed since the wait began:
-#       never publish while a cleanup may be deleting. The N minutes are a deadline on the
-#       clock (date +%s), so time spent in API calls counts as well as the backoff, and each
-#       `gh api` call is bounded by the time left (at least 1 s) with coreutils `timeout` when
-#       it is on PATH (GitHub's ubuntu runners have it). Without `timeout` a call is not
-#       bounded: the deadline is still checked after every look, and a call that hangs runs
-#       until the job's own timeout-minutes. Only a look whose every query answered, without
-#       an error, that no run is in progress lets the push go ahead.
+#       resets that count. Exit 1 at a 4th error in a row, or when a look that found a run in
+#       progress, or got an error, ends N minutes (default 90, longer than the cleanup job's
+#       60-minute timeout) or more after the wait began: never publish while a cleanup may be
+#       deleting. The N minutes are a deadline on the clock (date +%s), so time spent in API
+#       calls counts as well as the backoff, and each `gh api` call is bounded by the time left
+#       (at least 1 s) with coreutils `timeout` when it is on PATH (GitHub's ubuntu runners
+#       have it), so a look cannot run long past the deadline. Without `timeout` a call is not
+#       bounded: a call that hangs runs until the job's own timeout-minutes, and a look that
+#       answers "none in progress" after the deadline still lets the push go ahead. That is
+#       safe: however late it arrives, the answer is from after this build became active, so a
+#       cleanup that was not in progress then had either ended or not checked yet, and any
+#       check it makes while this build is active sees the build and stops (Protocol). Only a
+#       look whose every query answered, without an error, that no run is in progress lets the
+#       push go ahead.
 #   Exit 2: usage error (also: GITHUB_REPOSITORY is not owner/repo, or a WORKFLOW is not a file
 #   in this checkout's .github/workflows, so a typo cannot pass for "no runs").
 # WORKFLOW is a workflow file name in .github/workflows (e.g. build.yml). Needs GITHUB_REPOSITORY
@@ -53,12 +58,16 @@
 # Why a DELETE and a push can never overlap: take a DELETE by a cleanup run C, the check C made
 # right before it, and a publisher job P of a build.yml run B. C is in progress from before
 # that check until after its last DELETE (both are steps of its one job); B is active from
-# before P's wait until after P's last push (P is one of B's jobs).
-#   - If B was active at C's check, C saw it and made no DELETE after it.
-#   - Otherwise B became active after the check, so P's wait looked after the check too. C was
+# before P's wait until after P's last push (P is one of B's jobs). At C's check, B was
+# active, had ended, or was not active yet:
+#   - B was active: C saw it and made no DELETE after the check.
+#   - B had ended: so had P's pushes, all of them before the check, so before the DELETE.
+#   - B was not active yet: it became active after the check, so P's wait looked after the
+#     check too, and so did the look that let P push, however late its answer arrived. C was
 #     then either still in progress, and P waited for it to end, or had ended already: either
-#     way P pushed only after C's last DELETE. C cannot have been merely queued (or requested,
-#     pending, waiting) at P's look: it was in progress at its check, before that look.
+#     way P pushed only after C's last DELETE. C cannot have been merely queued (or
+#     requested, pending, waiting) at P's look: it was in progress at its check, before that
+#     look.
 # So a cleanup that is not yet in progress when a publisher looks has not checked yet and
 # cannot be deleting; any check it makes before that publisher's last push sees the build,
 # still active, and stops it before it deletes. The publisher therefore does not wait for it.
@@ -250,10 +259,11 @@ if [ "$MODE" = check ]; then
   esac
 fi
 
-# wait. Only a look that ends in rc 1 (every query answered: nothing in progress) publishes. An
-# API error (rc 2) is retried like a busy look, up to RETRIES times in a row; any look that gets
-# an answer (rc 0: a run is in progress) resets the count. The limit is a deadline on the clock
-# (now), not a sum of the backoff: a slow API call uses up the wait as much as a sleep does.
+# wait. Only a look that ends in rc 1 (every query answered: nothing in progress) publishes, even
+# one that ends past the deadline (a slow call without timeout; safe, see Usage). An API error
+# (rc 2) is retried like a busy look, up to RETRIES times in a row; any look that gets an answer
+# (rc 0: a run is in progress) resets the count. The limit is a deadline on the clock (now), not
+# a sum of the backoff: a slow API call uses up the wait as much as a sleep does.
 TIMEOUT_CMD=$(command -v timeout || true)
 limit=$((TIMEOUT_MIN * 60)) start=$(now) delay=15 errors=0
 DEADLINE=$((start + limit))

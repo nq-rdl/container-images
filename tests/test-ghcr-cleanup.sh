@@ -107,7 +107,9 @@
 # 1-minute limit it still slept 15s, 30s, 15s; a call taking 100 minutes ended in a publish;
 # the "waited" it logged left out the calls. Against ae4f7b3 8 of its 11 checks failed. The
 # limit is now a deadline on the clock (date +%s, the stub's simulated clock here), and each
-# gh api call is bounded by the time left with coreutils timeout when it is on PATH.
+# gh api call is bounded by the time left with coreutils timeout when it is on PATH. The last
+# two (y9) checks pin the documented fallback, and pass at f06484b too: without timeout, a look
+# that finds no cleanup in progress publishes however late it answers (safe: the lock's Usage).
 # GHCR publish lock (scripts/ghcr-publish-lock.sh, review 4999468658). (y) tests the lock
 # script with the stub gh and a stub sleep: idle -> proceeds, a cleanup in progress for some
 # polls -> backs off 15s/30s/60s/120s then proceeds (one in_progress query per look), a cleanup
@@ -1899,6 +1901,13 @@ else
   check "(y9) no timeout, 4000 s calls, a cleanup in progress: exit 1 after one 15s sleep (the second look ends past the deadline)" \
     "$RC $(sleeps) $(timeouts)" "1 15 "
   check_grep "(y9) ... ::error:: says the 90 min are spent" "^::error::GHCR publish lock: still ghcr-cleanup\.yml: 1 run\(s\) in_progress after 90 min"
+  # A look that answers "none in progress" publishes however late it answers: the answer is from
+  # after this build became active, so it cannot hide a cleanup that would delete during the
+  # push (the lock's Usage and Protocol). Pins the documented fallback.
+  LOCK_STUBS="$NOTIMEOUT" PATH="$MINBIN" GH_CALL_SECONDS=6000 run_lock wait ghcr-cleanup.yml
+  check "(y9) no timeout, a 6000 s call that finds no cleanup in progress: still publishes, past the deadline (exit 0, no sleep)" \
+    "$RC $(sleeps) $(timeouts)" "0  "
+  check_grep "(y9) ... says it is publishing" "^GHCR publish lock: no ghcr-cleanup\.yml run is in progress; publishing\.$"
 
   run_lock check build.yml
   check "(y6) check, nothing active: exit 0, no output" "$RC|$OUTPUT" "0|"
