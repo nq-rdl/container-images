@@ -235,3 +235,7 @@ tests/proxy-ca/.ca/
 # otherwise ignore tests/proxy-ca/lib/).
 !tests/proxy-ca/lib/
 !tests/proxy-ca/lib/**
+# and DO track the shared base-pin helpers in scripts/lib/ (platforms.sh, platforms.jq), which the
+# same `lib/` rule would otherwise ignore.
+!scripts/lib/
+!scripts/lib/**

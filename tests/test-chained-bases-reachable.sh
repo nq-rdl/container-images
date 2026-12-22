@@ -16,7 +16,17 @@
 # explicit step. Platforms are parsed from image.yaml with awk to avoid a
 # yq-flavour dependency; image.yaml uses a simple top-level `platforms:` block list.
 #
+# Offline tests: tests/test-chained-bases-reachable-mocked.sh runs this script against a stub
+# crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
+#
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
+#   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
+#   * platforms line the reader cannot take whole (a continuation,
+#     a block scalar, a multi-line quoted or flow value)             -> FAIL, before any registry call
+#   * a second top-level platforms key, or a top-level line that is
+#     not a plain `name:` key (quoted, anchored or merge key, ...)   -> FAIL, before any registry call
+#   * a line break YAML reads but awk does not split on (a lone CR,
+#     U+0085, U+2028 or U+2029), anywhere in image.yaml              -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -61,6 +71,12 @@ require_tool() {  # $1: tool name
 require_tool crane
 require_tool jq
 
+# index_platforms / missing_platforms / canonical_platforms: the platform extraction, validation
+# and variant-aware comparison shared with validate-base-pins.yml and base-drift.yml (one
+# implementation).
+# shellcheck source=scripts/lib/platforms.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.sh"
+
 # Does a crane error blob indicate an absent tag/repo (vs auth/network/other)?
 # GHCR returns "MANIFEST_UNKNOWN: manifest unknown" for an absent tag on an existing repo
 # (verified against ghcr.io/nq-rdl); anything else (DENIED, auth, network) falls through to FAIL.
@@ -72,13 +88,114 @@ is_absent_error() {
 # Only block-sequence syntax is supported (a `platforms:` line followed by `- value` items);
 # inline flow-sequence (`platforms: [a, b]`) is NOT parsed. The caller fails loudly when a
 # `platforms:` key is present but nothing parses, rather than silently under-checking.
+# Prints "=<value>" per item, empty ones included (the "=" keeps an empty last value from being
+# stripped by $(...)). Only YAML syntax is dropped: the "-", the padding around the value (a CR
+# before the newline included), a comment ("#" after a space or tab) and one pair of matching
+# quotes. Everything else is kept as written for canonical_platforms to judge: "linux/amd 64" and
+# "" fail there instead of reading as linux/amd64 or vanishing.
+# Lines are awk's, split at LF only. YAML (yq, PyYAML) also ends a line at a lone CR, U+0085,
+# U+2028 and U+2029, so a platforms key after one would share an awk line with the text before
+# it (a key, a comment, an item). A line holding one (a CR just before the LF aside) is refused
+# first, comment lines included, the same way as below; the rules below apply to the rest.
+# Fail-closed on a value this reader cannot see whole. Inside the block every line must be blank,
+# a comment, or a "- " item at the first item's indentation, and no item may start a block scalar
+# (| or >) or a flow collection ([ or {). YAML folds a more-indented line into the value above
+# ('- linux/amd64' then '    linux/arm64' is the one value "linux/amd64 linux/arm64"), so a
+# continuation, a block scalar body, the next line of a multi-line quoted value or a nested node
+# is refused: it prints only the reason, naming the line, and exits 2.
+# Fail-closed on a platforms key this reader cannot see, too: yq (build.yml) reads the last of two
+# platforms keys, and reads a quoted, anchored, tagged, explicit ("? "), escaped or merged ("<<")
+# key, or an indented or flow top-level mapping, like a plain one. So every top-level line must be
+# blank, a comment, a plain `name:` key at column 0 (`platforms:` at most once), or a first `---`;
+# an indented line must follow such a key. Anything else (a BOM before line 1's key included) is
+# refused the same way, and is not parsed. `platforms:` with a value after the colon is left to
+# the caller's "none parsed" check.
+# LC_ALL=C: bytes, so only ASCII padding goes (a U+00A0 stays in the value and fails).
 read_platforms() {
-  awk '
-    /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
-    inblk && /^[^[:space:]#]/  { inblk=0 }
-    inblk && /^[[:space:]]*-[[:space:]]*/ {
-      sub(/^[[:space:]]*-[[:space:]]*/, ""); sub(/#.*$/, ""); gsub(/["[:space:]]/, "")
-      if ($0 != "") print
+  LC_ALL=C awk -v sq="'" '
+    # show: the line in double quotes, with \, " and tab escaped, and a CR, U+0085, U+2028 and
+    # U+2029 written as \r and \uXXXX (no gsub: its replacement escapes differ between awks).
+    function show(s,   i, c, out) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" || c == "\"") out = out "\\" c
+        else if (c == "\t") out = out "\\t"
+        else if (c == "\r") out = out "\\r"
+        else if (substr(s, i, 2) == nel) { out = out "\\u0085"; i += 1 }
+        else if (substr(s, i, 3) == ls) { out = out "\\u2028"; i += 2 }
+        else if (substr(s, i, 3) == ps) { out = out "\\u2029"; i += 2 }
+        else out = out c
+      }
+      return "\"" out "\""
+    }
+    function refuse(why, fix) {
+      bad = "line " NR " " show(line) " " why "; " fix
+      exit 2
+    }
+    function refuse_item(why) {
+      refuse(why, "write each platform as a one-line \"- os/arch[/variant]\" item")
+    }
+    function refuse_top(why) {
+      refuse(why, "write each top-level key as a plain \"name:\" line at column 0, with one" \
+                  " \"platforms:\" key")
+    }
+    BEGIN { nel = "\302\205"; ls = "\342\200\250"; ps = "\342\200\251" }  # UTF-8 bytes
+    {
+      line = $0; sub(/\r$/, "", line)
+      # YAML also ends a line at a lone CR, U+0085, U+2028 or U+2029; awk splits only at LF, so a
+      # key after one would hide on this line. Checked first: comment lines included.
+      if (index(line, "\r") || index(line, nel) || index(line, ls) || index(line, ps))
+        refuse("holds a line break that YAML reads and awk does not split on (a CR before the" \
+               " end of the line, U+0085, U+2028 or U+2029)",
+               "end each line with LF or CRLF only, and leave U+0085, U+2028 and U+2029 out")
+      if (line ~ /^[[:space:]]*(#.*)?$/) next          # blank or comment-only line
+    }
+    line !~ /^[ \t]/ {                                 # column 0: a top-level line
+      inblk = 0
+      if (line ~ /^---([ \t]+(#.*)?)?$/) {
+        if (seen) refuse_top("starts a second YAML document (yq reads each one)")
+        seen = 1; next
+      }
+      seen = 1
+      if (line !~ /^[A-Za-z_][A-Za-z0-9_.-]*:([ \t]|$)/)
+        refuse_top("is not a plain top-level \"name:\" key (the only top-level form this reader" \
+                   " takes; YAML may read a platforms key there)")
+      haskey = 1
+      if (line !~ /^platforms:/) next
+      if (keyline)
+        refuse_top("is a second top-level platforms key (the first is on line " keyline \
+                   "; yq reads only the last one)")
+      keyline = NR
+      if (line ~ /^platforms:[ \t]*(#.*)?$/) inblk = 1
+      next
+    }
+    !haskey {
+      refuse_top("is indented before any top-level key (YAML reads an indented mapping as the" \
+                 " top level)")
+    }
+    !inblk { next }
+    {
+      if (line !~ /^[ \t]*-([ \t]|$)/)
+        refuse_item("is not a \"- <platform>\" item (YAML reads it as part of a multi-line" \
+                    " value or as a nested node)")
+      match(line, /^[ \t]*/)
+      if (n == 0) ind = substr(line, 1, RLENGTH)
+      else if (substr(line, 1, RLENGTH) != ind)
+        refuse_item("is indented differently from the first item (YAML reads a more-indented one" \
+                    " as part of the value above)")
+      v = substr(line, RLENGTH + 2)
+      sub(/[ \t]#.*$/, "", v); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+      q = substr(v, 1, 1)
+      if (q == "|" || q == ">") refuse_item("starts a block scalar (| or >)")
+      if (q == "[" || q == "{") refuse_item("starts a flow sequence or mapping")
+      if (length(v) >= 2 && (q == "\"" || q == sq) && substr(v, length(v)) == q)
+        v = substr(v, 2, length(v) - 2)
+      vals[++n] = v
+    }
+    END {
+      if (bad != "") { print bad; exit 2 }
+      for (i = 1; i <= n; i++) print "=" vals[i]
     }
   ' "$1"
 }
@@ -104,16 +221,32 @@ for cf in images/*/Containerfile; do
   if [ ! -f "$yaml" ]; then
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
+  # A platforms block read_platforms cannot see whole (a continuation line, a block scalar, a
+  # multi-line quoted or flow value), a second platforms key, a top-level line that is not a
+  # plain `name:` key, or a line break awk does not split on fails here, before any registry
+  # call, naming the line.
+  if ! plat=$(read_platforms "$yaml"); then
+    fail "$cf: platforms in ${yaml}: ${plat:-cannot be read (awk failed)}"; continue
+  fi
+  # A read loop, not mapfile: bash 3.2 (macOS /bin/bash) has no mapfile.
   WANT=()
-  mapfile -t WANT < <(read_platforms "$yaml")
+  if [ -n "$plat" ]; then
+    while IFS= read -r p; do WANT+=("${p#=}"); done <<<"$plat"
+  fi
   # Fail loudly if image.yaml declares platforms we could not parse (e.g. flow-sequence syntax)
   # instead of silently defaulting to linux/amd64 and under-checking coverage.
   if [ "${#WANT[@]}" -eq 0 ] && grep -qE '^platforms:' "$yaml"; then
     fail "$cf: ${yaml} has a 'platforms:' key but none parsed (only block-sequence supported)"; continue
   fi
-  # image.yaml present but with no platforms: key -> default linux/amd64 (matches the yq step's
-  # `(.platforms // ["linux/amd64"])`).
+  # image.yaml present but with no platforms: key -> default linux/amd64 (matches
+  # platforms_from_json in the workflows' yq steps).
   [ "${#WANT[@]}" -gt 0 ] || WANT=("linux/amd64")
+  # A malformed platform (e.g. `- linux`) is a repo error, not a bootstrap condition: reject it
+  # before the tag probe, whose bootstrap SKIP would otherwise hide it while the parent tag is
+  # unpublished. Coverage is still checked against the index below.
+  if ! bad=$(canonical_platforms "${WANT[@]}" 2>&1 >/dev/null); then
+    fail "$cf: platforms in ${yaml}: ${bad}"; continue
+  fi
 
   # 1) Tag existence probe (bootstrap detection). Capture stderr only:
   #    `2>&1 >/dev/null` order is intentional — point stderr at the $() capture first, THEN
@@ -135,22 +268,22 @@ for cf in images/*/Containerfile; do
   fi
   rm -f "$errf"
 
-  # 3) Platform coverage: must be a non-empty image index covering every WANT platform.
-  # Note: platforms are compared as "os/arch"; the OCI `variant` field (e.g. arm64/v8) is not
-  # included — adequate while every image.yaml declares two-part platforms (all linux/amd64).
-  # This jq filter is intentionally identical to the FROM-pin step in validate-base-pins.yml;
-  # keep the two in sync if the OCI index handling changes.
-  if ! have=$(jq -er '
-        if (.manifests | type) == "array" and (.manifests | length) > 0
-        then [.manifests[].platform | "\(.os)/\(.architecture)"] | join(" ")
-        else error("not a non-empty image index") end' <<<"$mfst" 2>/dev/null); then
-    fail "$cf: ${digest_ref} is not a non-empty image index (crane output: ${mfst})"; continue
+  # 3) Platform coverage: must be a non-empty image index whose runnable entries (attestation
+  #    manifests excluded) cover every WANT platform, variant included (linux/arm/v7 needs an
+  #    arm/v7 entry; linux/arm64 and linux/arm64/v8 are the same platform).
+  #    On failure index_platforms prints only the reason, so $have holds it.
+  if ! have=$(index_platforms <<<"$mfst" 2>&1); then
+    fail "$cf: ${digest_ref} ${have} (crane output: ${mfst})"; continue
   fi
-  miss=0
-  for p in "${WANT[@]}"; do
-    grep -qw "$p" <<<"$have" || { fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; miss=1; }
-  done
-  [ "$miss" -eq 0 ] && pass "$cf: ${digest_ref} resolves and covers ${WANT[*]}"
+  # A malformed platform on either side; the reason says whether it is image.yaml's or the index's.
+  if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
+    fail "$cf: cannot check ${digest_ref} against ${yaml}: ${missing}"; continue
+  fi
+  if [ -n "$missing" ]; then
+    while IFS= read -r p; do fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; done <<<"$missing"
+    continue
+  fi
+  pass "$cf: ${digest_ref} resolves and covers ${WANT[*]}"
 done
 
 echo ""
