@@ -1,6 +1,6 @@
 # Local composite action: install a pinned, checksum-verified crane (google/go-containerregistry)
 # on a Linux runner and fail the job clearly if it is missing or the wrong version afterwards.
-# Used by .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml in place
+# Used by .github/workflows/validate-base-pins.yml, base-drift.yml and ghcr-cleanup.yml in place
 # of a third-party setup action that installed whatever crane release was latest.
 #
 # CRANE_VERSION must equal the crane version in pixi.lock (what `pixi run` uses locally).

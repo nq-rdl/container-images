@@ -1,0 +1,3 @@
+kind: Fixed
+body: scripts/ghcr-purge.sh --apply runs only inside the GHCR Cleanup workflow, which builds wait for; anywhere else it exits 2 (a local run only plans)
+time: 2026-12-21T09:00:00.000000000Z

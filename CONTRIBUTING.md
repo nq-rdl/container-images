@@ -295,6 +295,283 @@ Tags are digest-pinned in git, so rollback is a git revert:
    For an immediate fix, `workflow_dispatch` **Build Images** with the specific
    `image` from the last known-good commit.
 
+## GHCR retention & cleanup
+
+`.github/workflows/ghcr-cleanup.yml` runs `scripts/ghcr-purge.sh` every Sunday
+at 03:17 UTC. It deletes the GHCR versions of this repo's images that nothing can
+pull any more. **It is report-only until a maintainer enables deletion** (see the
+runbook below). Until then each run only plans: its summary table and the
+`ghcr-cleanup-plan-*` artifact show what it would delete.
+
+### What is retained
+
+Only this repo's packages are touched: the `name:` of each `images/*/image.yaml`
+whose directory has a `Containerfile` (the name must equal the directory), plus
+its `{service}` alias. Within each package a version is deleted only if none of
+the following reaches it:
+
+- every tag in the registry (not only the tags in `image.yaml`), and every
+  version the Packages API shows as tagged;
+- every `ghcr.io/nq-rdl/<package>[:tag]@sha256:…` digest pinned in
+  `images/*/Containerfile` or `docker-bake.hcl` (the chained-image pins) on the
+  default branch, whatever branch a manual run is started from;
+- every untagged version created or updated in the last 30 days
+  (`min_age_days`), and every version whose creation or update time cannot be
+  read;
+- the newest superseded build (an old untagged index or manifest that no other
+  version references) that no other rule keeps.
+
+Reachable means the version itself plus everything it leads to. That includes
+every platform child of a multi-arch index, buildx attestation manifests, any
+manifest whose `subject` is kept, and the `subject` of every kept manifest (with
+that subject's own children), repeated until nothing new is reached. If anything
+is uncertain the package is skipped and the run fails. That happens when a tag
+points outside the version listing, a repo pin is missing from the version
+listing while the registry still serves it (or cannot say that it does not), a
+manifest cannot be fetched or read, a kept manifest references a missing digest
+(a child, or a kept referrer's subject), the repo pins cannot be read, or more
+than 100 versions would go. Planning and the post-delete verify read every
+manifest the same strict way (`scripts/ghcr-cleanup-manifest.jq`): it must be
+one JSON object whose `manifests`, if any, is a list of descriptors and whose
+`subject`, if any, is a descriptor, each with a sha256 digest. A repo pin the
+registry does not have at all only gets a note in the plan. Each package's tags
+are re-checked just before its versions are deleted. After the deletions, a
+post-delete verify lists the package's tags again: every tag the plan saw must
+still exist, and everything that a tag (where it points now), a kept tagged
+version or a repo pin reaches must still resolve. A manifest that cannot be
+read counts as not resolving. Otherwise the run fails and prints the restore
+commands.
+
+### Cleanup and builds never overlap
+
+A cleanup must not delete a version while a build pushes an index that reuses
+it. The two sides exclude each other through the GHCR publish lock
+(`scripts/ghcr-publish-lock.sh`), using the run statuses the Actions API reports.
+A run counts as active while it is requested, pending, waiting, queued or in
+progress. It is in progress once a runner runs its job; only then do its steps
+run.
+
+- The cleanup stops while any **Build Images** (`build.yml`) run is active. It
+  checks before it lists anything, and again right before each package's first
+  deletion. If a build has started by then, that package and the ones after it
+  are not applied (`not_applied` in the plan), and the next run retries.
+- Every `build.yml` job that pushes to GHCR (`build`, `publish-aliases`, `bake`,
+  `bake-jamovi`) runs a **Wait for GHCR cleanup runs to finish** step right
+  after its checkout, before it builds or pushes anything. That step waits
+  while a GHCR Cleanup run is in progress, report-only runs included. A
+  cleanup run that is only requested, pending, waiting or queued does not hold
+  it. If a cleanup is still in progress after 90 minutes, the job fails rather
+  than push. Re-run it once the cleanup has finished. The 90 minutes run on the
+  clock from the start of the step, so time spent in Actions API calls counts
+  too, and each call is cut off when the time is up (with coreutils `timeout`,
+  which GitHub's Ubuntu runners have). Without `timeout` a call is not cut
+  off: a look that still finds a cleanup in progress, or gets an error, fails
+  the job once it ends after the 90 minutes, but a look that finds no cleanup
+  in progress lets the job push however late it answers. That is safe: the
+  answer is from after the build became active. A cleanup that was not in
+  progress then had either ended, or had not yet checked for builds and stops
+  at any check it makes while the build is active (see below). An Actions API
+  error is retried up to 3 times, with the same backoff and within the same 90
+  minutes; a fourth error in a row fails the job rather than push. Only a look
+  in which every query answered, and found no cleanup in progress, lets the
+  job push.
+
+The repo pins are read once, from the default branch as the run checked it
+out. A merge to the default branch during the run could pin a version that the
+run is about to delete, and the build check does not see merges. So right
+before each package's first deletion, just before that build check, the run
+also reads the default branch's head through the API. If the head has moved,
+the API's comparison must show that no file the pin scan reads
+(`images/*/Containerfile`, `docker-bake.hcl`) has changed. If one has, or may
+have (rewritten history, or 300 or more changed files, the most the comparison
+lists), that package and the ones after it are not applied, with a notice, and
+the next run re-plans with the new pins. If the API cannot answer, they are not
+applied either, and the run fails.
+
+A deletion and a push cannot overlap. A cleanup deletes only while it is in
+progress, and only after its own check for builds in all five statuses. A build
+is active before any of its jobs waits.
+
+- A build that is active at the cleanup's last check stops the deletions.
+- A build that had ended by that check made all its pushes before it.
+- A build that becomes active after that check looks after it too. It finds the
+  cleanup in progress, because the cleanup has been in progress since before
+  the check, and waits for it to end. Or the cleanup has already ended.
+- A cleanup that is only queued when a build looks has not checked yet and
+  deletes nothing. A check it makes while the build is still active, as the
+  build is until after its last push, sees the build and stops the cleanup
+  before it deletes. A check after the build has ended lets the cleanup go
+  ahead, which is safe because the build's pushes are done.
+
+So the wait step does not wait for a queued cleanup. Waiting would deadlock: if
+publishing jobs that wait held every runner slot, a queued cleanup would never
+get a runner, and the builds would wait until their 90 minutes ran out. The
+cleanup never waits, so it cannot deadlock. It keeps all five statuses, because
+stopping for a queued build only defers the cleanup, and it also catches a
+queued build whose older `build.yml` has no wait step. `build.yml` has no
+`concurrency:` group, because GitHub would cancel older pending builds, and
+`build.yml` builds only the images changed by its push.
+
+The lock rests on these assumptions:
+
+- **The Actions API is fresh.** It reports a build as active as soon as the
+  build is active. It reports a cleanup run as in progress by the time the
+  cleanup first checks for builds; by then the cleanup has spent its checkout,
+  setup and pre-flight test in progress.
+- **Every `build.yml` that can still run has the wait step.** A manual run of
+  **Build Images** from a branch that predates the lock, or a re-run of a build
+  that predates it (GitHub allows re-runs for 30 days), uses that older
+  `build.yml` and pushes without waiting. The cleanup's per-package check still
+  sees such a run, because it is a `build.yml` run. The exposure is a run that
+  becomes active after a package's last check, during the seconds to minutes
+  until that package's last deletion. While deletion is enabled, do not start
+  or re-run such a build. Enabling deletion therefore waits until none can
+  still run (the prerequisite in "Enabling deletion" below).
+
+Pull request builds run the wait step too. They query the Actions API and wait
+while a cleanup run is in progress, for example during the Sunday 03:17 UTC run.
+Any active `build.yml` run, a pull request's included, also stops a cleanup.
+
+GitHub registers `ghcr-cleanup.yml` only once it is on the default branch,
+because it has only schedule and manual triggers. Until then the API answers
+404 when asked for its runs, and no cleanup run can exist. The wait step treats
+that 404 as "no cleanup run" only after the repository's workflow list confirms
+that `ghcr-cleanup.yml` is not on it. Any other error fails the step.
+
+A job that pushes to GHCR needs the same wait step, and its token needs
+`actions: read`. If the job is in a workflow other than `build.yml`, add that
+workflow to `GHCR_CLEANUP_BUSY_WORKFLOWS` in `ghcr-cleanup.yml`.
+`tests/test-ghcr-cleanup.sh` fails until all of these are in place. It finds
+publishing jobs by matching their commands and `with:` settings, so treat it as a
+regression guard, not a proof: a push hidden behind a local action, a script or a
+reusable workflow is not detected, and still needs the wait step. A push from
+outside GitHub Actions, for example from a laptop, is not covered by the lock.
+Neither would a deletion from outside the GHCR Cleanup workflow be, because
+builds wait only for that workflow's runs. So `scripts/ghcr-purge.sh --apply`
+refuses to run (exit 2) anywhere but in a `ghcr-cleanup.yml` run. The workflow
+path is matched exactly. A local `act` run of `ghcr-cleanup.yml` sets the same
+variables but is invisible to builds, so do not apply under `act` either.
+
+A digest pinned **outside this repo** (for example in a production manifest) is
+only guaranteed to survive while a tag points at it, for 30 days after it was
+last created or updated, or while it is the package's newest superseded build.
+After that a cleanup may delete it.
+
+### Enabling deletion
+
+**Prerequisite: every `build.yml` that can still run has the wait step.** The
+lock rests on this (see "The lock rests on these assumptions" above): a build
+that runs an older `build.yml` pushes without waiting. Do not set
+`GHCR_CLEANUP_APPLY` (step 3) until both of these hold:
+
+- **At least 30 days have passed since the publish lock reached the default
+  branch.** GitHub allows a re-run for 30 days, and a re-run of a build that
+  predates the lock uses that older `build.yml`.
+- **No branch that predates the lock is still used for manual Build Images
+  runs**, unless it has merged the default branch since the lock reached it. A
+  manual run uses its branch's `build.yml`.
+
+Until then leave `GHCR_CLEANUP_APPLY` unset: the weekly run only reports.
+Steps 1 and 2 can be done in the meantime. To check both conditions:
+
+```bash
+git fetch --prune origin
+# The date the lock reached the default branch; deletion can be enabled 30 days later.
+git log origin/main --first-parent --diff-filter=A --format='%cs %h %s' -- scripts/ghcr-publish-lock.sh
+# Branches whose build.yml has no wait step. Do not start Build Images from one of
+# them; merge the default branch into it first.
+for b in $(git branch -r --format='%(refname:short)'); do
+  git grep -q 'ghcr-publish-lock.sh wait' "$b" -- .github/workflows/build.yml || echo "$b"
+done
+```
+
+1. Give this repository the **Admin** role on every allowlisted package, both
+   the canonical `-ubi9` and the alias (package page → **Package settings** →
+   **Manage Actions access**). Without that role the workflow's `GITHUB_TOKEN`
+   may be unable to list or delete that package's versions. What the run does
+   then depends on GitHub's answer:
+   - **HTTP 404** (the package is invisible to the token): the package is
+     `SKIP`ped with a warning annotation, and the run still exits 0;
+   - any other listing error: the package is aborted and the run exits 1;
+   - a refused delete: that deletion is reported as failed and the run exits 1.
+
+   `build.yml` publishes every allowlisted package, aliases included, so a
+   `SKIP` row means the token cannot see that package, unless it is a new image
+   that has not been published yet.
+2. **Actions** → **GHCR Cleanup** → **Run workflow** with `apply` unticked.
+   Review the summary table and the plan artifact:
+
+   ```bash
+   jq -r '.packages[] | select(.status == "skip") | "SKIP   \(.package) \(.reason)"' \
+     ghcr-cleanup-plan.json
+   jq -r '.packages[] | select(.package == "bun-ubi9")
+          | (.keep[] | "KEEP   \(.digest) \(.id) \(.why) \(.tags | join(","))"),
+            (.delete[] | "DELETE \(.digest) \(.id)")' ghcr-cleanup-plan.json
+   # The digests to compare: each tag's index and its platform children.
+   crane digest ghcr.io/nq-rdl/bun-ubi9:latest
+   crane manifest ghcr.io/nq-rdl/bun-ubi9:latest | jq '.manifests[] | {digest, platform}'
+   ```
+
+   Any `SKIP` row needs step 1 (or is a new image that has not been
+   published yet). For a multi-arch package (`bun-ubi9`), each tagged index and
+   both of its `linux/amd64` and `linux/arm64` children must be `KEEP`. For a
+   bake image (`r-base-ubi9`), the index, its platform child and its
+   attestation manifest must be `KEEP`, as must the digest `jamovi-deps-ubi9`
+   pins and its children.
+3. Once the prerequisite above holds, set the repository variable
+   `GHCR_CLEANUP_APPLY` to `true` (**Settings** →
+   **Secrets and variables** → **Actions** → **Variables**). Then run the
+   workflow from the default branch (`main`) with `apply` ticked and
+   `package` set to one package, e.g. `bun-ubi9`. A manual run started from
+   any other branch or tag only reports, even with `apply` ticked. The
+   workflow is the only way to delete: a local run of the script only plans.
+4. Check that the run's post-delete verify passed, then pull on both
+   architectures:
+
+   ```bash
+   docker pull --platform linux/amd64 ghcr.io/nq-rdl/bun-ubi9:latest
+   docker pull --platform linux/arm64 ghcr.io/nq-rdl/bun-ubi9:latest
+   ```
+
+5. From then on the weekly schedule deletes. To pause it, delete the
+   `GHCR_CLEANUP_APPLY` variable or set it to `false`. (Any capitalisation of
+   `true` counts as `true`, because GitHub compares strings case-insensitively.)
+
+GitHub may refuse to delete a public version with more than 5,000 downloads.
+If it does, the run reports that deletion as failed and keeps that version's
+children.
+
+To plan locally, run `pixi run -- bash scripts/ghcr-purge.sh --package bun-ubi9`.
+This needs `gh` logged in with a token that can read the org's packages, and
+crane logged in to `ghcr.io` for private packages. It also takes
+`--min-age-days`, `--keep-superseded`, `--max-delete` and `--plan-out`. A local
+run only plans. Deleting is supported only from the GHCR Cleanup workflow: the
+script refuses `--apply` (exit 2) unless it runs in a `ghcr-cleanup.yml` run
+(`GHCR_CLEANUP_BUSY_WORKFLOWS`, `GITHUB_REPOSITORY`, and a
+`GITHUB_WORKFLOW_REF` that names `.github/workflows/ghcr-cleanup.yml`).
+`GHCR_PURGE_ALLOW_APPLY_OUTSIDE_WORKFLOW=1` lifts that rule for the hermetic
+tests only, which use a stub `gh` and `crane`; never set it anywhere else. The
+tests run with `pixi run test-ghcr-cleanup`.
+
+### Restoring a deleted version
+
+GHCR keeps deleted versions restorable for 30 days, and the plan artifact is
+kept for 30 days too. Its `packages[].applied.deleted` lists the version ids each
+run deleted. The plan is rewritten after each package, through a temp file
+renamed over it, so the artifact of a run that was cancelled or timed out is
+never half-written and still has them for every package it finished.
+A package cut off part-way has no `applied`: restore from its `delete` list,
+where ids that were never deleted just fail to restore. If the post-delete
+verify fails, the job log prints the restore commands for that package, and
+the run deletes nothing more: every package after it is recorded with
+`not_applied` (nothing of it was deleted) and the run fails. To restore one
+version (a restore deletes nothing, so it can run from anywhere; deleting
+again goes through the workflow):
+
+```bash
+gh api -X POST /orgs/nq-rdl/packages/container/<package>/versions/<id>/restore
+```
+
 ## Containerfile conventions
 
 - Use `Containerfile`, not `Dockerfile`

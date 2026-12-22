@@ -101,12 +101,30 @@ jobs:
     needs: discover
     if: needs.discover.outputs.matrix != '[]'
     runs-on: ubuntu-latest
+    # The workflow's permissions plus actions: read for the GHCR publish lock step (a job's
+    # permissions: replaces the workflow's, so they are all repeated here).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
+
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, stops at its checks while this run is active; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      - name: Wait for GHCR cleanup runs to finish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -288,8 +306,26 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [discover, build]
     runs-on: ubuntu-latest
+    # The workflow's permissions plus actions: read for the GHCR publish lock step (a job's
+    # permissions: replaces the workflow's, so they are all repeated here).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     steps:
       - uses: actions/checkout@v7
+
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, stops at its checks while this run is active; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      - name: Wait for GHCR cleanup runs to finish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml
 
       - uses: docker/setup-buildx-action@v4
 
@@ -380,12 +416,30 @@ jobs:
 
   bake:
     runs-on: ubuntu-latest
+    # The workflow's permissions plus actions: read for the GHCR publish lock step (a job's
+    # permissions: replaces the workflow's, so they are all repeated here).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     env:
       TAG: "2026.6.0"
       # Keep TAG/MINOR in sync with docker-bake.hcl and the image.yaml tags.
       MINOR: "2026.6"
     steps:
       - uses: actions/checkout@v7
+
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, stops at its checks while this run is active; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      - name: Wait for GHCR cleanup runs to finish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml
       # On pull_request events the bake --load keeps every chain image in the local daemon while
       # each Trivy scan additionally exports a full image copy to /tmp — peak usage can exceed the
       # stock ubuntu-latest free disk (observed: 'no space left on device' in the scipy-notebook
@@ -766,6 +820,15 @@ jobs:
     # datascience bake) so its runtime and failures are isolated. gha cache (mode=max, per-image
     # scope) keeps unchanged rebuilds fast.
     runs-on: ubuntu-latest
+    # The workflow's permissions plus actions: read for the GHCR publish lock step (a job's
+    # permissions: replaces the workflow's, so they are all repeated here).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+      actions: read  # GHCR publish lock: see whether a ghcr-cleanup.yml run is in progress
     env:
       # Keep in sync with docker-bake.hcl and the image.yaml tags.
       R_VERSION: "4.5.0"
@@ -774,6 +837,15 @@ jobs:
       JAMOVI_MINOR: "2.7"
     steps:
       - uses: actions/checkout@v7
+
+      # GHCR publish lock (issue #64): never push while a GHCR cleanup run is in progress, since
+      # it may be deleting a version this push would reuse. A cleanup still queued, or one that
+      # starts later, stops at its checks while this run is active; one in progress is waited for
+      # (90 min at most, then this job fails). Protocol: scripts/ghcr-publish-lock.sh.
+      - name: Wait for GHCR cleanup runs to finish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ghcr-publish-lock.sh wait ghcr-cleanup.yml
       # Same disk-headroom measure as the bake job above: the jamovi chain's images are even
       # larger, and Trivy's per-scan /tmp export needs the same headroom.
       - name: Free runner disk space

@@ -72,3 +72,15 @@ jobs:
 
       - name: Run base-drift PR step tests
         run: bash tests/test-base-drift-pr.sh
+
+  # Hermetic (stub gh + stub crane, temp sandbox): needs only bash and the runner's jq. Here
+  # rather than in validate-base-pins.yml because Lint runs on every PR, so a change to the
+  # cleanup script, selector, publish lock, test, or any workflow (ghcr-cleanup.yml, and every
+  # job that publishes to GHCR, are checked statically) is always tested.
+  ghcr-cleanup-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test GHCR cleanup selector and script (offline, hermetic)
+        run: bash tests/test-ghcr-cleanup.sh
