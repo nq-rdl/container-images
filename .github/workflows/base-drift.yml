@@ -25,7 +25,7 @@ jobs:
     outputs:
       images: ${{ steps.set.outputs.images }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: set
         run: |
           set -euo pipefail
@@ -42,8 +42,10 @@ jobs:
       matrix:
         image: ${{ fromJson(needs.discover.outputs.images) }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: imjasonh/setup-crane@v0.7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pinned, checksum-verified crane (version == pixi.lock). It does no registry login: the FROM
+      # pins this job resolves (registry.access.redhat.com, Docker Hub) are read anonymously.
+      - uses: ./.github/actions/setup-crane
 
       - name: Install yq
         run: |

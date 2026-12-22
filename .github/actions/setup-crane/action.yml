@@ -1,0 +1,69 @@
+# Local composite action: install a pinned, checksum-verified crane (google/go-containerregistry)
+# on a Linux runner and fail the job clearly if it is missing or the wrong version afterwards.
+# Used by .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml in place
+# of a third-party setup action that installed whatever crane release was latest.
+#
+# CRANE_VERSION must equal the crane version in pixi.lock (what `pixi run` uses locally).
+# tests/test-crane-version-sync.sh enforces that, offline, in validate-base-pins.yml.
+#
+# Bump procedure (same PR as the pixi.lock crane bump):
+#   1. Set CRANE_VERSION below to the new version (no leading "v").
+#   2. Download https://github.com/google/go-containerregistry/releases/download/v<version>/checksums.txt
+#      and copy the SHA-256 of go-containerregistry_Linux_x86_64.tar.gz into CRANE_SHA256_X64 and
+#      of go-containerregistry_Linux_arm64.tar.gz into CRANE_SHA256_ARM64.
+#   3. Run `pixi run policy-check-crane-pin`.
+#
+# This action does NO registry login. Callers that need one log in explicitly (validate-base-pins
+# runs `crane auth login ghcr.io`); public reads from GHCR, registry.access.redhat.com and
+# Docker Hub work anonymously.
+name: Setup crane (pinned)
+description: Install a pinned, checksum-verified crane on a Linux runner and verify its version.
+runs:
+  using: composite
+  steps:
+    - name: Install and verify crane
+      shell: bash
+      env:
+        CRANE_VERSION: "0.21.6"
+        # SHA-256 of the release tarballs, from the release's published checksums.txt.
+        CRANE_SHA256_X64: 7ebbdcd05b652345c1f5105f8475e518534b90d66f3bdb50017be63f426ea435
+        CRANE_SHA256_ARM64: 6f61571ca0c2a5da27c2927fcb143255ccb2b74b8977dfcb44645b372ab0f951
+      run: |
+        set -euo pipefail
+        if [ "${RUNNER_OS:-}" != "Linux" ]; then
+          echo "::error::setup-crane supports Linux runners only (RUNNER_OS='${RUNNER_OS:-}')"; exit 1
+        fi
+        case "${RUNNER_ARCH:-}" in
+          X64)   asset=go-containerregistry_Linux_x86_64.tar.gz; sha="${CRANE_SHA256_X64}" ;;
+          ARM64) asset=go-containerregistry_Linux_arm64.tar.gz;  sha="${CRANE_SHA256_ARM64}" ;;
+          *) echo "::error::setup-crane: unsupported runner arch '${RUNNER_ARCH:-}'"; exit 1 ;;
+        esac
+        tmp="${RUNNER_TEMP}/setup-crane"
+        rm -rf "$tmp"; mkdir -p "$tmp"
+        url="https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/${asset}"
+        # --retry-all-errors also retries HTTP errors such as a Releases 504. Without --retry-delay
+        # curl backs off exponentially (1, 2, 4, 8, 16 s) between the 5 retries. Each attempt is
+        # bounded so a transfer that stalls after connecting fails and is retried instead of
+        # hanging the job: under 10 KiB/s for 30 s aborts it, and so does 300 s in total (the
+        # ~16 MB tarball normally takes seconds).
+        if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --connect-timeout 20 \
+               --speed-limit 10240 --speed-time 30 --max-time 300 \
+               -o "${tmp}/${asset}" "$url"; then
+          echo "::error::setup-crane: download of ${url} failed after retries"; exit 1
+        fi
+        if ! echo "${sha}  ${tmp}/${asset}" | sha256sum -c -; then
+          echo "::error::setup-crane: SHA-256 mismatch for ${asset} (crane ${CRANE_VERSION})"; exit 1
+        fi
+        tar -xzf "${tmp}/${asset}" -C "$tmp" crane
+        install -m 0755 "${tmp}/crane" /usr/local/bin/crane
+
+        if ! command -v crane >/dev/null 2>&1; then
+          echo "::error::setup-crane: crane not on PATH after setup"; exit 1
+        fi
+        if ! got=$(crane version); then
+          echo "::error::setup-crane: '$(command -v crane) version' failed"; exit 1
+        fi
+        if [ "$got" != "$CRANE_VERSION" ]; then
+          echo "::error::setup-crane: crane version '${got}' ($(command -v crane)) != pinned '${CRANE_VERSION}'"; exit 1
+        fi
+        echo "crane ${got} installed at $(command -v crane)"

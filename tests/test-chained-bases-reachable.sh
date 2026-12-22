@@ -3,15 +3,17 @@
 # pin: its pinned @sha256 digest resolves in GHCR AND the resolved image index covers
 # the platforms declared in the sibling image.yaml.
 #
-# Why this exists: tests/test-chained-bases-pinned.sh validates only the digest *format*
-# (a placeholder digest passes that regex). This test catches placeholder/stale digests
-# that do not actually exist in the registry — the failure mode a standalone
-# `docker build images/scipy-notebook-ubi9` hits as `manifest unknown`.
+# Why this exists: tests/test-chained-bases-pinned.sh is offline. It validates the digest
+# *format* and that the ARG registry/repo/tag match image.yaml base.*, but a placeholder digest
+# passes both. This test catches placeholder/stale digests that do not actually exist in the
+# registry — the failure mode a standalone `docker build images/scipy-notebook-ubi9` hits as
+# `manifest unknown`.
 #
 # Tooling: crane and jq (both declared in pyproject.toml [tool.pixi.dependencies]; run locally
 # via `pixi run policy-check-chained-bases-reachable`). In CI this script runs in
-# .github/workflows/validate-base-pins.yml, where crane is provided by imjasonh/setup-crane and
-# jq is ensured by an explicit step. Platforms are parsed from image.yaml with awk to avoid a
+# .github/workflows/validate-base-pins.yml, where crane is provided by the local
+# ./.github/actions/setup-crane (pinned to the pixi.lock version) and jq is ensured by an
+# explicit step. Platforms are parsed from image.yaml with awk to avoid a
 # yq-flavour dependency; image.yaml uses a simple top-level `platforms:` block list.
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
@@ -42,7 +44,7 @@ errf=""
 trap 'rm -f "${errf:-}"' EXIT
 
 # Tooling presence. CHAINED_BASES_STRICT=1 (set by the CI step) turns missing tooling into a
-# hard FAIL instead of a SKIP, so a broken setup-crane action or a jq-less runner cannot make
+# hard FAIL instead of a SKIP, so a broken crane setup step or a jq-less runner cannot make
 # the job green without verifying anything. Locally (unset) absence is a loud SKIP for offline
 # dev. This governs *tooling* absence only — the per-image bootstrap SKIP (unpublished tag)
 # stays a SKIP even under strict mode, since a not-yet-published image genuinely cannot be
