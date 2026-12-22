@@ -14,7 +14,7 @@
 # in-graph base-notebook target, so the digest below is not resolved from the registry. It is
 # pulled from the registry only by a standalone `docker build images/minimal-notebook-ubi9`.
 # Reachability of this pin is guarded by tests/test-chained-bases-reachable.sh.
-ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:2026.6.0@sha256:86e8ef3d4ad89e0814f42a651e8d49a76c62cc4ee7c1b980efe6c89074a461e4
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/base-notebook-ubi9:2026.6.0@sha256:f4a1b9f86bdd4f5f0ecfec7450ebf3c42d04cec393244226863feec524760d6b
 # hadolint ignore=DL3026
 FROM ${BASE_CONTAINER}
 
