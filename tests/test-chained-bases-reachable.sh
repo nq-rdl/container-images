@@ -13,10 +13,23 @@
 # via `pixi run policy-check-chained-bases-reachable`). In CI this script runs in
 # .github/workflows/validate-base-pins.yml, where crane is provided by the local
 # ./.github/actions/setup-crane (pinned to the pixi.lock version) and jq is ensured by an
-# explicit step. Platforms are parsed from image.yaml with awk to avoid a
-# yq-flavour dependency; image.yaml uses a simple top-level `platforms:` block list.
+# explicit step. Platforms are read from image.yaml by declared_platforms (scripts/lib/platforms.sh,
+# awk, no yq dependency); image.yaml uses a top-level `platforms:` block list in the simple layout
+# that reader takes, and any other layout (flow list, anchor or tag on the key, indented or
+# multi-document file, multi-line quoted value, ...) fails the image.
+#
+# Offline tests: tests/test-chained-bases-reachable-mocked.sh runs this script against a stub
+# crane (`pixi run test-chained-bases-reachable-mocked`, part of `pixi run policy-check`).
 #
 # Error-class-specific semantics (so the bootstrap skip cannot mask real failures):
+#   * malformed image.yaml platform (e.g. `- linux`)                -> FAIL, before any registry call
+#   * platforms line the reader cannot take whole (a continuation,
+#     a block scalar, a multi-line quoted or flow value)             -> FAIL, before any registry call
+#   * a second top-level platforms key or YAML document, or a
+#     top-level line that is not a plain or simply quoted key
+#     (anchored, tagged, explicit, escaped or merge key, ...)        -> FAIL, before any registry call
+#   * a line break YAML reads but awk does not split on (a lone CR,
+#     U+0085, U+2028 or U+2029), anywhere in image.yaml              -> FAIL, before any registry call
 #   * tag not published yet (404 / MANIFEST_UNKNOWN / NAME_UNKNOWN) -> SKIP (bootstrap)
 #   * tag exists but pinned digest unreachable                      -> FAIL (placeholder/stale)
 #   * any other crane error (auth / rate-limit / network)           -> FAIL (fail-closed)
@@ -61,26 +74,18 @@ require_tool() {  # $1: tool name
 require_tool crane
 require_tool jq
 
+# declared_platforms / canonical_platforms / index_platforms / missing_platforms: the image.yaml
+# reader, the platform validation, the platform extraction and the variant-aware comparison shared
+# with scripts/repin-chained-base.sh, validate-base-pins.yml and base-drift.yml (one
+# implementation).
+# shellcheck source=scripts/lib/platforms.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/platforms.sh"
+
 # Does a crane error blob indicate an absent tag/repo (vs auth/network/other)?
 # GHCR returns "MANIFEST_UNKNOWN: manifest unknown" for an absent tag on an existing repo
 # (verified against ghcr.io/nq-rdl); anything else (DENIED, auth, network) falls through to FAIL.
 is_absent_error() {
   grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404|: 404' <<<"$1"
-}
-
-# Read a simple top-level `platforms:` block list from an image.yaml (no yq dependency).
-# Only block-sequence syntax is supported (a `platforms:` line followed by `- value` items);
-# inline flow-sequence (`platforms: [a, b]`) is NOT parsed. The caller fails loudly when a
-# `platforms:` key is present but nothing parses, rather than silently under-checking.
-read_platforms() {
-  awk '
-    /^platforms:[[:space:]]*(#.*)?$/ { inblk=1; next }
-    inblk && /^[^[:space:]#]/  { inblk=0 }
-    inblk && /^[[:space:]]*-[[:space:]]*/ {
-      sub(/^[[:space:]]*-[[:space:]]*/, ""); sub(/#.*$/, ""); gsub(/["[:space:]]/, "")
-      if ($0 != "") print
-    }
-  ' "$1"
 }
 
 shopt -s nullglob
@@ -104,16 +109,24 @@ for cf in images/*/Containerfile; do
   if [ ! -f "$yaml" ]; then
     fail "$cf: missing sibling image.yaml — cannot determine declared platforms"; continue
   fi
-  WANT=()
-  mapfile -t WANT < <(read_platforms "$yaml")
-  # Fail loudly if image.yaml declares platforms we could not parse (e.g. flow-sequence syntax)
-  # instead of silently defaulting to linux/amd64 and under-checking coverage.
-  if [ "${#WANT[@]}" -eq 0 ] && grep -qE '^platforms:' "$yaml"; then
-    fail "$cf: ${yaml} has a 'platforms:' key but none parsed (only block-sequence supported)"; continue
+  # Block-sequence `platforms:` items, or linux/amd64 when there is no key (matches
+  # platforms_from_json in the workflows' yq steps). A file the reader does not read exactly as
+  # YAML does (flow list, anchor or tag on the key, indented or multi-document file, ...) fails
+  # loudly instead of silently defaulting to linux/amd64 and under-checking coverage.
+  if ! want=$(declared_platforms "$yaml" 2>&1); then
+    fail "$cf: ${yaml} ${want}"; continue
   fi
-  # image.yaml present but with no platforms: key -> default linux/amd64 (matches the yq step's
-  # `(.platforms // ["linux/amd64"])`).
-  [ "${#WANT[@]}" -gt 0 ] || WANT=("linux/amd64")
+  # One platform per line (never empty: no key reads as linux/amd64). A read loop, not mapfile:
+  # bash 3.2 has no mapfile.
+  WANT=()
+  while IFS= read -r plat; do WANT+=("$plat"); done <<<"$want"
+  # A malformed platform (e.g. `- linux`: declared_platforms reads it, it does not validate it)
+  # is a repo error, not a bootstrap condition: reject it before the tag probe, whose bootstrap
+  # SKIP would otherwise hide it while the parent tag is unpublished. Coverage is still checked
+  # against the index below.
+  if ! bad=$(canonical_platforms "${WANT[@]}" 2>&1 >/dev/null); then
+    fail "$cf: platforms in ${yaml}: ${bad}"; continue
+  fi
 
   # 1) Tag existence probe (bootstrap detection). Capture stderr only:
   #    `2>&1 >/dev/null` order is intentional — point stderr at the $() capture first, THEN
@@ -135,22 +148,22 @@ for cf in images/*/Containerfile; do
   fi
   rm -f "$errf"
 
-  # 3) Platform coverage: must be a non-empty image index covering every WANT platform.
-  # Note: platforms are compared as "os/arch"; the OCI `variant` field (e.g. arm64/v8) is not
-  # included — adequate while every image.yaml declares two-part platforms (all linux/amd64).
-  # This jq filter is intentionally identical to the FROM-pin step in validate-base-pins.yml;
-  # keep the two in sync if the OCI index handling changes.
-  if ! have=$(jq -er '
-        if (.manifests | type) == "array" and (.manifests | length) > 0
-        then [.manifests[].platform | "\(.os)/\(.architecture)"] | join(" ")
-        else error("not a non-empty image index") end' <<<"$mfst" 2>/dev/null); then
-    fail "$cf: ${digest_ref} is not a non-empty image index (crane output: ${mfst})"; continue
+  # 3) Platform coverage: must be a non-empty image index whose runnable entries (attestation
+  #    manifests excluded) cover every WANT platform, variant included (linux/arm/v7 needs an
+  #    arm/v7 entry; linux/arm64 and linux/arm64/v8 are the same platform).
+  #    On failure index_platforms prints only the reason, so $have holds it.
+  if ! have=$(index_platforms <<<"$mfst" 2>&1); then
+    fail "$cf: ${digest_ref} ${have} (crane output: ${mfst})"; continue
   fi
-  miss=0
-  for p in "${WANT[@]}"; do
-    grep -qw "$p" <<<"$have" || { fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; miss=1; }
-  done
-  [ "$miss" -eq 0 ] && pass "$cf: ${digest_ref} resolves and covers ${WANT[*]}"
+  # A malformed platform on either side; the reason says whether it is image.yaml's or the index's.
+  if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
+    fail "$cf: cannot check ${digest_ref} against ${yaml}: ${missing}"; continue
+  fi
+  if [ -n "$missing" ]; then
+    while IFS= read -r p; do fail "$cf: ${digest_ref} missing ${p} (has: ${have})"; done <<<"$missing"
+    continue
+  fi
+  pass "$cf: ${digest_ref} resolves and covers ${WANT[*]}"
 done
 
 echo ""

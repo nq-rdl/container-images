@@ -30,18 +30,26 @@ pixi run pre-commit install --hook-type pre-commit --hook-type pre-push
    - `smoke-cmd` — (optional) single line of args passed to the container
      during smoke tests (e.g., `--version`). Without this file the default
      `ENTRYPOINT`/`CMD` is used.
+   - For a *chained* image (its base is another image in this repo), see
+     [Chained images](#chained-images): an `ARG BASE_CONTAINER` default (a bootstrap
+     placeholder digest until the parent is published) and a matching `image.yaml`
+     `base.*` block. An in-graph chain also needs a `docker-bake.hcl` target in a group
+     listed in `all`, `bake_target` in `image.yaml`, and its scan and attest steps in
+     `build.yml`'s bake job.
 2. Add a `docker` entry in `.github/dependabot.yml`
 3. Run `pixi run lint-all` to validate
 4. Open a PR
 
-### Chained images (bake targets)
+### Chained images
 
-Some images are "chained": their `Containerfile` uses `ARG BASE_CONTAINER=<repo>:<tag>@sha256:<digest>`
-as the base, where the base image is another image in this repo (e.g. `jamovi-ubi9` chains on
-`jamovi-deps-ubi9`, which chains on `r-base-ubi9`). Chained images are built together via
-`docker buildx bake` — the bake graph passes the in-flight image directly through `contexts`/`args`,
-so the digest in `ARG BASE_CONTAINER` is only used when building a single image outside of bake
-(e.g. a standalone `docker build`).
+Some images are *chained*: their base is another image in this repo. The `Containerfile`
+takes the parent as `ARG BASE_CONTAINER=ghcr.io/nq-rdl/<parent>:<tag>@sha256:<digest>` and
+builds `FROM ${BASE_CONTAINER}`. Chained images are built in one of two ways:
+
+| Build mode | Images | What the `ARG` default is used for |
+|------------|--------|------------------------------------|
+| In-graph `docker buildx bake` chain (`bake_target` in `image.yaml`) | `datascience` group: `base-notebook-ubi9` → `minimal-notebook-ubi9` → `scipy-notebook-ubi9` (on `docker-stacks-foundation-ubi9`); `jamovi` group: `jamovi-deps-ubi9` → `jamovi-ubi9` (on `r-base-ubi9`) | Standalone builds only (see *Standalone-build contract*). `build.yml`'s bake jobs build the whole chain, and the target's `contexts` + `args` point `BASE_CONTAINER` at the parent built in the same run, so the pinned digest is never pulled. |
+| Standalone (no `bake_target`; built by `build.yml`'s per-image matrix) | `datascience-notebook-cuda` (on `scipy-notebook-ubi9`) | The real base of the published image: CI builds it from the pinned digest. |
 
 A chained image's `image.yaml` must name the same parent as its `ARG BASE_CONTAINER` default, as
 a block mapping of one-line `key: value` lines, indented with spaces and with a space after each
@@ -56,12 +64,77 @@ base:
   version: "<tag>"
 ```
 
-The check reads the file line by line, so the whole of a chained image's `image.yaml` must be
-block YAML that it can read one line at a time: plain keys (letters, digits, `_ . -`), `- ` list
-items, plain or quoted values, spaces for indentation, LF or CRLF line ends, valid UTF-8. A plain
-value may go on over more-indented lines, but `base.registry`, `base.repository` and
-`base.version` must each fit on one line. The check FAILs a file that has any of these, because
-YAML could read the `base:` lines differently, or PyYAML cannot load the file:
+A tag bump updates both files in the same PR. Set the `ARG BASE_CONTAINER` default once, before
+the first `FROM`: `pixi run policy-check-chained-bases` (see *Checking chained pins*) fails a
+default set inside a stage (which cannot change `FROM ${BASE_CONTAINER}`); a bare
+`ARG BASE_CONTAINER` in a stage is fine. The chained-pin checks read `image.yaml` with awk, not
+yq, so the whole file must keep a layout they can read (see *`image.yaml` layout*).
+
+#### Standalone-build contract
+
+A standalone build must work from the `ARG BASE_CONTAINER` default alone:
+
+```bash
+docker build -f images/<name>/Containerfile images/<name>   # or: podman build images/<name>
+```
+
+So the default must be:
+
+- `ghcr.io/nq-rdl/<parent>:<tag>@sha256:<64 hex>`, with registry, repository and tag equal to
+  `image.yaml` `base.registry`, `base.repository` and `base.version`;
+- a digest that exists in GHCR and is an image index covering every platform `image.yaml`
+  declares (`platforms:` as a block list of `  - os/arch` items; no key means `linux/amd64`).
+  A layout the checks cannot read fails them rather than defaulting (see
+  *`image.yaml` layout*).
+
+An old digest stays a valid build input only while GHCR keeps it. Once the parent's tag moves
+on, the old digest is untagged, and whether it survives a GHCR cleanup depends on the retention
+rules of `scripts/ghcr-purge.sh`. Keep chained pins current (see *Reconciling pins*) rather than
+relying on an old digest.
+
+#### Checking chained pins
+
+| Task | Network | In `policy-check` / `lint-all` | Checks |
+|------|---------|--------------------------------|--------|
+| `pixi run policy-check-chained-bases` | no | yes | Every default is digest-pinned, set before the first `FROM`, and matches `image.yaml` `base.*`. |
+| `pixi run policy-check-chained-bases-reachable` | yes (GHCR) | no | Every pinned digest resolves and is an index covering the declared platforms (`tests/test-chained-bases-reachable.sh`). |
+| `pixi run test-chained-bases-pinned-fixtures`, `test-repin-chained-base`, `test-chained-bases-reachable-mocked`, `test-platforms-lib`, `test-base-drift-step` | no | yes | Hermetic tests (stub `crane` where a registry is involved) of the pin check's `image.yaml` reader, the repin script, the reachability check, the shared platform helpers and the `base-drift.yml` drift step. |
+
+CI runs all of them in `validate-base-pins.yml`, on pull requests and pushes to `main` that touch
+`images/**`, `tests/**`, the repin script, `scripts/lib/**`, `pyproject.toml`, `pixi.lock`, the
+setup-crane action or any workflow (`tests/test-crane-version-sync.sh` reads them all).
+
+`policy-check-chained-bases-reachable` is left out of the offline `policy-check` aggregate on
+purpose: it needs `crane`, `jq` and the network, it needs GHCR authentication to tell an
+unpublished parent from a real error (see *Bootstrap placeholder*), and its result depends on
+registry state that changes without a commit. It checks that the pinned digest *exists*, not that
+it is current: a stale pin that is still in GHCR passes. Staleness is `base-drift.yml`'s job
+(see *Reconciling pins*).
+
+`CHAINED_BASES_STRICT` controls what the reachability check does when `crane` or `jq` is missing.
+Unset (the local default), it prints a loud `SKIP` and exits 0, for offline work. Set to `1`
+(CI sets it), missing tooling is an `ERROR` and exits 1, so a broken setup step cannot pass
+green. It does not change the per-image bootstrap `SKIP` below; in strict mode a run that only
+skipped emits a `::warning::`.
+
+```bash
+CHAINED_BASES_STRICT=1 pixi run policy-check-chained-bases-reachable
+```
+
+#### `image.yaml` layout
+
+Two awk readers parse a chained image's `image.yaml`, one for `base.*` and one for `platforms`.
+Each FAILs a layout it cannot read exactly rather than guessing or defaulting, and the file must
+pass both.
+
+**`base.*`** is read by `pixi run policy-check-chained-bases` (`read_base` in
+`tests/test-chained-bases-pinned.sh`). The check reads the file line by line, so the whole of a
+chained image's `image.yaml` must be block YAML that it can read one line at a time: plain keys
+(letters, digits, `_ . -`), `- ` list items, plain or quoted values, spaces for indentation, LF
+or CRLF line ends, valid UTF-8. A plain value may go on over more-indented lines, but
+`base.registry`, `base.repository` and `base.version` must each fit on one line. The check FAILs
+a file that has any of these, because YAML could read the `base:` lines differently, or PyYAML
+cannot load the file:
 
 - a quoted string or `[...]`/`{...}` that spans lines, a double-quoted escape YAML does not have,
   or anything but a ` # comment` after a closing quote;
@@ -80,46 +153,96 @@ one-line flow collection, a valid date, `"x"#c`, a `- ` or quoted line that cont
 value, a surrogate escape (`"\uD800"`) and more than 100 nested blocks, but the check FAILs each.
 The check needs `cmp` (diffutils), which ubi9 and ubi-minimal images do not have: without it,
 every chained image FAILs with "cannot be checked for NUL bytes".
-`pixi run policy-check-chained-bases` (also run in CI by `validate-base-pins.yml`) fails on a
-missing `@sha256:` digest or any mismatch, so a tag bump updates both files in the same PR. Set
-the `ARG BASE_CONTAINER` default once, before the first `FROM`: the check fails a default set
-inside a stage (which cannot change `FROM ${BASE_CONTAINER}`); a bare `ARG BASE_CONTAINER` in a
-stage is fine.
 
-**Bootstrap placeholder.** A brand-new chain ships with an all-zeros digest:
+**`platforms`** is read by the reachability check and the repin script (so also by
+`base-drift.yml`'s chained reconcile), with `declared_platforms` in `scripts/lib/platforms.sh`: a
+top-level `platforms:` key with nothing but a comment after the colon, then `  - os/arch` items
+at one indentation, each plain or quoted (a plain one not a YAML bool or null word such as `no`);
+no key means `linux/amd64`. That reader follows only a simple layout: keys at column 0 (plain, or
+quoted without escapes), quoted values and `[ ]` lists closed on their line, block scalars and
+plain text continued on more-indented lines, an optional leading `---`. Any other layout (a flow
+list as the `platforms:` value, an anchor or tag on a key, an indented or multi-document file, a
+multi-line quoted value, ...) fails these checks rather than defaulting.
+
+The two rule sets differ, and a chained `image.yaml` must keep both:
+
+- `declared_platforms` reads some lines that the `base.*` rules FAIL anywhere in the file: a
+  quoted key, a space before a key's colon, a one-line `[ ]` list, a block scalar, an anchor, tag
+  or alias on a value, a tab, a final `...`. `policy-check-chained-bases` still FAILs them.
+- `declared_platforms` FAILs some that the `base.*` rules accept: a `- ` item at column 0 (indent
+  the items of `platforms:` and of every other top-level list), a top-level key that starts with
+  a digit, a second `platforms:` key, and a `platforms:` key with a value on its line or with no
+  items.
+
+#### Bootstrap placeholder
+
+A brand-new chain ships with an all-zeros digest, because the parent is not published yet:
 
 ```
 ARG BASE_CONTAINER=ghcr.io/nq-rdl/r-base-ubi9:4.5.0@sha256:0000…0000
 ```
 
-The reachability guard (`tests/test-chained-bases-reachable.sh`) recognises a GHCR
-`MANIFEST_UNKNOWN` response (returned when the repo is authenticated but the tag does not
-exist yet) as a **bootstrap SKIP** — the chain is new and its first publish has not happened.
-The guard only fails if an authentication error, network error, or a stale/wrong digest is
-found (fail-closed semantics).
-
-**After first publish.** Once the chain's first build succeeds and the image is live on GHCR,
-the all-zeros placeholder becomes stale and the guard will start failing (`MANIFEST_UNKNOWN`
-transitions to `digest unreachable`). You **must** promptly run the repin script and open a
-follow-up PR:
+When the parent tag does not exist yet, GHCR answers `MANIFEST_UNKNOWN`, and both the
+reachability check and `scripts/repin-chained-base.sh` treat that as a per-image **bootstrap
+SKIP** (exit 0), also in strict mode. This needs an **authenticated** `crane`: anonymous GHCR
+answers `DENIED` for a package that does not exist yet, and `DENIED` is a failure, as are
+other registry errors and a pinned digest that does not resolve. `validate-base-pins.yml` and
+`base-drift.yml` log in to GHCR with the workflow token; locally:
 
 ```bash
-# Authenticate crane to GHCR (one-off per shell session):
 echo "$GH_TOKEN" | pixi run -- crane auth login ghcr.io -u <your-github-username> --password-stdin
-
-# Repin all chained images (or pass a specific dir):
-pixi run repin-chained-bases
-# or: scripts/repin-chained-base.sh images/jamovi-ubi9
 ```
 
-The script resolves each chained image's published tag to its current digest, rewrites the
-`ARG BASE_CONTAINER` default in the `Containerfile`, and updates the adjacent comment block.
-It is idempotent (safe to re-run) and fail-closed: auth failures and network errors produce a
-non-zero exit instead of silently skipping. After the script completes:
+Once the parent's first publish lands, the placeholder fails the reachability check (pinned
+digest unreachable) until it is repinned. The next weekly or manually dispatched
+`base-drift.yml` run opens that repin PR; you can also repin by hand (below).
 
-1. Run `pixi run policy-check-chained-bases-reachable` — it should PASS.
+#### Reconciling pins (drift)
+
+`base-drift.yml` keeps both kinds of base pin current:
+
+| Pin | Example | Reconciled by |
+|-----|---------|---------------|
+| External `FROM` digest | `FROM registry.access.redhat.com/ubi9/ubi:9.8@sha256:…` | The workflow's own `FROM` loop. |
+| Chained `ARG BASE_CONTAINER` | `ARG BASE_CONTAINER=ghcr.io/nq-rdl/<parent>:<tag>@sha256:…` | `scripts/repin-chained-base.sh images/<image>`, run by the workflow. |
+
+Both run weekly (Monday 07:00 UTC) and on `workflow_dispatch`; dispatch it from `main`. A run on
+any other branch is a test run: its PRs target that branch, from `base-drift-test/<branch>/<image>`.
+Each image gets one `base-drift/<image>` branch, re-pushed only when its bumped `Containerfile`
+changes, and one open `image(<image>): bump base image digest` PR.
+Before rewriting a pin, both check that the new digest is an image index covering the platforms
+in `image.yaml`. A `FROM` digest that fails that check is reported (`::error::`) and the image is
+skipped. For a chained pin, an unpublished parent is a bootstrap SKIP; any other failure
+(registry error, platform coverage, unreadable `image.yaml`) leaves the file unchanged and fails
+that image's matrix job.
+
+The PRs are opened with the release bot's App token, so the normal PR checks run on them. They
+add no changie fragment and are labelled `skip-changelog`.
+
+**Expected churn.** `build.yml`'s `bake` and `bake-jamovi` jobs run on every push to `main` that
+touches `images/**` and republish both chains, with new digests even when nothing in the chain
+changed. So the in-graph chained pins drift after almost every merge, and base-drift keeps their
+PRs open. Those PRs only affect standalone builds and are low priority. The
+`datascience-notebook-cuda` PR changes the base of a published image: review and merge it
+promptly.
+
+**By hand** (the same script the workflow runs):
+
+```bash
+# Authenticate crane to GHCR (see Bootstrap placeholder), then repin every chained image:
+pixi run repin-chained-bases
+# or one image:
+pixi run repin-chained-bases images/jamovi-ubi9
+```
+
+The script resolves each chained image's parent tag to its current digest, checks that digest
+covers the platforms in `image.yaml`, then rewrites the `ARG BASE_CONTAINER` default (and a
+`BOOTSTRAP PLACEHOLDER` comment block above it). It is idempotent, and fail-closed: an auth,
+network or platform-coverage failure leaves that file untouched and exits non-zero. Then:
+
+1. Run `pixi run policy-check-chained-bases-reachable`; it should PASS.
 2. Add a changie fragment (`changie new`).
-3. Commit and open the follow-up PR.
+3. Commit and open a PR.
 
 ## Image naming convention
 
@@ -462,6 +585,7 @@ gh api -X POST /orgs/nq-rdl/packages/container/<package>/versions/<id>/restore
   These PRs run the normal PR checks and carry `skip-changelog`. The weekly run re-pushes an open
   `base-drift/<image>` branch only if its bumped `Containerfile` changes (e.g. the digest moved
   again), so "Update branch" on one is safe.
+  Chained `ARG BASE_CONTAINER` pins are reconciled by the same workflow (see *Chained images*).
   Pin runtime versions via `ARG`.
 - Include OCI labels: `org.opencontainers.image.title`, `.description`, `.source`, `.vendor`, `.licenses`
 - Set `org.opencontainers.image.vendor` to `"Research Data Laboratory"` — this value must be consistent across all images
@@ -501,6 +625,16 @@ pixi run policy-verify             # rego unit tests for the policies (policy/**
 pixi run policy-check-containerfiles # Containerfile policies only
 pixi run policy-check-image-meta   # image.yaml tags, owners and support.status/eol checks
 pixi run policy-check-workflow-tags # build workflow tag compliance
+pixi run policy-check-chained-bases  # chained ARG BASE_CONTAINER pins: digest + image.yaml base.* (offline)
+pixi run policy-check-chained-bases-reachable # chained pins resolve in GHCR (network; not in policy-check)
+pixi run repin-chained-bases       # repin chained images to their parents' current digests (network)
+pixi run policy-check-crane-pin    # CI's crane matches pixi.lock, with a pinned checksum
+pixi run test-repin-chained-base   # hermetic: repin script (stub crane)
+pixi run test-chained-bases-reachable-mocked # hermetic: GHCR reachability check (stub crane)
+pixi run test-chained-bases-pinned-fixtures  # hermetic: chained pin/image.yaml check
+pixi run test-crane-version-sync-fixtures    # hermetic: crane pin check
+pixi run test-platforms-lib        # hermetic: shared platform helpers (scripts/lib/platforms.sh)
+pixi run test-base-drift-step      # hermetic: base-drift.yml drift step (stub crane + yq)
 pixi run test-conftest-version-sync # policy.yml's pinned conftest matches pixi.lock
 pixi run lint-changie              # changie fragment length (fragments added on this branch)
 pixi run lint-containerfiles       # hadolint only

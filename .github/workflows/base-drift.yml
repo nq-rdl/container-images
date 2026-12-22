@@ -5,7 +5,8 @@ on:
     - cron: '0 7 * * 1'
   workflow_dispatch:
 
-# GITHUB_TOKEN only checks out the repo. The bump branch and its PR are written with the
+# GITHUB_TOKEN only checks out the repo and, in the drift job, reads GHCR (packages: read is
+# granted to that job alone). The bump branch and its PR are written with the
 # nq-rdl-release-bot App token (minted in the drift job, only for an image that drifted):
 # pushes and PRs made with GITHUB_TOKEN never trigger pull_request workflows, so drift PRs
 # opened with it got no build/hadolint/conftest/validate-base-pins runs until a human pushed.
@@ -37,6 +38,9 @@ jobs:
     needs: discover
     if: needs.discover.outputs.images != '[]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read  # chained ARG BASE_CONTAINER parents are ghcr.io/nq-rdl packages
     strategy:
       fail-fast: false
       matrix:
@@ -44,8 +48,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned, checksum-verified crane (version == pixi.lock). It does no registry login: the FROM
-      # pins this job resolves (registry.access.redhat.com, Docker Hub) are read anonymously.
+      # pins this job resolves (registry.access.redhat.com, Docker Hub) are read anonymously, and
+      # GHCR is logged in to by the next step.
       - uses: ./.github/actions/setup-crane
+
+      # Authenticate to GHCR for the chained ARG BASE_CONTAINER reconcile below, as
+      # validate-base-pins.yml does: a not-yet-published parent then answers MANIFEST_UNKNOWN,
+      # which scripts/repin-chained-base.sh treats as a bootstrap SKIP. Anonymous GHCR answers
+      # DENIED for a package that does not exist yet, which the script (correctly) fails on.
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
 
       - name: Install yq
         run: |
@@ -60,15 +75,29 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
+          # platforms_from_json: the yq-JSON image.yaml reader shared with validate-base-pins.yml
+          # (the chained reconcile below runs scripts/repin-chained-base.sh, which reads image.yaml
+          # with the awk declared_platforms, as the guard does). index_platforms /
+          # missing_platforms: the platform extraction and variant-aware comparison shared with
+          # validate-base-pins.yml, tests/test-chained-bases-reachable.sh and the repin script.
+          source scripts/lib/platforms.sh
           cf="images/${IMAGE}/Containerfile"
           yaml="images/${IMAGE}/image.yaml"
           changed=0
 
-          # Platforms this image must support (default linux/amd64). No silent fallback:
-          # a missing yq or empty platform list is a hard error, not amd64-only.
+          # Platforms this image must support (default linux/amd64). No silent fallback: a yq
+          # failure, or a platforms value that is not a non-empty list of one-line strings, is a
+          # hard error, not amd64-only. One YAML value is one platform: platforms_from_json takes
+          # yq's JSON for the whole file (yq -r '.platforms[]' printed each line of a multi-line
+          # value as its own platform).
           [ -f "$yaml" ] || { echo "::error::${yaml} not found; cannot determine platforms"; exit 1; }
-          mapfile -t WANT < <(yq -r '(.platforms // ["linux/amd64"])[]' "$yaml")
-          [ "${#WANT[@]}" -gt 0 ] || { echo "::error::${yaml} declares no platforms"; exit 1; }
+          doc=$(yq -o=json '.' "$yaml") || { echo "::error::yq cannot read ${yaml}"; exit 1; }
+          if ! wants=$(platforms_from_json <<<"$doc" 2>&1); then echo "::error::${yaml} ${wants}"; exit 1; fi
+          # A read loop, not mapfile: tests/test-base-drift-step.sh runs this step under the
+          # system bash, which is 3.2 (no mapfile) on macOS. It reads the checked output above,
+          # never a process substitution, whose failure the step would not see.
+          WANT=()
+          while IFS= read -r p; do WANT+=("$p"); done <<<"$wants"
 
           while IFS= read -r line; do
             spec=$(echo "$line" | sed -E 's/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+//; s/--platform=[^[:space:]]+[[:space:]]+//; s/[[:space:]]+[Aa][Ss][[:space:]]+.*$//' | awk '{print $1}')
@@ -80,13 +109,31 @@ jobs:
 
             # Validate the new digest is an index covering every wanted platform (fail-closed).
             # crane/skopeo reject repo:tag@digest refs; fetch by repo@digest (digest is content-addressed).
-            have=$(crane manifest "${reftag%:*}@${new}" | jq -r '[.manifests[]?.platform | "\(.os)/\(.architecture)"] | join(" ")')
-            for p in "${WANT[@]}"; do
-              if ! grep -qw "$p" <<< "$have"; then
-                echo "::error::${reftag}@${new} missing platform ${p}; skipping ${IMAGE}"
-                exit 0
-              fi
-            done
+            # A crane failure fails the job (set -e); a digest that is not a usable index, or that
+            # misses a wanted platform, is reported and the image skipped (no bump PR).
+            mf=$(crane manifest "${reftag%:*}@${new}")
+            # On failure index_platforms prints only the reason, so $have holds it. Status 1 is a
+            # verdict on the digest (skip the image); status 2 means the check could not run (jq
+            # missing or failing), which fails the job like a crane failure instead of skipping.
+            idx_rc=0
+            have=$(index_platforms <<<"$mf" 2>&1) || idx_rc=$?
+            if [ "$idx_rc" -eq 1 ]; then
+              echo "::error::${reftag}@${new} ${have}; skipping ${IMAGE}"
+              exit 0
+            elif [ "$idx_rc" -ne 0 ]; then
+              echo "::error::${reftag}@${new} ${have}"
+              exit 1
+            fi
+            # A malformed platform on either side (the reason says whether it is image.yaml's or
+            # the index's) or a failing jq: fail the job, as before.
+            if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
+              echo "::error::cannot check ${reftag}@${new} against ${yaml}: ${missing}"
+              exit 1
+            fi
+            if [ -n "$missing" ]; then
+              echo "::error::${reftag}@${new} missing platform(s) ${missing//$'\n'/ } (has: ${have}); skipping ${IMAGE}"
+              exit 0
+            fi
 
             # Literal (non-regex) replacement — registry hostnames contain dots.
             OLD_REF="${reftag}@${old}" NEW_REF="${reftag}@${new}" \
@@ -94,6 +141,23 @@ jobs:
             echo "drift: ${reftag} ${old} -> ${new}"
             changed=1
           done < <(grep -iE '^[[:space:]]*FROM[[:space:]]' "$cf")
+
+          # Chained images pin an in-repo parent as `ARG BASE_CONTAINER=<ghcr repo>:<tag>@sha256:...`
+          # (the FROM loop above skips `FROM ${BASE_CONTAINER}`). scripts/repin-chained-base.sh
+          # resolves the parent tag and, only when the digest moved and the new one is an index
+          # covering image.yaml's platforms, rewrites the ARG line. An unpublished parent is a
+          # bootstrap SKIP (exit 0, file unchanged); any other failure (registry error, platform
+          # coverage, unreadable image.yaml) exits non-zero and fails this leg. A direct-FROM
+          # platform miss above exits 0 before this block and so also skips the chained reconcile
+          # of an image that has both (none does today).
+          if grep -qE '^[[:space:]]*ARG[[:space:]]+BASE_CONTAINER=' "$cf"; then
+            before=$(cat "$cf")
+            if ! bash scripts/repin-chained-base.sh "images/${IMAGE}"; then
+              echo "::error::chained BASE_CONTAINER reconcile failed for ${IMAGE}; see the ERROR line(s) above"
+              exit 1
+            fi
+            [ "$(cat "$cf")" = "$before" ] || changed=1
+          fi
 
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
 
