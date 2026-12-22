@@ -1,0 +1,3 @@
+kind: Added
+body: Containerfile policy requires a non-root final USER (IS18 / Essential Eight); exceptions need a tracked waiver
+time: 2026-12-21T07:10:00.000000000Z

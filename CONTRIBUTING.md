@@ -312,16 +312,41 @@ Tags are digest-pinned in git, so rollback is a git revert:
   Pin runtime versions via `ARG`.
 - Include OCI labels: `org.opencontainers.image.title`, `.description`, `.source`, `.vendor`, `.licenses`
 - Set `org.opencontainers.image.vendor` to `"Research Data Laboratory"` — this value must be consistent across all images
-- Consider using a non-root `USER` where the application supports it
+- Keep `org.opencontainers.image.title` in the final stage equal to the image's directory
+  name (`[image_title]`); policy waivers are keyed on it
+- End the final stage on a non-root `USER` (`[nonroot_user]`), e.g. `USER 1001`. Chained
+  images restate it, because the policy cannot see the parent image. A variable `USER`
+  needs a non-root `ARG` default or `ENV` value in the same file, unless the parent image
+  sets it (`USER ${NB_UID}` in the notebook chain). An image that cannot
+  run as non-root yet needs a waiver: an entry in `policy_waivers` (`policy/waivers.rego`)
+  naming a tracking issue, the snapshot in `policy/waivers_test.rego` updated, and a row in
+  the [waiver register](docs/is18-controls.md#waiver-register). As with a base-image
+  exception, adding one is a policy change, not a formality.
+- Never turn off TLS verification or package signature checks (`curl -k`, `--insecure`,
+  `sslverify=0`, `--nogpgcheck`, `gpgcheck=0`, ...; `[no_tls_bypass]`,
+  `[no_signature_bypass]`). Behind a TLS-intercepting proxy, trust its CA instead
+- Fetch over `https://`, not `http://` (`[no_plaintext_http]`; loopback and `*_proxy`
+  values are exempt)
+- A remote `ADD` needs `--checksum=` (`[no_remote_add]`); the usual idiom is `curl -fsSL`
+  followed by `sha256sum -c`. A source that starts with a variable (`ADD ${URL}`) counts as
+  remote unless the stage gives it a local value. A remote `ONBUILD ADD` is always denied,
+  because the policy cannot see its flags
+- No credentials in `ENV` or `ARG` (`[no_secret_env_arg]`): both persist in the image. Pass
+  build secrets with `RUN --mount=type=secret`
 - Clean up package caches (`microdnf clean all`)
+
+These rules are the repository's IS18 / DES / Essential Eight controls. What each one
+covers, its limits and the current waivers are in
+[`docs/is18-controls.md`](docs/is18-controls.md).
 
 ## Local checks
 
 ```bash
 pixi run lint-all                  # hadolint + shellcheck + actionlint + changie length + all policies
-pixi run policy-check              # all OPA/Conftest policies + workflow tag checks
+pixi run policy-check              # all OPA/Conftest policies + rego unit tests + workflow tag checks
+pixi run policy-verify             # rego unit tests for the policies (policy/**/*_test.rego)
 pixi run policy-check-containerfiles # Containerfile policies only
-pixi run policy-check-image-meta   # image.yaml tag convention checks
+pixi run policy-check-image-meta   # image.yaml tags, owners and support.status/eol checks
 pixi run policy-check-workflow-tags # build workflow tag compliance
 pixi run policy-check-chained-bases  # chained ARG BASE_CONTAINER pins: digest + image.yaml base.* (offline)
 pixi run policy-check-chained-bases-reachable # chained pins resolve in GHCR (network; not in policy-check)
@@ -333,6 +358,7 @@ pixi run test-chained-bases-pinned-fixtures  # hermetic: chained pin/image.yaml 
 pixi run test-crane-version-sync-fixtures    # hermetic: crane pin check
 pixi run test-platforms-lib        # hermetic: shared platform helpers (scripts/lib/platforms.sh)
 pixi run test-base-drift-step      # hermetic: base-drift.yml drift step (stub crane + yq)
+pixi run test-conftest-version-sync # policy.yml's pinned conftest matches pixi.lock
 pixi run lint-changie              # changie fragment length (fragments added on this branch)
 pixi run lint-containerfiles       # hadolint only
 pixi run pre-commit-run            # all pre-commit hooks
