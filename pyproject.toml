@@ -31,6 +31,15 @@ lint-actions = "actionlint"
 lint-secrets = "pre-commit run gitleaks --all-files"
 policy-check-containerfiles = "find images -name Containerfile -print0 | xargs -0 conftest test --policy policy/ --parser dockerfile"
 policy-check-image-meta = "find images -name image.yaml -print0 | xargs -0 conftest test --policy policy/image-meta/ --namespace image_meta"
+# Rego unit tests (*_test.rego) for every package under policy/, run offline.
+policy-verify = "conftest verify --policy policy/"
+# Hermetic (temp dir, no network): the Containerfile policies run by the real conftest
+# dockerfile parser against annotated fixture Containerfiles.
+test-policy-fixtures = "bash tests/test-policy-fixtures.sh"
+# Offline: policy.yml's CONFTEST_VERSION (and the tarball its checksum comment names) must
+# match every conftest entry in pixi.lock, and policy.yml must re-run when pixi.lock or
+# pyproject.toml changes. --self-test then runs the checker on drifted temp copies.
+test-conftest-version-sync = "bash tests/test-conftest-version-sync.sh && bash tests/test-conftest-version-sync.sh --self-test"
 policy-check-workflow-tags = "bash tests/test-build-workflow-tags.sh"
 policy-check-base-pinning = "bash tests/test-base-images-pinned.sh"
 policy-check-chained-bases = "bash tests/test-chained-bases-pinned.sh"
@@ -59,8 +68,22 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 # excluded; see policy-check-chained-bases-reachable above.
 # test-repin-chained-base is offline/hermetic (stub crane, temp sandbox) and belongs here.
 # test-changie-length is hermetic too (unittest over temp dirs) and belongs here.
+# test-conftest-version-sync reads only policy.yml and pixi.lock; lint-all runs it via policy-check.
 [tool.pixi.tasks.policy-check]
-depends-on = ["policy-check-containerfiles", "policy-check-image-meta", "policy-check-workflow-tags", "policy-check-base-pinning", "policy-check-chained-bases", "test-repin-chained-base", "test-proxy-ca-probe-report", "test-base-drift-pr", "test-changie-length"]
+depends-on = [
+    "policy-verify",
+    "test-policy-fixtures",
+    "test-conftest-version-sync",
+    "policy-check-containerfiles",
+    "policy-check-image-meta",
+    "policy-check-workflow-tags",
+    "policy-check-base-pinning",
+    "policy-check-chained-bases",
+    "test-repin-chained-base",
+    "test-proxy-ca-probe-report",
+    "test-base-drift-pr",
+    "test-changie-length",
+]
 
 [tool.pixi.tasks.lint-all]
 depends-on = ["lint-containerfiles", "lint-shell", "lint-actions", "lint-changie", "policy-check"]
