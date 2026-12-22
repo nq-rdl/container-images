@@ -4,7 +4,9 @@ version = "0.2.0"
 description = "RDL container image catalog — build tooling"
 requires-python = ">=3.10"
 dependencies = [
-    "hadolint-py",
+    # Keep in sync with HADOLINT_VERSION in .github/workflows/hadolint.yml: a new
+    # hadolint release can add or widen rules, so local and CI must agree.
+    "hadolint-py==2.17.0.*",
 ]
 
 [tool.pixi.workspace]
