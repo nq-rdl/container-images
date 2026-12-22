@@ -31,4 +31,7 @@ Security-relevant areas include base image vulnerabilities, supply-chain
 integrity (build provenance and SBOM attestations), runtime dependency CVEs,
 and CI/CD workflow configuration.
 
+The IS18 / DES / Essential Eight controls enforced on the images, with their limits and
+waivers, are mapped in [`docs/is18-controls.md`](docs/is18-controls.md).
+
 This project does not operate a bug bounty program.

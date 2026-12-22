@@ -4,7 +4,9 @@ version = "0.2.0"
 description = "RDL container image catalog — build tooling"
 requires-python = ">=3.10"
 dependencies = [
-    "hadolint-py",
+    # Keep in sync with HADOLINT_VERSION in .github/workflows/hadolint.yml: a new
+    # hadolint release can add or widen rules, so local and CI must agree.
+    "hadolint-py==2.17.0.*",
 ]
 
 [tool.pixi.workspace]
@@ -29,6 +31,15 @@ lint-actions = "actionlint"
 lint-secrets = "pre-commit run gitleaks --all-files"
 policy-check-containerfiles = "find images -name Containerfile -print0 | xargs -0 conftest test --policy policy/ --parser dockerfile"
 policy-check-image-meta = "find images -name image.yaml -print0 | xargs -0 conftest test --policy policy/image-meta/ --namespace image_meta"
+# Rego unit tests (*_test.rego) for every package under policy/, run offline.
+policy-verify = "conftest verify --policy policy/"
+# Hermetic (temp dir, no network): the Containerfile policies run by the real conftest
+# dockerfile parser against annotated fixture Containerfiles.
+test-policy-fixtures = "bash tests/test-policy-fixtures.sh"
+# Offline: policy.yml's CONFTEST_VERSION (and the tarball its checksum comment names) must
+# match every conftest entry in pixi.lock, and policy.yml must re-run when pixi.lock or
+# pyproject.toml changes. --self-test then runs the checker on drifted temp copies.
+test-conftest-version-sync = "bash tests/test-conftest-version-sync.sh && bash tests/test-conftest-version-sync.sh --self-test"
 policy-check-workflow-tags = "bash tests/test-build-workflow-tags.sh"
 policy-check-base-pinning = "bash tests/test-base-images-pinned.sh"
 # Offline: every chained ARG BASE_CONTAINER default is ghcr.io/nq-rdl/<repo>:<tag>@sha256:<64hex>
@@ -76,8 +87,12 @@ test-changie-length = "python3 -m unittest discover -s tests -p test_check_chang
 # test-chained-bases-reachable-mocked runs the network guard offline (stub crane) and belongs here.
 # test-platforms-lib is hermetic too (inline fixtures) and belongs here.
 # test-changie-length is hermetic too (unittest over temp dirs) and belongs here.
+# test-conftest-version-sync reads only policy.yml and pixi.lock; lint-all runs it via policy-check.
 [tool.pixi.tasks.policy-check]
 depends-on = [
+    "policy-verify",
+    "test-policy-fixtures",
+    "test-conftest-version-sync",
     "policy-check-containerfiles",
     "policy-check-image-meta",
     "policy-check-workflow-tags",

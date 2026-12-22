@@ -18,3 +18,4 @@ tags:
   - "latest"
 support:
   status: stable
+  eol: "2027-06-30"
