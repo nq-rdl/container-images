@@ -1,8 +1,15 @@
 name: OPA Policy Check
 
 on:
+  # pyproject.toml defines the local policy tasks and pixi.lock pins their conftest, so a
+  # change to either re-runs these checks.
   pull_request:
-    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml']
+    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml', 'pyproject.toml', 'pixi.lock']
+  # Re-check main after merge: a PR can be green against a stale base, so main is
+  # only known to pass once the merged result itself has been checked.
+  push:
+    branches: [main]
+    paths: ['images/**', 'policy/**', 'tests/**', '.github/workflows/build.yml', '.github/workflows/policy.yml', 'pyproject.toml', 'pixi.lock']
 
 permissions:
   contents: read
@@ -11,20 +18,44 @@ jobs:
   conftest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # pixi.lock pins the conftest that `pixi run policy-check` uses; the next step installs
+      # CI's own. Stop before downloading it if the two versions differ, or if the checksum
+      # comment names another version. Then run the checker on its drifted fixtures.
+      - name: Check the conftest pin matches pixi.lock
+        run: |
+          bash tests/test-conftest-version-sync.sh
+          bash tests/test-conftest-version-sync.sh --self-test
 
       - name: Install conftest
         run: |
+          set -euo pipefail
+          # Keep in step with the conftest version in pixi.lock (the step above checks it).
           CONFTEST_VERSION=0.68.0
-          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
-            | tar xz -C /usr/local/bin conftest
+          # SHA-256 of conftest_0.68.0_Linux_x86_64.tar.gz from the release's checksums.txt.
+          CONFTEST_SHA256=6b17eb541b1f9389aa05df651f42ee899609c96802609977a9ef2479e37611b3
+          curl -fsSL -o "${RUNNER_TEMP}/conftest.tar.gz" \
+            "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          echo "${CONFTEST_SHA256}  ${RUNNER_TEMP}/conftest.tar.gz" | sha256sum -c -
+          tar xzf "${RUNNER_TEMP}/conftest.tar.gz" -C /usr/local/bin conftest
+
+      # The *_test.rego unit tests for every package under policy/. They run first so
+      # that a broken rule fails here, not as a confusing corpus result below.
+      - name: Run policy unit tests
+        run: conftest verify --policy policy/
+
+      # The same rules run by the real dockerfile parser on annotated fixtures (jq is
+      # preinstalled on ubuntu-latest).
+      - name: Run policy fixture tests
+        run: bash tests/test-policy-fixtures.sh
 
       - name: Run Containerfile policy checks
         run: |
           find images -name Containerfile -print0 \
             | xargs -0 conftest test --policy policy/ --parser dockerfile
 
-      - name: Run image.yaml tag policy checks
+      - name: Run image.yaml metadata policy checks
         run: |
           find images -name image.yaml -print0 \
             | xargs -0 conftest test --policy policy/image-meta/ --namespace image_meta
@@ -32,7 +63,7 @@ jobs:
   workflow-tags:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate build workflow tag compliance
         run: bash tests/test-build-workflow-tags.sh

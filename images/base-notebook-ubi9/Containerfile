@@ -12,7 +12,7 @@
 # in-graph foundation target, so the digest below is not resolved from the registry. It is
 # pulled from the registry only by a standalone `docker build images/base-notebook-ubi9`.
 # Reachability of this pin is guarded by tests/test-chained-bases-reachable.sh.
-ARG BASE_CONTAINER=ghcr.io/nq-rdl/docker-stacks-foundation-ubi9:2026.6.0@sha256:cd76a3416f12aae3752b4034241bfedd553d7277b3ee25f7ba45ecac562d75af
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/docker-stacks-foundation-ubi9:2026.6.0@sha256:6f4e828910a505a9da59b4f3cb2fcc0e3f74a81155fc08a00012ff6d106e45ef
 # hadolint ignore=DL3026
 FROM ${BASE_CONTAINER}
 
