@@ -1,6 +1,10 @@
-# Platform handling (image index and image.yaml) for the base-pin checks: the one implementation
-# behind scripts/lib/platforms.sh, used by tests/test-chained-bases-reachable.sh, the FROM-pin
-# step in .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
+# Platform handling (image index and image.yaml) for the base-pin checks: the jq implementation
+# behind scripts/lib/platforms.sh. The index and platform logic is used by all of them
+# (tests/test-chained-bases-reachable.sh, scripts/repin-chained-base.sh, the FROM-pin step in
+# .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml);
+# platforms_from_json, the image.yaml reader for yq's JSON, only by the two workflows, which have
+# yq. The guard and the repin script read image.yaml with declared_platforms (awk, in
+# platforms.sh) instead.
 # Tests: tests/test-platforms-lib.sh. Needs jq >= 1.6 (include, $ARGS, IN); no regex builtins.
 
 # canonical: platform object {os, architecture, variant?} -> "os/arch[/variant]", spelled the way

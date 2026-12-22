@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Offline, hermetic unit tests for scripts/lib/platforms.sh (+ scripts/lib/platforms.jq): the one
-# platform implementation shared by the three base-pin checks:
-# tests/test-chained-bases-reachable.sh, the FROM-pin step in
+# platform implementation shared by the base-pin checks:
+# tests/test-chained-bases-reachable.sh, scripts/repin-chained-base.sh, the FROM-pin step in
 # .github/workflows/validate-base-pins.yml and .github/workflows/base-drift.yml.
 #
 #   index_platforms              manifest JSON on stdin -> the index's runnable platforms
 #   missing_platforms HAVE P...  the wanted platforms P that HAVE does not cover
 #   canonical_platforms P...     the wanted platforms P, validated, in canonical form
+#   declared_platforms YAML      the platforms image.yaml declares (default linux/amd64): the awk
+#                                image.yaml reader of the guard and the repin script
 #   platforms_from_json          image.yaml as `yq -o=json` prints it, on stdin -> its platforms,
 #                                one per YAML value (the two workflows' image.yaml reader)
 #
@@ -34,6 +36,8 @@
 # found: architecture "amd64 linux/arm64" came out as two platforms, a numeric variant vanished.
 # The containerd alias cases (i386, armhf, armel, arm64 9/9.0/v9.0, macos) were added before
 # canonical knew those aliases; 16 of them failed.
+# declared_platforms moved here from the guard's read_platforms (#49, so the repin script reads
+# image.yaml the same way); its cases and the static awk-reader check failed (9 of 61) until it did.
 # The option-like wanted values (-c, --, -x, -r, --arg, ...) were added before missing_platforms
 # ended jq's option parsing with '--'; 37 of them failed (status 0: taken as a jq option, or 2).
 # The specifier-alphabet cases ('$', '#', '*', '@', U+0085, U+00A0, an emoji, an os with '.', a
@@ -69,6 +73,133 @@ else
   fail_case "static: platform strings built outside scripts/lib (use scripts/lib/platforms.sh):"
   printf '%s\n' "$hits" | sed 's/^/    | /'
 fi
+# The same for image.yaml: the awk `platforms:` block reader lives only in declared_platforms.
+# (The workflows read image.yaml with yq, a separate tool, and are not matched here.)
+hits=$(cd "$REPO_ROOT" || exit 1
+       grep -rnF --include='*.sh' --include='*.yml' --include='*.yaml' \
+         --exclude="$(basename "$0")" '/^platforms:' .github tests scripts | grep -v '^scripts/lib/' || true)
+if [ -z "$hits" ]; then
+  pass_case "static: no awk image.yaml platforms reader outside scripts/lib"
+else
+  fail_case "static: image.yaml platforms parsed outside scripts/lib (use declared_platforms):"
+  printf '%s\n' "$hits" | sed 's/^/    | /'
+fi
+
+echo ""
+echo "=== static: base-pin shell code runs under macOS bash 3.2 and BSD tools ==="
+# macOS ships bash 3.2 as /bin/bash, with BSD sed, grep and awk, and osx-arm64 is a declared pixi
+# platform. The repin script, the guard, base-drift.yml's drift step and the hermetic suites that
+# run them there with that bash must not use a bash >= 4 builtin or expansion or a GNU-only tool
+# option: under bash 3.2 `mapfile` is "command not found" and the script aborts.
+# Comment lines are not checked, nor is this file (it spells the patterns out). Some bash 3.2
+# failures are invisible to grep (e.g. "${a[@]}" of an empty array under set -u): the suites are
+# also run under bash 3.2 by hand. TDD (PR #123 review): red at first on the mapfile calls in the
+# repin script, the guard and the drift step, and on two GNU `sed -i` edits in the repin suite.
+W='(^|[^A-Za-z0-9_-])'
+F='[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*-[a-zA-Z]*'   # a command's flags, up to the one that matters
+BASH4_RE="${W}(mapfile|readarray|coproc)([^A-Za-z0-9_-]|\$)"
+BASH4_RE+="|${W}(declare|local|typeset)${F}[An]"                     # associative arrays, namerefs
+BASH4_RE+='|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?([,^]|@[A-Za-z]\})' # ${v,,} ${v^^} ${v@Q}
+BASH4_RE+='|(\[\[?|test)[[:space:]]+-v[[:space:]]|wait[[:space:]]+-n|\|&|&>>|;;&'
+BASH4_RE+='|globstar|lastpipe|EPOCHSECONDS|EPOCHREALTIME|BASHPID'
+GNU_RE="${W}sed${F}i|${W}sed[[:space:]].*(0,/|\\\\[ULE])"            # sed -i: use perl -pi -e
+GNU_RE+="|${W}readlink${F}f|${W}grep${F}P|${W}date${F}d|${W}mv${F}T|${W}sort${F}V"
+GNU_RE+="|${W}stat[[:space:]]+-c|${W}find[[:space:]].*-printf|${W}(gensub|strftime|systime|asorti?)[[:space:]]*[(]"
+# portability_hits <label>: the non-comment lines on stdin that match, as <label>:<line>: <text>.
+portability_hits() {
+  { grep -nE -- "$BASH4_RE|$GNU_RE" || true; } | { grep -vE '^[0-9]+:[[:space:]]*#' || true; } | sed "s|^|$1:|"
+}
+drift_step=$(awk '/^[[:space:]]+id: drift[[:space:]]*$/ { f = 1; next }
+                  f && /^[[:space:]]+- (name|uses):/ { exit }
+                  f' "$REPO_ROOT/.github/workflows/base-drift.yml")
+hits=$(cd "$REPO_ROOT" || exit 1
+       for f in scripts/lib/platforms.sh scripts/repin-chained-base.sh tests/test-chained-bases-reachable.sh \
+                tests/test-chained-bases-reachable-mocked.sh tests/test-repin-chained-base.sh \
+                tests/test-base-drift-step.sh; do
+         # shellcheck disable=SC2094  # the first "$f" is only the label; nothing writes to the file
+         portability_hits "$f" < "$f"
+       done
+       portability_hits "base-drift.yml drift step" <<<"$drift_step")
+if ! grep -q 'scripts/repin-chained-base.sh' <<<"$drift_step"; then
+  fail_case "static: base-drift.yml's drift step (id: drift) not found; cannot check it"
+elif [ -z "$hits" ]; then
+  pass_case "static: no bash >= 4 or GNU-only construct in the base-pin shell code"
+else
+  fail_case "static: bash >= 4 or GNU-only constructs (macOS runs bash 3.2 with BSD tools):"
+  printf '%s\n' "$hits" | sed 's/^/    | /'
+fi
+# The patterns themselves: each probe line above the comment line exercises one alternative of
+# BASH4_RE or GNU_RE and must be caught; the portable lines after it (and the comment) must not
+# be. TDD (fourth PR #123 review), by mutation (copies of this file, not committed): 42 copies,
+# each with one alternative removed (a word, a flag letter, a character of [,^] or [ULE], the @Q
+# form, the [i] subscript, `[ -v`, `[[ -v` or `test -v`, flag clusters such as `sed -Ei`). The
+# first 18 probes left 23 of them green: readarray, coproc, typeset, the `,` and the `^` of
+# ${v,,} ${v^^} (one probe line held both), the subscript, `[ -v`, `test -v`, wait -n, ;;&,
+# globstar, lastpipe, EPOCHSECONDS, EPOCHREALTIME, BASHPID, sed 0,/re/, \U, \L, \E, strftime,
+# systime, asort and asorti. With the 40 probes below each of the 42 turns this check red.
+# Keep the parentheses and quotes of each probe line balanced (`case x in (a) ...`, not `a)`):
+# bash 3.2 scans the text inside $( ) as commands, heredoc included, and an unmatched `)` there
+# ends the substitution early (a syntax error).
+probe=$(cat <<'PROBE'
+mapfile -t A <<<"$x"
+readarray -t A <<<"$x"
+coproc cat
+declare -A m
+local -n r=x
+typeset -A m
+echo "${v,,}"
+echo "${v^^}"
+echo "${v@Q}"
+echo "${a[0]^}"
+[[ -v x ]]
+[ -v x ]
+test -v x
+wait -n
+cmd |& tee log
+cmd &>> log
+case x in (a) echo a ;;& esac
+shopt -s globstar
+shopt -s lastpipe
+echo "$EPOCHSECONDS"
+echo "$EPOCHREALTIME"
+echo "$BASHPID"
+sed -i "s/a/b/" f
+sed -Ei "s/a/b/" f
+sed '0,/a/s//b/' f
+sed 's/a/\U&/' f
+sed 's/a/\L&/' f
+sed 's/a/\u&\E/' f
+readlink -f x
+grep -oP "x" f
+date -d now
+mv -T a b
+sort -V f
+find . -printf '%f'
+stat -c %s f
+awk '{ print gensub(/a/, "b", "g") }' f
+awk '{ print strftime() }'
+awk '{ print systime() }'
+awk '{ n = asort(a) }'
+awk '{ n = asorti(a) }'
+  # mapfile in a comment
+grep -f pats f; grep -vE '^P' f; grep -qxF -- "$p" f
+mv -f a b; sort -d f; date -u +%s; readlink x
+sed -n 's/a/b/p' f; sed -E 's/a/b/' f; perl -pi -e 's/a/b/' f; sed 's/a/&b/' f
+declare -a A=(); local -r x=1; echo "${#A[@]}" "${A[@]}" "${x:-y}" "${x%/z}"
+typeset -r y=1; wait "$pid"; case x in (a) echo a ;; esac; shopt -s nullglob
+echo "$SECONDS" "$$" "${v#a}"; awk '{ print toupper($0), substr($0, 2) }' f
+PROBE
+)
+nprobe=$(printf '%s\n' "$probe" | awk '/^  # mapfile in a comment$/ { print NR - 1; exit }')
+want="" i=1
+while [ "$i" -le "$nprobe" ]; do want="$want$i "; i=$((i + 1)); done
+caught=$(portability_hits probe <<<"$probe" | cut -d: -f2 | tr '\n' ' ')
+if [ "$caught" = "$want" ]; then
+  pass_case "static: the portability patterns catch each of the $nprobe probes, and no portable line"
+else
+  fail_case "static: portability probes caught: [$caught], want [1 .. $nprobe]:"
+  portability_hits probe <<<"$probe" | sed 's/^/    | /'
+fi
 
 echo ""
 echo "=== static: the workflows read image.yaml platforms through platforms_from_json ==="
@@ -89,11 +220,21 @@ for wf in validate-base-pins.yml base-drift.yml; do
     || problems+=$'\n'"    | no doc=\$(yq -o=json '.' \"\$yaml\")"
   grep -qF 'wants=$(platforms_from_json <<<"$doc" 2>&1)' "$f" \
     || problems+=$'\n''    | no wants=$(platforms_from_json <<<"$doc" 2>&1)'
-  # WANT is filled in one place only, from the output of platforms_from_json.
-  hits=$(grep -nE '(^|[^[:alnum:]_])WANT(\+?=|[[:space:]]*<)|mapfile[^#]*WANT' "$f" \
-         | grep -vF 'mapfile -t WANT <<<"$wants"' || true)
-  [ -z "$hits" ] || problems+=$'\n'"    | WANT filled other than by mapfile -t WANT <<<\"\$wants\": $hits"
-  grep -qF 'mapfile -t WANT <<<"$wants"' "$f" || problems+=$'\n''    | no mapfile -t WANT <<<"$wants"'
+  # WANT is filled in one place only, from the output of platforms_from_json: by mapfile in
+  # validate-base-pins.yml (it runs only on the runner's bash 5), by a read loop in base-drift.yml,
+  # whose drift step the portability check above keeps bash 3.2 safe (no mapfile), as
+  # tests/test-base-drift-step.sh runs it under the system bash. The lines that fill WANT
+  # (comments aside) must be exactly these, in this order.
+  case "$wf" in
+    base-drift.yml) fill='WANT=()'$'\n''while IFS= read -r p; do WANT+=("$p"); done <<<"$wants"' ;;
+    *) fill='mapfile -t WANT <<<"$wants"' ;;
+  esac
+  got=$(grep -nE '(^|[^[:alnum:]_])WANT(\+?=|[[:space:]]*<)|mapfile[^#]*WANT' "$f" \
+        | grep -vE '^[0-9]+:[[:space:]]*#' | sed -E 's/^[0-9]+:[[:space:]]*//' || true)
+  if [ "$got" != "$fill" ]; then
+    got=${got//$'\n'/ ; } fill=${fill//$'\n'/ ; }
+    problems+=$'\n'"    | WANT filled by [$got], want [$fill]"
+  fi
   if [ -z "$problems" ]; then
     pass_case "static: $wf reads platforms with yq -o=json + platforms_from_json"
   else
@@ -500,8 +641,9 @@ run_canonical linux/amd64 linux/aarch64 linux/arm64/v8 Linux/ARM linux/i386
 ok_is "canonical form, one per line, once, in the given order" "$(printf 'linux/amd64\nlinux/arm64\nlinux/arm/v7\nlinux/386')"
 run_canonical
 ok_is "no platforms: nothing printed" ""
-# The library takes values as given: it never trims, unquotes or drops one, so a reader that
-# hands it image.yaml's scalars as written gets every one judged (the guard's read_platforms).
+# The library takes values as given: it never trims, unquotes or drops one, so every value the
+# image.yaml reader (declared_platforms, which the guard and the repin script use) hands it is
+# judged as the reader read it.
 run_canonical linux/amd64 "" linux/arm64
 err_has "empty value between valid ones -> error, not dropped" 'invalid wanted platform "": want os/arch[/variant]'
 run_canonical linux/amd64 " linux/arm64"
@@ -595,6 +737,316 @@ for bad in -c -- -r --arg; do
   run_missing "$bad" linux/amd64
   err_has "missing_platforms '$bad' linux/amd64 -> invalid index platform (data, status 1)" "invalid index platform \"$bad\""
 done
+
+# ---------------------------------------------------------------------------
+# declared_platforms <image.yaml>: the platforms an image declares (the guard and
+# scripts/repin-chained-base.sh read image.yaml with it). Block sequence only; no key means the
+# linux/amd64 default; a key that yields nothing is an error, never a silent default.
+# run_declared <yaml text>: writes <yaml text> to a temp image.yaml and runs declared_platforms on it.
+YAML="$TMPD/image.yaml"
+run_declared() {
+  local rc=0
+  printf '%s' "$1" > "$YAML"
+  OUT=$(declared_platforms "$YAML" 2>"$ERRF") || rc=$?
+  ERR=$(cat "$ERRF"); RC=$rc
+}
+
+echo ""
+echo "=== declared_platforms: block sequence, default, and parse errors ==="
+run_declared $'name: x\nplatforms:\n  - linux/amd64\n  - linux/arm64\ntags:\n  - "1.0"\n'
+ok_is "block sequence: items in order, block ends at the next top-level key" "$(printf 'linux/amd64\nlinux/arm64')"
+run_declared $'platforms: # build targets\n  # a comment line inside the block\n  - "linux/amd64"   # trailing comment\n  -   linux/arm/v7  \n'
+ok_is "quotes, comments and extra spaces are stripped" "$(printf 'linux/amd64\nlinux/arm/v7')"
+# Valid YAML that the awk reader does not take: it fails loudly rather than defaulting.
+run_declared $'platforms:\n- linux/amd64\n'
+err_has "unindented '- item' lines -> error, not the default" "has a 'platforms:' item this reader cannot parse (line 2: - linux/amd64)"
+run_declared $'name: x\ntags:\n  - latest\n'
+ok_is "no platforms: key -> linux/amd64 default" "linux/amd64"
+run_declared $'name: x\nbuild:\n  platforms:\n    - linux/arm64\n'
+ok_is "an indented (nested) platforms: key is not the top-level key -> default" "linux/amd64"
+run_declared $'name: x\nplatforms: [linux/amd64, linux/arm64]\n'
+err_has "flow sequence -> error, not the default" "has a 'platforms:' key but none parsed (only block-sequence supported)"
+run_declared $'platforms:\nname: x\n'
+err_has "platforms: key with no items -> error" "has a 'platforms:' key but none parsed"
+rc=0; OUT=$(declared_platforms "$TMPD/does-not-exist.yaml" 2>"$ERRF") || rc=$?
+ERR=$(cat "$ERRF"); RC=$rc
+err_has "missing file -> error" "not found"
+
+# Every other spelling YAML (and yq, which build.yml uses) reads as the top-level platforms key is
+# either read the same way or refused: a declared linux/arm64 must never turn into the
+# linux/amd64 default. TDD (PR #123 review): written before the reader knew any key but a plain
+# `platforms:`. Against that reader 35 of the 39 cases below failed (it took the default, read
+# the first of two keys, or kept quotes, anchors and tags as part of a platform) and the
+# unindented-item case above had the old message; CRLF, the deeper indentation, the
+# commented-out items and the repo-wide check passed before and after.
+echo ""
+echo "=== declared_platforms: other spellings of the platforms key are read, never defaulted ==="
+while IFS='|' read -r label text; do
+  run_declared "$(printf '%b' "$text")"
+  ok_is "$label -> its items, not the default" "$(printf 'linux/amd64\nlinux/arm64')"
+done <<'TABLE'
+double-quoted key "platforms":|name: x\n"platforms":\n  - linux/amd64\n  - linux/arm64\n
+single-quoted key 'platforms':|name: x\n'platforms':\n  - linux/amd64\n  - linux/arm64\n
+space before the colon (platforms :)|name: x\nplatforms :\n  - linux/amd64\n  - linux/arm64\n
+quoted key, space and comment ("platforms" :  # c)|"platforms" :  # c\n  - linux/amd64\n  - linux/arm64\n
+single-quoted items|platforms:\n  - 'linux/amd64'\n  - 'linux/arm64'\n
+deeper indentation, blank line inside the block|platforms:\n\n    - linux/amd64\n\n    - linux/arm64\nname: x\n
+CRLF line endings|name: x\r\nplatforms:\r\n  - linux/amd64\r\n  - linux/arm64\r\n
+UTF-8 byte order mark before the key|\0357\0273\0277platforms:\n  - linux/amd64\n  - linux/arm64\n
+document start marker with a comment (--- # c)|# c\n--- # doc\nname: x\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+document end marker, then comments|platforms:\n  - linux/amd64\n  - linux/arm64\n... # end\n\n# trailing comment\n
+comments holding ': ' and a quote after a value or a key|about: a # see: "x\nbuild: # see: "y\n  k: 'v' # and: "z\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+multi-line plain value (continuation lines more indented)|about: a\n  b\n  c\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+one-line quoted values, [ ] lists, block scalars, anchors and aliases before the key|description: "a \\"quoted\\" value"\nsummary: 'it''s fine'\nabout: Jupyter's "notebook" [stack] {x}\nnotes: \x7c\n  free text, with: colons\n  and #hashes\nanchors: &a\n  k: v\ncopy: *a\nmatrix:\n  - version: "3.11"\n    tags: ["3.11", 'x', plain]\n  - tags: []\nplatforms:\n  - linux/amd64\n  - linux/arm64\n
+TABLE
+
+echo ""
+echo "=== declared_platforms: no top-level platforms key -> the linux/amd64 default ==="
+while IFS='|' read -r label text; do
+  run_declared "$(printf '%b' "$text")"
+  ok_is "$label -> linux/amd64" "linux/amd64"
+done <<'TABLE'
+empty file|
+only comments and a document start marker|# c\n---\n# d\n
+platforms only inside a block scalar|name: x\nnotes: \x7c\n  platforms:\n    - linux/arm64\n
+block scalar ended by a top-level key|notes: \x7c\nname: x\n
+TABLE
+
+echo ""
+echo "=== declared_platforms: a top-level platforms key the reader cannot parse is an error ==="
+while IFS='|' read -r label text want; do
+  run_declared "$(printf '%b' "$text")"
+  err_has "$label -> error, not the default" "$(printf '%b' "$want")"
+done <<'TABLE'
+quoted key, flow sequence|"platforms": [linux/arm64]\n|has a 'platforms:' key but none parsed (only block-sequence supported): line 1: "platforms": [linux/arm64]
+spaced key, flow sequence|platforms : [linux/arm64]\n|has a 'platforms:' key but none parsed (only block-sequence supported): line 1: platforms : [linux/arm64]
+empty flow sequence|platforms: []\n|has a 'platforms:' key but none parsed (only block-sequence supported): line 1: platforms: []
+anchored list (platforms: &p)|platforms: &p\n  - linux/arm64\n|line 1: platforms: &p
+alias (platforms: *p)|x: &p\n  - linux/arm64\nplatforms: *p\n|line 3: platforms: *p
+tagged list (platforms: !!seq)|platforms: !!seq\n  - linux/arm64\n|line 1: platforms: !!seq
+literal block scalar|platforms: \x7c\n  linux/arm64\n|line 1: platforms: \x7c
+plain scalar|platforms: linux/arm64\n|line 1: platforms: linux/arm64
+explicit null|platforms: ~\n|line 1: platforms: ~
+key twice|platforms:\n  - linux/amd64\nname: x\n'platforms':\n  - linux/arm64\n|has more than one top-level 'platforms:' key (lines 1 and 4)
+only commented-out items|platforms:\n  # - linux/arm64\nname: x\n|has a 'platforms:' key but none parsed
+TABLE
+
+# The reader takes only the layout it fully understands (see declared_platforms in
+# scripts/lib/platforms.sh); everything else is refused with the line, whatever it would declare.
+# TDD (second PR #123 review, of the reader that only knew more key spellings): the verifier's
+# cases (an anchor or tag on the key, a flow mapping on the `---` line, an indented root mapping,
+# an escaped quoted key) and the other column-0, multi-document, multi-line and line-break forms
+# below were written against that reader first. All 27 rows failed: 22 with status 0 -- it read
+# the anchored, tagged, aliased and escaped keys, the `---` flow mapping and the indented root as
+# "no key" (the linux/amd64 default, where PyYAML and yq read linux/amd64 + linux/arm64), read a
+# platforms: line inside a multi-line quoted value as the key (PyYAML and yq: the default), and
+# split no line at a lone CR, NEL, LS or PS -- and 5 (flow-mapping document, merge key, explicit
+# key, no space after the colon, mismatched quotes) refused already, under another message. The 4
+# YAML bool/null/number/date items in the item table below also failed (status 0); the new
+# accepted and default layouts, the escaped quoted items and the quoted "yes" passed before and
+# after. A differential check against PyYAML and yq (6319 files: every images/*/image.yaml,
+# hand-written variants and seeded mutations, under mawk, gawk, BWK awk and busybox awk) found no
+# file that PyYAML or yq reads where this reader prints another list with status 0.
+# Rows pin rules of the reader, but no mutation check shows that every rule is pinned. The
+# 5008e21 and df9558b commit messages and an earlier version of this comment said so, and were
+# wrong both times. The third PR #123 review found rules no row exercised: with one removed
+# (skipping an anchor or tag, checking what follows an alias, reading on after a quoted key, a
+# `- ` entry or a quoted scalar, stripping a BOM only on line 1) the reader printed linux/arm64
+# with status 0 for a file PyYAML and yq read as the linux/amd64 default, and this suite stayed
+# green. Two more turned up while pinning those: `?` in the indicator list, and a tab after a
+# nested key's colon (yq reads the default there; PyYAML refuses the file). The rows from
+# "multi-line quoted value after an anchor" to "comment inside a [ ] list", the indicator loop
+# below, the comment, multi-line plain value and `n` item rows and the trailing spaces in the
+# stripped-item case were added for them, and for rules whose removal only admits YAML that
+# PyYAML and yq refuse, or only refuses more.
+# The fourth review loosened rules instead of removing them. Each of these printed a list PyYAML
+# or yq do not read, with status 0, and all four suites (lib, repin, mocked guard, drift step)
+# stayed green: any `#` before a `: ` read as a comment, a backslash allowed in a double-quoted
+# [ ] item, any text allowed in a single-quoted one or after the closing `]`, `:` allowed in an
+# item, or one of on, off, no, true and false dropped from the bool/null words. The rows from
+# "'#' after a non-space in a nested key" on, the bool/null loop and the item rows from "mapping
+# item" on were added for them and for what the mutation check below found.
+# Mutation check (fourth review, not committed): 329 copies of the reader, each with one change:
+# the third review's 71; 14 for the fourth review's findings (its four loosenings, `:` in an item,
+# and dropping each of the nine bool/null words); 215 that add one character to a bracket
+# expression (item, key name, [ ] item, anchor or alias name, block scalar header); and 29 other
+# changes, mostly loosenings. Before these rows the four suites passed 244 of them. Each of the
+# 244 was then run on the files, from a corpus of 78368 built around the reader's rules, that hold
+# the rule it changes. For 32 of them a file turned up where the copy prints, with status 0, a list
+# other than PyYAML's or yq's. All 32 fail now, and so does dropping y (PyYAML and yq read y as a
+# string). The other 211 still pass, and none of them printed such a list for the files it was
+# run on. Some cannot alter the output at all: dropping `*`, `!`, `|` or `>` from the indicator
+# list (simple() handles them first), or `(#.*)?$` written as `(#|$)`. The committed reader
+# prints a list with status 0 for 17830 of the 78368 files, each time the list PyYAML and yq read
+# where they parse the file. This is evidence, not proof: a change outside this set, or a file
+# outside this corpus, may still let a different list through.
+echo ""
+echo "=== declared_platforms: any other top-level layout is an error, never the default ==="
+while IFS='|' read -r label text want; do
+  run_declared "$(printf '%b' "$text")"
+  err_has "$label -> error, not the default" "uses an unsupported image.yaml layout ($(printf '%b' "$want")"
+done <<'TABLE'
+anchor on the key (&k platforms:)|name: x\n&k platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: &k platforms:)
+tag on the key (!!str platforms:)|name: x\n!!str platforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: !!str platforms:)
+alias as the key (*k :)|x: &k platforms\n*k :\n  - linux/amd64\n  - linux/arm64\n|line 2: *k :)
+escaped double-quoted key ("platform\x73":)|"platform\\x73":\n  - linux/amd64\n  - linux/arm64\n|line 1: "platform\\x73":)
+flow mapping on the --- line|--- {name: x, platforms: [linux/amd64, linux/arm64]}\n|line 1: --- {name: x, platforms: [linux/amd64, linux/arm64]})
+flow-mapping document|{"name": "x", "platforms": ["linux/arm64"]}\n|line 1: {"name": "x", "platforms": ["linux/arm64"]})
+indented root mapping|  name: x\n  platforms:\n    - linux/amd64\n    - linux/arm64\n|line 1:   name: x)
+indented root mapping after a comment|# c\n\n  platforms:\n    - linux/arm64\n|line 3:   platforms:)
+indented root mapping after ---|---\n  platforms:\n    - linux/arm64\n|line 2:   platforms:)
+root sequence|- name: x\n  platforms:\n    - linux/arm64\n|line 1: - name: x)
+merge key|base: &b\n  platforms:\n    - linux/arm64\n<<: *b\n|line 4: <<: *b)
+explicit key (? platforms)|? platforms\n: [linux/arm64]\n|line 1: ? platforms)
+no space after the colon|platforms:[linux/arm64]\n|line 1: platforms:[linux/arm64])
+mismatched key quotes|"platforms':\n  - linux/arm64\n|line 1: "platforms':)
+tab before the colon|platforms\t:\n  - linux/arm64\n|line 1: platforms\t:)
+second document (--- after a key)|name: x\n---\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: ---)
+two document start markers|---\n---\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: ---)
+content after the ... end marker|name: x\n...\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 3: platforms:)
+%YAML directive|%YAML 1.1\n---\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: %YAML 1.1)
+multi-line double-quoted value over a top-level line|name: x\ndescription: "a\nplatforms:\n  - linux/arm64\nz: q"\n|line 2: description: "a)
+multi-line single-quoted nested value|build:\n  note: 'a\nplatforms:\n  - linux/arm64\nz: q'\n|line 2:   note: 'a)
+multi-line [ ] list|tags: [a,\nb]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: tags: [a,)
+{ } mapping value|labels: {a: b}\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: labels: {a: b})
+lone CR line ends (YAML line breaks awk does not split on)|name: x\rplatforms:\r  - linux/amd64\r  - linux/arm64\r|line 1: name: x\\rplatforms:\\r  - linux/amd64\\r  - linux/arm64)
+LS (U+2028) inside a line|description: x\0342\0200\0250platforms: [linux/amd64, linux/arm64]\n|line 1: description: x\0342\0200\0250platforms: [linux/amd64, linux/arm64])
+NEL (U+0085) inside a comment|# c\0302\0205platforms: [linux/amd64, linux/arm64]\nname: x\n|line 1: # c\0302\0205platforms: [linux/amd64, linux/arm64])
+PS (U+2029) line ends|name: x\0342\0200\0251platforms:\0342\0200\0251  - linux/arm64\n|line 1: name: x\0342\0200\0251platforms:
+multi-line quoted value after an anchor|name: x\ndescription: &a "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2: description: &a "b)
+multi-line quoted value after a tag|name: x\ndescription: !!str "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2: description: !!str "b)
+multi-line quoted value after an alias key|x: &a k\ny:\n  *a : "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 3:   *a : "b)
+multi-line quoted value after a double-quoted nested key|build:\n  "a": "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   "a": "b)
+multi-line quoted value after a single-quoted nested key|build:\n  'a': 'b\nplatforms:\n  - linux/arm64\nz: c'\n|line 2:   'a': 'b)
+multi-line quoted value in a - entry|owners:\n  - "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   - "b)
+UTF-8 byte order mark on a later line|name: x\n\0357\0273\0277platforms:\n  - linux/arm64\n|line 2: \0357\0273\0277platforms:)
+quoted nested key, tab before the colon (yq reads a key)|build:\n  "a"\t: "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   "a"\t: "b)
+content after ... on its line|name: x\n... foo\nplatforms:\n  - linux/arm64\n|line 2: ... foo)
+content after a block scalar header|notes: \x7c x\n  text\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: notes: \x7c x)
+anchor name with a flow indicator (&[a, b])|description: &[a, b]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: description: &[a, b])
+alias name with a flow indicator (*[a])|x: &a k\ncopy: *[a]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 2: copy: *[a])
+multi-line quoted value after a nested ? key|build:\n  ? "b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   ? "b)
+multi-line quoted value after a nested key and a tab|build:\n  k:\t"b\nplatforms:\n  - linux/arm64\nz: c"\n|line 2:   k:\t"b)
+comment inside a [ ] list (it continues on the next line)|tags: [a #b]\nplatforms:\n  - linux/amd64\n  - linux/arm64\n|line 1: tags: [a #b])
+'#' after a non-space in a nested key (a#b: is the key, then a multi-line quoted value)|build:\n  a#b: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   a#b: "x)
+escaped quote in a [ ] list item ("a\\" goes on to the next line)|build:\n  k: ["a\\"]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 2:   k: ["a\\"])
+unclosed single-quoted [ ] list item|build:\n  k: ['b', ']\nplatforms:\n  - linux/arm64\nz: q']\n|line 2:   k: ['b', '])
+[ ] list as a nested key, then a multi-line quoted value|build:\n  [a]: "x\nplatforms:\n  - linux/arm64\nz: q"\n|line 2:   [a]: "x)
+unclosed double-quoted [ ] list item|x: ["a]\nplatforms:\n  - linux/arm64\nz: q"]\n|line 1: x: ["a])
+single-quoted [ ] list item with a doubled quote ('a'' goes on)|x: ['a'']\nplatforms:\n  - linux/arm64\nz: q']\n|line 1: x: ['a''])
+multi-line double-quoted scalar as the document (yq: no key)|"a: x\nplatforms:\n  - linux/arm64\nz: q"\n|line 1: "a: x)
+multi-line single-quoted scalar as the document (yq: no key)|'a: x\nplatforms:\n  - linux/arm64\nz: q'\n|line 1: 'a: x)
+TABLE
+
+# A value may not start with any other YAML indicator. PyYAML and yq refuse most of these; they
+# read `:a` and `?a` as plain scalars, which this reader refuses all the same.
+for c in ',' ']' '}' '%' '@' '`' ':' '?'; do
+  run_declared "x: ${c}a"$'\nplatforms:\n  - linux/amd64\n  - linux/arm64\n'
+  err_has "a value starting with $c -> error, not the default" "uses an unsupported image.yaml layout (line 1: x: ${c}a)"
+done
+
+echo ""
+echo "=== declared_platforms: an item the reader cannot parse is an error ==="
+while IFS='|' read -r label text want; do
+  run_declared "$(printf '%b' "$text")"
+  err_has "$label -> error" "has a 'platforms:' item this reader cannot parse ($(printf '%b' "$want"))"
+done <<'TABLE'
+'-' without a space (a scalar, not an item)|platforms:\n  -linux/arm64\n|line 2:   -linux/arm64
+continuation line|platforms:\n  - linux/amd64\n    linux/arm64\n|line 3:     linux/arm64
+item indented deeper than the first|platforms:\n  - linux/amd64\n    - linux/arm64\n|line 3:     - linux/arm64
+item indented less than the first|platforms:\n    - linux/amd64\n  - linux/arm64\n|line 3:   - linux/arm64
+unindented item after indented ones|platforms:\n  - linux/amd64\n- linux/arm64\n|line 3: - linux/arm64
+nested flow sequence item|platforms:\n  - [linux/arm64]\n|line 2:   - [linux/arm64]
+anchored item|platforms:\n  - &a linux/arm64\n|line 2:   - &a linux/arm64
+alias item|platforms:\n  - *a\n|line 2:   - *a
+tagged item|platforms:\n  - !!str linux/arm64\n|line 2:   - !!str linux/arm64
+mapping item|platforms:\n  - os: linux\n|line 2:   - os: linux
+unterminated quote|platforms:\n  - "linux/arm64\n|line 2:   - "linux/arm64
+empty item|platforms:\n  -\n  - linux/arm64\n|line 2:   -
+'#' inside the value (not a comment)|platforms:\n  - linux/arm64#v8\n|line 2:   - linux/arm64#v8
+nested sequence item|platforms:\n  - - linux/arm64\n|line 2:   - - linux/arm64
+escaped double-quoted item|platforms:\n  - "linux\\x2farm64"\n|line 2:   - "linux\\x2farm64"
+single-quoted item with an escaped quote|platforms:\n  - 'linux''/arm64'\n|line 2:   - 'linux''/arm64'
+YAML bool item (yes)|platforms:\n  - linux/amd64\n  - yes\n|line 3:   - yes
+YAML 1.1 bool item (n)|platforms:\n  - n\n|line 2:   - n
+YAML null item|platforms:\n  - Null\n|line 2:   - Null
+YAML number item|platforms:\n  - 1.0\n|line 2:   - 1.0
+YAML date item|platforms:\n  - 2001-12-14\n|line 2:   - 2001-12-14
+mapping item (linux/amd64:)|platforms:\n  - linux/amd64:\n|line 2:   - linux/amd64:
+unterminated single quote (it goes on to the next line)|platforms:\n  - 'linux/arm64\nz: q'\n|line 2:   - 'linux/arm64
+escape first in a double-quoted item|platforms:\n  - "\\x6cinux/arm64"\n|line 2:   - "\\x6cinux/arm64"
+comment as the item (a null item)|platforms:\n  - #linux/arm64\n|line 2:   - #linux/arm64
+anchor with no value (a null item)|platforms:\n  - &a\n|line 2:   - &a
+tag with no value|platforms:\n  - !a\n|line 2:   - !a
+literal block scalar item|platforms:\n  - \x7c\n|line 2:   - \x7c
+folded block scalar item|platforms:\n  - >\n|line 2:   - >
+explicit key item (?)|platforms:\n  - ?\n|line 2:   - ?
+empty key item (:)|platforms:\n  - :\n|line 2:   - :
+nested empty sequence item (- -)|platforms:\n  - -\n|line 2:   - -
+YAML null item (~)|platforms:\n  - ~\n|line 2:   - ~
+YAML float item (.inf)|platforms:\n  - .inf\n|line 2:   - .inf
+YAML int item (0)|platforms:\n  - 0\n|line 2:   - 0
+TABLE
+# Each YAML 1.1 bool and null word is refused as a plain item, in the three spellings PyYAML reads
+# as a bool or null (lower, Title, UPPER). y and n are YAML 1.1 bools too; PyYAML keeps them as
+# strings, and the reader refuses them all the same.
+for w in y n yes no on off true false null; do
+  t=$(printf '%s' "$w" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')
+  u=$(printf '%s' "$w" | tr '[:lower:]' '[:upper:]')
+  vs=$w; [ "$t" = "$w" ] || vs="$vs $t"; [ "$u" = "$t" ] || vs="$vs $u"
+  for v in $vs; do
+    run_declared "platforms:"$'\n'"  - $v"$'\n'
+    err_has "YAML bool or null item ($v) -> error" "has a 'platforms:' item this reader cannot parse (line 2:   - $v)"
+  done
+done
+run_declared $'platforms:\n  - "yes"\n  - \'linux/arm64\'\n'
+ok_is "quoted items are strings, even a YAML bool word" "$(printf 'yes\nlinux/arm64')"
+
+# The values the guard's (u) cases (#122) declare beside a valid item. YAML reads each as a string
+# with a blank, quote or other character the item pattern refuses, or as an empty string or null,
+# so the reader must refuse it with its line, never trim, squeeze, unquote or drop it into a list
+# YAML does not read. TDD (after the #122 merge): two copies of the reader passed every row above,
+# one that squeezed spaces and tabs out of an item (only the mocked guard's (u8) to (u10) caught
+# it) and one that trimmed blanks inside an item's quotes (nothing caught it); both fail here.
+echo ""
+echo "=== declared_platforms: an item with blanks, stray quotes or nothing in it is refused ==="
+while IFS='|' read -r label item; do
+  run_declared "$(printf 'platforms:\n  - linux/amd64\n%b\n' "$item")"
+  err_has "$label -> error, not trimmed, squeezed or dropped" \
+    "has a 'platforms:' item this reader cannot parse (line 3: $(printf '%b' "$item"))"
+done <<'TABLE'
+space inside a double-quoted item|  - "linux/amd 64"
+space inside a single-quoted item|  - 'linux/amd 64'
+space inside a plain item, then a comment|  - linux/amd 64   # c
+tab inside a plain item|  - linux/amd\t64
+space first inside the quotes|  - " linux/arm64"
+space last inside the quotes|  - 'linux/arm64 '
+tab last inside the quotes|  - "linux/arm64\t"
+quotes around a space only|  - " "
+empty double-quoted item|  - ""
+empty single-quoted item|  - ''
+comment-only item|  - # TODO
+item -r (a jq option spelling)|  - -r
+item --arg (a jq option spelling)|  - --arg
+item --|  - --
+U+00A0 inside an item|  - linux/amd\0302\024064
+U+00A0 after an item (not YAML padding)|  - linux/amd64\0302\0240
+unmatched closing quote|  - linux/amd64"
+mismatched quotes|  - "linux/amd64'
+TABLE
+
+# The checks run declared_platforms on every image in the repo: none may trip the stricter reader.
+echo ""
+echo "=== declared_platforms: every images/*/image.yaml in the repo parses ==="
+bad=""
+for y in "$REPO_ROOT"/images/*/image.yaml; do
+  declared_platforms "$y" >/dev/null 2>"$ERRF" || bad="$bad ${y#"$REPO_ROOT"/}: $(cat "$ERRF");"
+done
+if [ -z "$bad" ]; then
+  pass_case "every images/*/image.yaml parses"
+else
+  fail_case "image.yaml file(s) declared_platforms refuses:$bad"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

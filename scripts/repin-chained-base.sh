@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Repin a chained image's `ARG BASE_CONTAINER=<repo>:<tag>@sha256:<digest>` default to the
-# digest its tag currently resolves to in GHCR. This finalizes the bootstrap placeholder digest a
-# brand-new chain ships with (see tests/test-chained-bases-reachable.sh) after the chain's first
-# publish. Idempotent and safe to run before publish: an unpublished tag is reported and skipped,
-# never rewritten.
+# digest its tag currently resolves to in GHCR, after checking that digest is an image index
+# covering the platforms the sibling image.yaml declares. It finalizes the bootstrap placeholder
+# digest a brand-new chain ships with (see tests/test-chained-bases-reachable.sh) after the chain's
+# first publish, and .github/workflows/base-drift.yml runs it weekly to reconcile chained pins
+# whose parent has been republished. Idempotent and safe to run before publish: an unpublished tag
+# is reported and skipped, never rewritten.
 #
 # Usage:
 #   scripts/repin-chained-base.sh                       # repin every chained image under images/
@@ -11,8 +13,8 @@
 #   scripts/repin-chained-base.sh images/jamovi-ubi9/Containerfile  # same (path normalised)
 #   pixi run repin-chained-bases                        # via pixi
 #
-# Requires crane (declared in pyproject.toml [tool.pixi.dependencies]; run via `pixi run -- ...`)
-# and authentication to GHCR for repos that are private/unpublished:
+# Requires crane and jq (both declared in pyproject.toml [tool.pixi.dependencies]; run via
+# `pixi run -- ...`) and authentication to GHCR for repos that are private/unpublished:
 #   echo "$GH_TOKEN" | crane auth login ghcr.io -u <user> --password-stdin
 #   echo "$GH_TOKEN" | pixi run -- crane auth login ghcr.io -u <user> --password-stdin
 #
@@ -21,10 +23,33 @@
 #   * any other crane error (DENIED / auth / network / rate-limit)  -> FAIL (fail-closed, non-zero exit)
 #   * crane succeeds but stdout is empty or not sha256:<64hex>      -> FAIL (malformed output guard)
 #   * Containerfile lacks @sha256: in BASE_CONTAINER                -> SKIP (not a chained image)
+# Platform coverage, checked only when the digest changed and before the file is touched (the
+# same rules as the guard; scripts/lib/platforms.sh):
+#   * sibling image.yaml missing, or an image.yaml declared_platforms does not read exactly as
+#     YAML does: it reads only a simple layout (column-0 keys, a block-list platforms key, no
+#     quoted value or [ ] list running onto the next line) and refuses any other (an anchor or
+#     tag on the key, a flow list, an indented or multi-document file, ...); no key means
+#     linux/amd64                                                   -> FAIL
+#   * `crane manifest <repo>@<new digest>` fails                    -> FAIL (fail-closed)
+#   * new digest is not a non-empty image index, or its runnable
+#     platforms miss a declared one (variant-aware: arm = arm/v7)   -> FAIL
+# Every FAIL leaves that Containerfile untouched, the other images are still processed, and the
+# script exits 1 at the end.
 set -euo pipefail
 
 [ -d images ] || { echo "ERROR: run from the repo root (images/ not found from $(pwd))"; exit 1; }
 command -v crane >/dev/null 2>&1 || { echo "ERROR: crane not on PATH (try: pixi run -- $0 ...)"; exit 1; }
+command -v jq >/dev/null 2>&1 || { echo "ERROR: jq not on PATH (try: pixi run -- $0 ...)"; exit 1; }
+
+# declared_platforms / index_platforms / missing_platforms: the image.yaml reader, the platform
+# extraction and the variant-aware comparison shared with tests/test-chained-bases-reachable.sh,
+# validate-base-pins.yml and base-drift.yml (one implementation).
+# shellcheck source=scripts/lib/platforms.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/platforms.sh"
+
+# crane manifest's stderr, kept apart from the JSON on stdout. Removed on any exit.
+errf=$(mktemp)
+trap 'rm -f "$errf"' EXIT
 
 # Does a crane error message indicate an absent tag/repo (vs auth/network/other)?
 # Same classification logic as tests/test-chained-bases-reachable.sh is_absent_error().
@@ -62,7 +87,9 @@ CHANGED=0
 SKIPPED=0
 ERRORS=0
 
-for cf in "${CFS[@]}"; do
+# ${CFS[@]+...}: bash 3.2 (macOS /bin/bash) treats "${CFS[@]}" of an empty array as unbound
+# under set -u and stops the script there.
+for cf in ${CFS[@]+"${CFS[@]}"}; do
   [ -f "$cf" ] || { echo "SKIP: $cf not found"; SKIPPED=$((SKIPPED + 1)); continue; }
 
   # Last `ARG BASE_CONTAINER=` default (extraction kept in sync with tests/test-chained-bases-*.sh).
@@ -112,6 +139,41 @@ for cf in "${CFS[@]}"; do
     continue
   fi
 
+  # Platform-coverage gate: the new digest must be an image index whose runnable platforms cover
+  # every platform image.yaml declares. Local checks (image.yaml) come before the registry call.
+  yaml="$(dirname "$cf")/image.yaml"
+  if [ ! -f "$yaml" ]; then
+    echo "ERROR: $cf — missing sibling image.yaml; cannot check the platforms of ${repo_tag}@${new}"
+    ERRORS=$((ERRORS + 1)); continue
+  fi
+  if ! want=$(declared_platforms "$yaml" 2>&1); then
+    echo "ERROR: $cf — ${yaml} ${want}"
+    ERRORS=$((ERRORS + 1)); continue
+  fi
+  # One platform per line (never empty here). A read loop, not mapfile: bash 3.2 has no mapfile.
+  WANT=()
+  while IFS= read -r plat; do WANT+=("$plat"); done <<<"$want"
+  # crane rejects repo:tag@digest; address the (content-addressed) digest as repo@digest.
+  digest_ref="${repo_tag%:*}@${new}"
+  if ! mf=$(crane manifest "$digest_ref" 2>"$errf"); then
+    echo "ERROR: $cf — crane manifest ${digest_ref} failed: $(cat "$errf")"
+    ERRORS=$((ERRORS + 1)); continue
+  fi
+  # On failure these print only the reason, so $have / $missing hold it. Both a verdict on the
+  # data (status 1) and a check that could not run (status 2: jq failing) refuse the rewrite.
+  if ! have=$(index_platforms <<<"$mf" 2>&1); then
+    echo "ERROR: $cf — ${digest_ref} ${have}"
+    ERRORS=$((ERRORS + 1)); continue
+  fi
+  if ! missing=$(missing_platforms "$have" "${WANT[@]}" 2>&1); then
+    echo "ERROR: $cf — cannot check ${digest_ref} against ${yaml}: ${missing}"
+    ERRORS=$((ERRORS + 1)); continue
+  fi
+  if [ -n "$missing" ]; then
+    echo "ERROR: $cf — ${digest_ref} missing ${missing//$'\n'/ } (has: ${have}); not repinned"
+    ERRORS=$((ERRORS + 1)); continue
+  fi
+
   # Literal (non-regex) replacement — registry hostnames contain dots.
   OLD_REF="${repo_tag}@${old}" NEW_REF="${repo_tag}@${new}" \
     perl -0pi -e 's/\Q$ENV{OLD_REF}\E/$ENV{NEW_REF}/g' "$cf"
@@ -120,7 +182,8 @@ for cf in "${CFS[@]}"; do
   # the expected wording. The replacement is idempotent: if the comment already says "pinned"
   # (from a prior run), neither pattern matches, so the file is untouched at the comment level.
   # If the comment wording does not match the known placeholder block (bespoke comment, already
-  # updated, or no comment at all), the sed is a no-op and we note it in the 'Next:' output.
+  # updated, or no comment at all), the rewrite is a no-op; the NOTE below flags it when a
+  # comment update was expected.
   #
   # The placeholder pattern has two slightly different openings in the two jamovi Containerfiles:
   #   "a BOOTSTRAP PLACEHOLDER digest. r-base-ubi9 is not published yet,"
@@ -152,20 +215,27 @@ for cf in "${CFS[@]}"; do
   echo "REPIN: $cf — ${old} -> ${new}"
   CHANGED=$((CHANGED + 1))
 
-  if ! $COMMENT_WAS_UPDATED; then
+  # NOTE only where a comment update was expected: the pin replaced was the all-zeros bootstrap
+  # placeholder, or a BOOTSTRAP PLACEHOLDER comment with other wording is still in the file. A
+  # routine repin of a real digest (base-drift.yml, weekly) has no placeholder comment to update.
+  if ! $COMMENT_WAS_UPDATED \
+     && { [[ "$old" =~ ^sha256:0{64}$ ]] || grep -qF "BOOTSTRAP PLACEHOLDER" "$cf"; }; then
     echo "       NOTE: BOOTSTRAP PLACEHOLDER comment not found or already updated in $cf"
   fi
 done
 
 echo ""
 echo "Repinned ${CHANGED}, skipped ${SKIPPED}, errors ${ERRORS}."
-if [ "$CHANGED" -gt 0 ]; then
+# Advice for a person repinning by hand; not printed in CI, where base-drift.yml commits the
+# change to a bump PR that takes no changie fragment.
+if [ "$CHANGED" -gt 0 ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
   echo "Next: add a changie 'Fixed' fragment ('changie new'), run"
   echo "'pixi run policy-check-chained-bases-reachable' to confirm all pins PASS, then commit."
 fi
 
-# Fail-closed: any error-class crane failure (auth/network/malformed output) must produce a
-# non-zero exit so callers and CI notice rather than silently receiving a partial repin.
+# Fail-closed: any error-class crane failure (auth/network/malformed output) or platform-coverage
+# failure must produce a non-zero exit so callers and CI notice rather than silently receiving a
+# partial repin.
 if [ "$ERRORS" -gt 0 ]; then
   echo "FATAL: ${ERRORS} image(s) failed with non-bootstrap errors; see ERROR lines above."
   exit 1
