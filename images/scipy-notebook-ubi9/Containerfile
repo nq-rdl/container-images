@@ -12,7 +12,7 @@
 # in-graph minimal-notebook target, so the digest below is not resolved from the registry. It
 # is pulled from the registry only by a standalone `docker build images/scipy-notebook-ubi9`.
 # Reachability of this pin is guarded by tests/test-chained-bases-reachable.sh.
-ARG BASE_CONTAINER=ghcr.io/nq-rdl/minimal-notebook-ubi9:2026.6.0@sha256:cb429064f4156fca729ce1d0fac6b0e12425553d695c147611391f543296cf76
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/minimal-notebook-ubi9:2026.6.0@sha256:aa7c389387375d59f7f2820c178f50a8c2037e35033cc66bc2e399aabcba5bec
 # hadolint ignore=DL3026
 FROM ${BASE_CONTAINER}
 
