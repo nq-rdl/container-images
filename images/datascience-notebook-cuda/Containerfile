@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # UBI9-rooted SciPy notebook; retain the existing CUDA image name for consumers.
-ARG BASE_CONTAINER=ghcr.io/nq-rdl/scipy-notebook-ubi9:2026.6.0@sha256:63a3b421f6db2026606109c9865a680383c1d865c8de24c9eb3860c5d05883b3
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/scipy-notebook-ubi9:2026.6.0@sha256:3a9f60d115a6524c5660b0f4e4bf8fc46daa5fdf1052ff17921b1355c69a034f
 # Hadolint cannot resolve this ARG; chained-base policy checks enforce its default pin.
 # hadolint ignore=DL3026
 FROM ${BASE_CONTAINER}
