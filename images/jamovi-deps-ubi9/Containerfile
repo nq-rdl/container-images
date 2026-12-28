@@ -10,7 +10,7 @@
 #          a silent repo drift fails the build instead of shipping a broken layer.
 #
 # ARG BASE_CONTAINER default: pinned to the published GHCR digest via scripts/repin-chained-base.sh.
-ARG BASE_CONTAINER=ghcr.io/nq-rdl/r-base-ubi9:4.5.0@sha256:6b48ab5f9a9aa06c2b8f865f2900044eac2888ca9ec32a50b54ce9ab71491104
+ARG BASE_CONTAINER=ghcr.io/nq-rdl/r-base-ubi9:4.5.0@sha256:354f91f778424f9832d54840d1badfef6c5dc6b090c3ead5400439e82eed3333
 # hadolint ignore=DL3026
 FROM ${BASE_CONTAINER}
 
